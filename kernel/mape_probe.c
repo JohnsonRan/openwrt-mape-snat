@@ -24,7 +24,7 @@ static int busy(unsigned short port, void *ctx)
  */
 static noinline __used unsigned int
 probe_snat(struct nf_conn *ct, __be32 public_ip, const unsigned short *ports,
-	   unsigned int count, unsigned int start)
+	   unsigned int count, unsigned int start, unsigned int step)
 {
 	struct candidate c = {
 		.ct = ct,
@@ -41,7 +41,7 @@ probe_snat(struct nf_conn *ct, __be32 public_ip, const unsigned short *ports,
 		return NF_DROP;
 
 	c.reply.dst.u3.ip = public_ip;
-	if (mape_select(ports, count, start, 32, busy, &c, &port) != MAPE_FOUND)
+	if (mape_select(ports, count, start, step, 32, busy, &c, &port) != MAPE_FOUND)
 		return NF_DROP;
 
 	range.min_addr.ip = range.max_addr.ip = public_ip;

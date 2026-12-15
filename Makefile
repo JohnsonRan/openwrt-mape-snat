@@ -4,12 +4,17 @@ OUT := $(CURDIR)/build
 PROBE := $(OUT)/probe
 
 .PHONY: test netns coverage probe clean
-test: $(OUT)/selector-test
-	$<
+test: $(OUT)/selector-test $(OUT)/concurrent
+	$(OUT)/selector-test
+	$(OUT)/concurrent
+
+$(OUT)/concurrent: tests/concurrent.c kernel/selector.h
+	mkdir -p $(OUT)
+	$(CC) $(CFLAGS) -std=c11 -O2 -Wall -Wextra -Werror -UNDEBUG -pthread -Ikernel $< -o $@
 
 $(OUT)/selector-test: tests/selector.c kernel/selector.h
 	mkdir -p $(OUT)
-	$(CC) $(CFLAGS) -std=c11 -O2 -Wall -Wextra -Werror -Ikernel $< -o $@
+	$(CC) $(CFLAGS) -std=c11 -O2 -Wall -Wextra -Werror -UNDEBUG -Ikernel $< -o $@
 
 coverage: $(OUT)/coverage
 	@$<
