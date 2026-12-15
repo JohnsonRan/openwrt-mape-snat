@@ -36,6 +36,78 @@ static inline unsigned int mape_stride(unsigned int count)
 	return mape_coprime_below(count, (count * 40503u + 32768u) >> 16);
 }
 
+/* Policy-time hybrid order: alternates up to near_count nearby slots with far
+ * dispersed slots, then emits remaining far slots (or remaining near slots when
+ * count <= 2 * near_count). Output is always a permutation of 0..count-1.
+ */
+static inline unsigned int
+mape_build_hybrid_order(unsigned short *order, unsigned int count,
+			unsigned int near_count)
+{
+	unsigned int step, near_limit, i, n = 0, near = 0;
+
+	if (!order || !count || count > 65535)
+		return 0;
+
+	step = mape_stride(count);
+	if (!step)
+		return 0;
+
+	near_limit = near_count < count ? near_count : count;
+
+	for (i = 0; i < count; i++) {
+		unsigned int offset = (unsigned int)(((unsigned long long)i * step) % count);
+
+		if (offset < near_limit)
+			continue;
+		if (near < near_limit)
+			order[n++] = (unsigned short)(near++);
+		order[n++] = (unsigned short)offset;
+	}
+	while (near < near_limit)
+		order[n++] = (unsigned short)(near++);
+
+	return n == count ? n : 0;
+}
+
+/* Caller supplies immutable, unique, allowed host-order ports, excluding
+ * reservations, and a precomputed permutation order of 0..count-1. An
+ * availability check alone does NOT reserve a tuple.
+ */
+static inline enum mape_result
+mape_select_order(const unsigned short *ports, const unsigned short *order,
+		  unsigned int count, unsigned int start, unsigned int budget,
+		  int (*busy)(unsigned short, void *), void *ctx,
+		  unsigned short *selected)
+{
+	unsigned int i;
+
+	if (!ports || !order || !count || count > 65535 || start >= count ||
+	    !busy || !selected)
+		return MAPE_INVALID;
+
+	for (i = 0; i < count && i < budget; i++) {
+		unsigned int off = order[i];
+		unsigned int idx;
+		unsigned short port;
+
+		if (off >= count)
+			return MAPE_INVALID;
+		idx = start + off;
+		if (idx >= count)
+			idx -= count;
+		port = ports[idx];
+		if (!port)
+			return MAPE_INVALID;
+		if (!busy(port, ctx)) {
+			*selected = port;
+			return MAPE_FOUND;
+		}
+	}
+
+	return i == count ? MAPE_EXHAUSTED : MAPE_BUDGET;
+}
+
 /* Caller supplies immutable, unique, allowed host-order ports, excluding
  * reservations, and a prevalidated step coprime to count. An availability
  * check alone does NOT reserve a tuple. Wrap the index, never the port.

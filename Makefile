@@ -3,10 +3,15 @@ KDIR ?= /lib/modules/$(shell uname -r)/build
 OUT := $(CURDIR)/build
 PROBE := $(OUT)/probe
 
-.PHONY: test netns coverage probe clean
-test: $(OUT)/selector-test $(OUT)/concurrent
+.PHONY: test netns kmod-netns coverage probe kmod clean
+test: $(OUT)/selector-test $(OUT)/concurrent $(OUT)/claim-lifecycle
 	$(OUT)/selector-test
 	$(OUT)/concurrent
+	$(OUT)/claim-lifecycle
+
+$(OUT)/claim-lifecycle: tests/claim_lifecycle.c kernel/selector.h
+	mkdir -p $(OUT)
+	$(CC) $(CFLAGS) -std=c11 -O2 -Wall -Wextra -Werror -UNDEBUG -pthread -Ikernel $< -o $@
 
 $(OUT)/concurrent: tests/concurrent.c kernel/selector.h
 	mkdir -p $(OUT)
@@ -26,12 +31,20 @@ $(OUT)/coverage: benchmarks/coverage.c kernel/selector.h
 netns:
 	python3 tests/netns.py
 
+kmod-netns:
+	python3 tests/kmod_netns.py
+
+kmod: probe
+
 probe:
 	mkdir -p $(PROBE)
-	cp kernel/Kbuild kernel/mape_probe.c kernel/selector.h $(PROBE)/
+	cp kernel/Kbuild kernel/mape_probe.c kernel/mape_snat.c kernel/mape_snat_uapi.h kernel/selector.h $(PROBE)/
 	$(MAKE) -C "$(KDIR)" M="$(PROBE)" modules
 	@for symbol in nf_conntrack_tuple_taken nf_nat_setup_info; do \
 		$(CROSS_COMPILE)nm -u $(PROBE)/mape_probe.ko | grep -w "$$symbol" || exit 1; \
+	done
+	@for symbol in nf_conntrack_tuple_taken nf_nat_setup_info nf_nat_ipv4_register_fn nf_nat_ipv4_unregister_fn nf_ct_netns_get nf_ct_netns_put genl_register_family register_pernet_subsys; do \
+		$(CROSS_COMPILE)nm -u $(PROBE)/mape_snat.ko | grep -w "$$symbol" || exit 1; \
 	done
 
 clean:

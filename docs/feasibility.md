@@ -109,9 +109,61 @@ releasing on return from NAT setup reopens the race. A timer alone cannot
 prove confirmation. Until that lifecycle is demonstrated, do not treat the
 model as an atomic conntrack allocator.
 
+### Kernel module prototype (`mape_snat.ko`)
+
+`kernel/mape_snat.c` implements a per-netns prototype using:
+
+- **NAT hook integration:** Registers via `nf_nat_ipv4_register_fn` on
+  `NF_INET_POST_ROUTING` at priority `NF_IP_PRI_NAT_SRC - 10` (ahead of `fw4`
+  `srcnat`). Policies match by egress `ifindex`; unmatched interfaces return
+  `NF_ACCEPT` untouched so `pppoe-wan` / other interfaces fall through to `fw4`.
+  TCP, UDP and ICMP echo requests select an available assigned port via
+  `mape_build_hybrid_order()` / `mape_select_order()` (default budget 64) and
+  call `nf_nat_setup_info()` once with an exact single-port `nf_nat_range2`.
+- **Bounded pending-claim lifecycle:** A per-netns 128-bucket × 8-way table
+  (`kvzalloc`, per-bucket spinlock) keyed by `(netns/table, zone_id, proto,
+  remote_ip, remote_port, public_ip, public_port)` prevents concurrent flows
+  from selecting the same unconfirmed port for the same endpoint. Each active
+  slot holds a `nf_conn` reference (`nf_conntrack_get`) and retires lazily on
+  bucket access or via a bounded `delayed_work` reaper whenever
+  `nf_ct_is_confirmed(ct)`, `nf_ct_is_dying(ct)`, `ct->ct_general.use <= 1`
+  (dropped before confirm), or the 250 ms TTL expires. Held `ct` references are
+  always dropped with `nf_ct_put()` **outside** the bucket spinlock.
+- **Dekker-linearizable confirm-vs-retire barrier:** `mape_try_claim_port()`
+  checks `nf_conntrack_tuple_taken()`, acquires a pending claim, and immediately
+  rechecks `nf_conntrack_tuple_taken()` before accepting the candidate. If a
+  racing CPU confirmed the tuple after the initial lookup and its stale claim
+  was retired, the post-claim recheck catches the confirmed entry, releases the
+  new claim and advances to the next port.
+- **Control plane & teardown:** `tools/mape-snat-ctl.py` drives the `mape_snat`
+  Generic Netlink family (`GENL_ADMIN_PERM` for `SET_POLICY` / `DEL_POLICY`,
+  supporting atomic RCU policy replacement, `GET_POLICY` dump and `GET_STATS`).
+  `NETDEV_UNREGISTER` unlinks stale `ifindex` policies via `kvfree_rcu` without
+  blocking rtnl; `mape_net_exit` unregisters the NAT hook, runs
+  `synchronize_rcu()`, cancels the reaper and drains every remaining claim ref
+  before `nf_ct_netns_put()`.
+
+### Userspace lifecycle verification (`claim-lifecycle`)
+
+`tests/claim_lifecycle.c` verifies the exact pending-claim state machine under
+pthreads (`-std=c11 -Wall -Wextra -Werror -UNDEBUG`):
+
+- 16-thread claim storm with delayed confirm produces zero duplicate tuples and
+  zero leaked `ct` references.
+- Deterministic confirm-vs-retire race test forces a racing thread past Step 1
+  before confirmation and verifies the Step 3 recheck catches the newly
+  confirmed tuple and selects an alternate port.
+- Immediate reclamation on `refcount <= 1` (aborted unconfirmed flow),
+  `dying == 1`, 250 ms TTL expiry, graceful bucket-overflow degradation, and
+  100% reference cleanup on teardown drain.
+
 ### Target status
 
-The [Filogic 6.18.67 SDK build](../openwrt/README.md) passed compilation,
-modpost and symbol checks. This does not establish runtime compatibility.
-Measure actual delivery and CPU under concurrent connections, reservations,
-policy replacement and teardown on a disposable target kernel before packaging.
+Both the [Filogic 6.18.67 SDK build](../openwrt/README.md) (GCC 15.3.0, AArch64
+ELF) and WSL Linux 7.3.8 (Clang 21 wrapper, x86-64 ELF) compiled `mape_probe.ko`
+and `mape_snat.ko` and passed modpost undefined-symbol checks (`nf_conntrack_tuple_taken`,
+`nf_nat_setup_info`, `nf_nat_ipv4_register_fn`, `nf_nat_ipv4_unregister_fn`,
+`nf_ct_netns_get`, `nf_ct_netns_put`, `genl_register_family`,
+`register_pernet_subsys`). This does **not** establish runtime compatibility or
+packet-path performance. Load and test `mape_snat.ko` on a disposable VM or
+test router (`sudo make kmod-netns`) before packaging for OpenWrt.

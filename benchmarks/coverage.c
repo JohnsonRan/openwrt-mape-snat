@@ -14,18 +14,14 @@ static unsigned short order[ORDERS][N];
  * dispersed walk, skipping offsets already covered by the nearby slots. */
 static void prepare(void)
 {
-	unsigned int step = mape_stride(N), n = 0, near = 0;
+	unsigned int step = mape_stride(N);
+
+	if (mape_build_hybrid_order(order[HYBRID], N, 16) != N)
+		abort();
 
 	for (unsigned int i = 0; i < N; i++) {
-		unsigned int offset = i * step % N;
-
 		order[LINEAR][i] = i;
-		order[DISPERSED][i] = offset;
-		if (offset < 16)
-			continue;
-		if (near < 16)
-			order[HYBRID][n++] = near++;
-		order[HYBRID][n++] = offset;
+		order[DISPERSED][i] = i * step % N;
 	}
 	for (unsigned int j = 0; j < CHOICES; j++) {
 		step = mape_coprime_below(N, (2 * j + 1) * N / (2 * CHOICES));
