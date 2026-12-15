@@ -157,13 +157,43 @@ pthreads (`-std=c11 -Wall -Wextra -Werror -UNDEBUG`):
   `dying == 1`, 250 ms TTL expiry, graceful bucket-overflow degradation, and
   100% reference cleanup on teardown drain.
 
+### Live disposable KVM VM verification (`make vm-test`)
+
+`tools/run-vm-test.sh` builds `mape_probe.ko` and `mape_snat.ko` against a
+disposable 4-vCPU KVM Linux **6.18.67** kernel (`CONFIG_PROVE_LOCKING=y`,
+`CONFIG_LOCKDEP=y`, `CONFIG_PROVE_RCU=y`, `CONFIG_DEBUG_ATOMIC_SLEEP=y`,
+`CONFIG_DEBUG_LIST=y`) and executes `tests/kmod_netns.py` across three isolated
+network namespaces (`ns_lan` → `ns_router` → `ns_wan`):
+
+- `insmod mape_probe.ko` fails with `-EOPNOTSUPP` as designed; `insmod mape_snat.ko`
+  succeeds.
+- **Coexistence & preemption:** An nftables `srcnat` rule on `veth-mape`
+  (`192.0.2.254`) is preempted cleanly by `mape_snat` (`192.0.2.1` + allowed port
+  set), while `veth-bypass` falls through untouched to nftables (`203.0.113.99`).
+- **Concurrency & hot policy replacement:** 32-way concurrent UDP flows and
+  16-way concurrent TCP connections all receive distinct legal ports; atomically
+  replacing the policy (`1250-1252` minus reserved `1251`) keeps established TCP
+  connections working unchanged.
+- **ICMP, exhaustion & reuse:** 4 ICMP Echo requests pass end-to-end with
+  SNAT'd IDs inside the legal pool and restored original IDs on reply; after
+  filling `{1250, 1252}` to one destination, a 3rd flow drops cleanly without
+  leaking `1251` or falling through to nftables, while a 4th flow to another
+  destination reuses `{1250, 1252}`.
+- **Cleanup & reload:** `ip link del veth-mape` triggers `NETDEV_UNREGISTER`
+  policy cleanup, the background reaper drains `active_claims` to `0`
+  (`selected: 55, icmp_mapped: 4, exhausted: 1, claims_reaped: 55`), two
+  back-to-back multi-netns runs and `rmmod` → `insmod` → `rmmod` complete with
+  **zero** `dmesg` warnings, LOCKDEP splats, RCU stalls or refcount errors.
+
 ### Target status
 
-Both the [Filogic 6.18.67 SDK build](../openwrt/README.md) (GCC 15.3.0, AArch64
-ELF) and WSL Linux 7.3.8 (Clang 21 wrapper, x86-64 ELF) compiled `mape_probe.ko`
-and `mape_snat.ko` and passed modpost undefined-symbol checks (`nf_conntrack_tuple_taken`,
-`nf_nat_setup_info`, `nf_nat_ipv4_register_fn`, `nf_nat_ipv4_unregister_fn`,
-`nf_ct_netns_get`, `nf_ct_netns_put`, `genl_register_family`,
-`register_pernet_subsys`). This does **not** establish runtime compatibility or
-packet-path performance. Load and test `mape_snat.ko` on a disposable VM or
-test router (`sudo make kmod-netns`) before packaging for OpenWrt.
+- **Filogic 6.18.67 SDK (GCC 15.3.0, AArch64 ELF)** and **WSL Linux 7.3.8
+  (Clang 21 wrapper, x86-64 ELF):** `mape_probe.ko` and `mape_snat.ko` compile
+  and pass modpost undefined-symbol checks (`nf_conntrack_tuple_taken`,
+  `nf_nat_setup_info`, `nf_nat_ipv4_register_fn`, `nf_nat_ipv4_unregister_fn`,
+  `nf_ct_netns_get`, `nf_ct_netns_put`, `genl_register_family`,
+  `register_pernet_subsys`).
+- **Remaining gap:** The live KVM VM exercises x86_64 virtual interfaces without
+  hardware flow offloading, `map-e` ipip6 encapsulation, or an OpenWrt router
+  target. Measure real throughput, CPU and flow-offload interaction on a
+  disposable ARM64 target kernel before OpenWrt packaging.

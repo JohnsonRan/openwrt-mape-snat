@@ -1,8 +1,9 @@
 # OpenWrt integration gate
 
 There is deliberately no installable OpenWrt package (`kmod-*`) yet. `mape_probe.ko`
-returns `-EOPNOTSUPP` from init; `mape_snat.ko` is a compilable prototype whose
-runtime behavior has not yet been exercised on a live target kernel.
+returns `-EOPNOTSUPP` from init; `mape_snat.ko` has passed x86_64 KVM Linux
+6.18.67 runtime validation (`make vm-test`), while live ARM64 OpenWrt target
+hardware testing remains pending.
 
 ## Reproducing the SDK build
 
@@ -23,7 +24,8 @@ archive SHA256 `3a1efb44d97a6d438aab87d20297e8e5a99c8be9361f5964143267c276918036
 Modpost resolved all required symbols for both `mape_probe.ko` and `mape_snat.ko`,
 and both outputs were AArch64 ELF. This SDK sets `CONFIG_MODULE_STRIPPED=y`; its
 headers discard `MODULE_DESCRIPTION` and modpost warns that the description is
-missing. This is not the exact custom firmware build, and neither module was loaded.
+missing. This is not the exact custom firmware build, and the ARM64 binary was
+not loaded onto hardware.
 
 ## Deployment gate
 
@@ -38,5 +40,7 @@ The prototype uses a per-netns `nf_nat_ipv4_register_fn` hook at priority
 `NF_IP_PRI_NAT_SRC - 10` (ahead of `fw4` masquerade/SNAT, passing non-MAP-E
 egress interfaces through untouched) and a Generic Netlink API (`mape_snat`,
 driven by `tools/mape-snat-ctl.py`) supporting atomic per-`ifindex` policy
-replacement and clean deletion. Runtime testing on a disposable Linux 6.18+ / VM
-kernel (`sudo make kmod-netns`) is required before packaging.
+replacement and clean deletion. The x86_64 4-vCPU KVM Linux 6.18.67 (`LOCKDEP`)
+suite is passing via `make vm-test`; disposable ARM64 target validation under
+actual OpenWrt `fw4`, flow offloading and MAP encapsulation is still required
+before packaging.

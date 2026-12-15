@@ -3,7 +3,7 @@ KDIR ?= /lib/modules/$(shell uname -r)/build
 OUT := $(CURDIR)/build
 PROBE := $(OUT)/probe
 
-.PHONY: test netns kmod-netns coverage probe kmod clean
+.PHONY: test netns kmod-netns vm-test coverage probe kmod clean
 test: $(OUT)/selector-test $(OUT)/concurrent $(OUT)/claim-lifecycle
 	$(OUT)/selector-test
 	$(OUT)/concurrent
@@ -33,6 +33,9 @@ netns:
 
 kmod-netns:
 	python3 tests/kmod_netns.py
+
+vm-test:
+	sh tools/run-vm-test.sh
 
 kmod: probe
 
