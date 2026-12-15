@@ -1,0 +1,2 @@
+# Build-only API probe. No packet hook or ruleset registration.
+obj-m += mape_probe.o
