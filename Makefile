@@ -3,11 +3,17 @@ KDIR ?= /lib/modules/$(shell uname -r)/build
 OUT := $(CURDIR)/build
 PROBE := $(OUT)/probe
 
-.PHONY: test netns kmod-netns vm-test coverage probe kmod clean
-test: $(OUT)/selector-test $(OUT)/concurrent $(OUT)/claim-lifecycle
+.PHONY: test ctl netns kmod-netns vm-test coverage probe kmod clean
+test: $(OUT)/selector-test $(OUT)/concurrent $(OUT)/claim-lifecycle $(OUT)/mape-snat-ctl
 	$(OUT)/selector-test
 	$(OUT)/concurrent
 	$(OUT)/claim-lifecycle
+
+ctl: $(OUT)/mape-snat-ctl
+
+$(OUT)/mape-snat-ctl: tools/mape-snat-ctl.c kernel/mape_snat_uapi.h
+	mkdir -p $(OUT)
+	$(CC) $(CFLAGS) -std=c11 -O2 -Wall -Wextra -Werror -Ikernel $< -o $@
 
 $(OUT)/claim-lifecycle: tests/claim_lifecycle.c kernel/selector.h
 	mkdir -p $(OUT)

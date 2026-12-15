@@ -1,0 +1,990 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/* Zero-dependency Generic Netlink client for the mape_snat kernel module. */
+#define _DEFAULT_SOURCE
+
+#include <arpa/inet.h>
+#include <errno.h>
+#include <inttypes.h>
+#include <limits.h>
+#include <linux/genetlink.h>
+#include <linux/netlink.h>
+#include <net/if.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+#include "mape_snat_uapi.h"
+
+#ifndef IFNAMSIZ
+#define IFNAMSIZ 16
+#endif
+
+#ifndef NLA_TYPE_MASK
+#define NLA_TYPE_MASK ~((uint16_t)(NLA_F_NESTED | NLA_F_NET_BYTEORDER))
+#endif
+
+#define CTL_BUF_CAP 131072U
+#define MAX_POLICY_ATTRS (MAPE_ATTR_MAX + 1)
+
+struct nla_buf {
+	uint8_t *data;
+	size_t cap;
+	size_t len;
+};
+
+struct nla_view {
+	const uint8_t *data;
+	size_t len;
+	bool present;
+};
+
+struct genl_client {
+	int fd;
+	uint32_t pid;
+	uint32_t seq;
+	uint8_t *tx;
+	uint8_t *rx;
+};
+
+struct policy_record {
+	bool has_ifname;
+	bool has_ifindex;
+	char ifname[IFNAMSIZ];
+	uint32_t ifindex;
+	uint32_t public_ip;
+	uint32_t port_count;
+	uint32_t budget;
+	uint32_t stride;
+};
+
+static const struct {
+	int attr;
+	const char *name;
+} stat_defs[] = {
+	{ MAPE_ATTR_STAT_SELECTED, "selected" },
+	{ MAPE_ATTR_STAT_PENDING_HITS, "pending_hits" },
+	{ MAPE_ATTR_STAT_RECHECK_HITS, "recheck_hits" },
+	{ MAPE_ATTR_STAT_EXHAUSTED, "exhausted" },
+	{ MAPE_ATTR_STAT_BUDGET_MISS, "budget_miss" },
+	{ MAPE_ATTR_STAT_CLAIM_OVERFLOW, "claim_overflow" },
+	{ MAPE_ATTR_STAT_CLAIMS_REAPED, "claims_reaped" },
+	{ MAPE_ATTR_STAT_NAT_FAIL, "nat_fail" },
+	{ MAPE_ATTR_STAT_ICMP_MAPPED, "icmp_mapped" },
+	{ MAPE_ATTR_STAT_ACTIVE_CLAIMS, "active_claims" },
+};
+
+static void print_json_string(const char *s)
+{
+	putchar('"');
+	for (; *s; s++) {
+		unsigned char c = (unsigned char)*s;
+
+		if (c == '"' || c == '\\') {
+			putchar('\\');
+			putchar(c);
+		} else if (c < 0x20) {
+			printf("\\u%04x", c);
+		} else {
+			putchar(c);
+		}
+	}
+	putchar('"');
+}
+
+static int nla_put(struct nla_buf *b, uint16_t type, const void *payload, size_t len)
+{
+	size_t attr_len = sizeof(struct nlattr) + len;
+	size_t aligned = NLA_ALIGN(attr_len);
+	struct nlattr nla;
+
+	if (attr_len > 0xffffU || aligned > b->cap - b->len)
+		return -1;
+
+	nla.nla_len = (uint16_t)attr_len;
+	nla.nla_type = type;
+	memcpy(b->data + b->len, &nla, sizeof(nla));
+	if (len > 0)
+		memcpy(b->data + b->len + sizeof(nla), payload, len);
+	if (aligned > attr_len)
+		memset(b->data + b->len + attr_len, 0, aligned - attr_len);
+	b->len += aligned;
+	return 0;
+}
+
+static int nla_put_u32(struct nla_buf *b, uint16_t type, uint32_t v)
+{
+	return nla_put(b, type, &v, sizeof(v));
+}
+
+static int nla_put_string(struct nla_buf *b, uint16_t type, const char *s)
+{
+	return nla_put(b, type, s, strlen(s) + 1);
+}
+
+static void nla_parse(const uint8_t *buf, size_t len, struct nla_view *out, size_t max_attr)
+{
+	size_t pos = 0;
+
+	memset(out, 0, sizeof(*out) * max_attr);
+	while (pos + sizeof(struct nlattr) <= len) {
+		struct nlattr nla;
+		uint16_t type;
+		size_t step;
+
+		memcpy(&nla, buf + pos, sizeof(nla));
+		if (nla.nla_len < sizeof(struct nlattr) || pos + nla.nla_len > len)
+			break;
+		type = nla.nla_type & NLA_TYPE_MASK;
+		if (type < max_attr) {
+			out[type].data = buf + pos + sizeof(struct nlattr);
+			out[type].len = nla.nla_len - sizeof(struct nlattr);
+			out[type].present = true;
+		}
+		step = NLA_ALIGN(nla.nla_len);
+		if (step == 0 || pos + step > len)
+			break;
+		pos += step;
+	}
+}
+
+static uint16_t read_u16(const struct nla_view *v)
+{
+	uint16_t out = 0;
+
+	memcpy(&out, v->data, sizeof(out));
+	return out;
+}
+
+static uint32_t read_u32(const struct nla_view *v)
+{
+	uint32_t out = 0;
+
+	memcpy(&out, v->data, sizeof(out));
+	return out;
+}
+
+static uint64_t read_u64(const struct nla_view *v)
+{
+	uint64_t out = 0;
+
+	memcpy(&out, v->data, sizeof(out));
+	return out;
+}
+
+static void read_str(const struct nla_view *v, char *dst, size_t cap)
+{
+	size_t n = v->len < cap - 1 ? v->len : cap - 1;
+
+	memcpy(dst, v->data, n);
+	dst[n] = '\0';
+}
+
+static int genl_open(struct genl_client *c)
+{
+	struct sockaddr_nl addr;
+	socklen_t alen = sizeof(addr);
+
+	memset(c, 0, sizeof(*c));
+	c->tx = malloc(CTL_BUF_CAP);
+	c->rx = malloc(CTL_BUF_CAP);
+	if (!c->tx || !c->rx) {
+		fprintf(stderr, "ERROR: out of memory\n");
+		free(c->tx);
+		free(c->rx);
+		return -1;
+	}
+
+	c->fd = socket(AF_NETLINK, SOCK_RAW, NETLINK_GENERIC);
+	if (c->fd < 0) {
+		fprintf(stderr, "ERROR: netlink socket failed: %s\n", strerror(errno));
+		free(c->tx);
+		free(c->rx);
+		c->tx = c->rx = NULL;
+		return -1;
+	}
+
+	memset(&addr, 0, sizeof(addr));
+	addr.nl_family = AF_NETLINK;
+	if (bind(c->fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
+		fprintf(stderr, "ERROR: netlink bind failed: %s\n", strerror(errno));
+		close(c->fd);
+		free(c->tx);
+		free(c->rx);
+		c->fd = -1;
+		c->tx = c->rx = NULL;
+		return -1;
+	}
+	if (getsockname(c->fd, (struct sockaddr *)&addr, &alen) == 0)
+		c->pid = addr.nl_pid;
+	return 0;
+}
+
+static void genl_close(struct genl_client *c)
+{
+	if (c->fd >= 0)
+		close(c->fd);
+	free(c->tx);
+	free(c->rx);
+}
+
+typedef int (*genl_reply_cb)(uint8_t cmd, const struct nla_view *attrs, void *arg);
+
+static int genl_request(struct genl_client *c, uint16_t nl_type, uint16_t flags,
+			uint8_t cmd, uint8_t version,
+			const uint8_t *attrs_buf, size_t attrs_len,
+			genl_reply_cb cb, void *cb_arg, int *nl_errno_out)
+{
+	struct nlmsghdr nlh;
+	struct genlmsghdr gh;
+	struct sockaddr_nl dst;
+	size_t hdr_len = NLMSG_HDRLEN + GENL_HDRLEN;
+	size_t total = hdr_len + attrs_len;
+	struct nla_view parsed[MAX_POLICY_ATTRS];
+	uint32_t seq = ++c->seq;
+	bool done = false;
+
+	if (nl_errno_out)
+		*nl_errno_out = 0;
+
+	if (total > CTL_BUF_CAP) {
+		fprintf(stderr, "ERROR: netlink request exceeds buffer (%zu bytes)\n", total);
+		return -1;
+	}
+
+	memset(&nlh, 0, sizeof(nlh));
+	nlh.nlmsg_len = (uint32_t)total;
+	nlh.nlmsg_type = nl_type;
+	nlh.nlmsg_flags = flags;
+	nlh.nlmsg_seq = seq;
+	nlh.nlmsg_pid = c->pid;
+
+	memset(&gh, 0, sizeof(gh));
+	gh.cmd = cmd;
+	gh.version = version;
+
+	memset(c->tx, 0, hdr_len);
+	memcpy(c->tx, &nlh, sizeof(nlh));
+	memcpy(c->tx + NLMSG_HDRLEN, &gh, sizeof(gh));
+	if (attrs_len > 0)
+		memcpy(c->tx + hdr_len, attrs_buf, attrs_len);
+
+	memset(&dst, 0, sizeof(dst));
+	dst.nl_family = AF_NETLINK;
+	if (sendto(c->fd, c->tx, total, 0, (struct sockaddr *)&dst, sizeof(dst)) < 0) {
+		fprintf(stderr, "ERROR: netlink send failed: %s\n", strerror(errno));
+		return -1;
+	}
+
+	while (!done) {
+		ssize_t n = recv(c->fd, c->rx, CTL_BUF_CAP, 0);
+		size_t pos = 0;
+
+		if (n < 0) {
+			if (errno == EINTR)
+				continue;
+			fprintf(stderr, "ERROR: netlink recv failed: %s\n", strerror(errno));
+			return -1;
+		}
+		if (n == 0)
+			break;
+
+		while (pos + NLMSG_HDRLEN <= (size_t)n) {
+			struct nlmsghdr msg;
+			size_t mlen;
+			size_t step;
+
+			memcpy(&msg, c->rx + pos, sizeof(msg));
+			mlen = msg.nlmsg_len;
+			if (mlen < NLMSG_HDRLEN || pos + mlen > (size_t)n)
+				break;
+			step = NLMSG_ALIGN(mlen);
+
+			if (msg.nlmsg_seq != seq) {
+				if (step == 0 || pos + step > (size_t)n)
+					break;
+				pos += step;
+				continue;
+			}
+
+			if (msg.nlmsg_type == NLMSG_ERROR) {
+				struct nlmsgerr nle;
+
+				if (mlen >= NLMSG_HDRLEN + sizeof(nle)) {
+					memcpy(&nle, c->rx + pos + NLMSG_HDRLEN, sizeof(nle));
+					if (nle.error < 0) {
+						if (nl_errno_out)
+							*nl_errno_out = -nle.error;
+						return -1;
+					}
+				}
+				done = true;
+				break;
+			}
+
+			if (msg.nlmsg_type == NLMSG_DONE) {
+				done = true;
+				break;
+			}
+
+			if (mlen >= NLMSG_HDRLEN + GENL_HDRLEN) {
+				struct genlmsghdr rgh;
+
+				memcpy(&rgh, c->rx + pos + NLMSG_HDRLEN, sizeof(rgh));
+				nla_parse(c->rx + pos + NLMSG_HDRLEN + GENL_HDRLEN,
+					  mlen - NLMSG_HDRLEN - GENL_HDRLEN,
+					  parsed, MAX_POLICY_ATTRS);
+				if (cb && cb(rgh.cmd, parsed, cb_arg) != 0)
+					return -1;
+			}
+
+			if (!(msg.nlmsg_flags & NLM_F_MULTI))
+				done = true;
+
+			if (step == 0 || pos + step > (size_t)n)
+				break;
+			pos += step;
+		}
+	}
+
+	return 0;
+}
+
+struct family_ctx {
+	uint16_t id;
+	bool found;
+};
+
+static int on_get_family(uint8_t cmd, const struct nla_view *attrs, void *arg)
+{
+	struct family_ctx *ctx = arg;
+
+	(void)cmd;
+	if (attrs[CTRL_ATTR_FAMILY_ID].present &&
+	    attrs[CTRL_ATTR_FAMILY_ID].len >= sizeof(uint16_t)) {
+		ctx->id = read_u16(&attrs[CTRL_ATTR_FAMILY_ID]);
+		ctx->found = true;
+	}
+	return 0;
+}
+
+static int resolve_family_id(struct genl_client *c, uint16_t *fid_out)
+{
+	uint8_t scratch[128];
+	struct nla_buf ab = { .data = scratch, .cap = sizeof(scratch), .len = 0 };
+	struct family_ctx ctx = { 0 };
+	int nl_err = 0;
+
+	if (nla_put_string(&ab, CTRL_ATTR_FAMILY_NAME, MAPE_SNAT_GENL_NAME) != 0)
+		return 1;
+
+	if (genl_request(c, GENL_ID_CTRL, NLM_F_REQUEST, CTRL_CMD_GETFAMILY, 1,
+			 ab.data, ab.len, on_get_family, &ctx, &nl_err) != 0) {
+		if (nl_err == ENOENT) {
+			fprintf(stderr, "ERROR: Generic Netlink family '%s' not loaded (%s)\n",
+				MAPE_SNAT_GENL_NAME, strerror(nl_err));
+			return 2;
+		}
+		fprintf(stderr, "ERROR: failed to resolve Generic Netlink family '%s': %s\n",
+			MAPE_SNAT_GENL_NAME, nl_err ? strerror(nl_err) : "request error");
+		return 1;
+	}
+	if (!ctx.found) {
+		fprintf(stderr, "ERROR: Generic Netlink family '%s' not registered\n",
+			MAPE_SNAT_GENL_NAME);
+		return 2;
+	}
+
+	*fid_out = ctx.id;
+	return 0;
+}
+
+static int parse_u16_decimal(const char *s, size_t len, uint16_t *out)
+{
+	unsigned long acc = 0;
+	size_t i;
+
+	if (len == 0 || len > 5)
+		return -1;
+	for (i = 0; i < len; i++) {
+		if (s[i] < '0' || s[i] > '9')
+			return -1;
+		acc = acc * 10 + (unsigned long)(s[i] - '0');
+	}
+	if (acc < 1 || acc > 65535)
+		return -1;
+	*out = (uint16_t)acc;
+	return 0;
+}
+
+static int mark_port_spec(const char *spec, uint8_t map[65536])
+{
+	const char *p = spec;
+
+	while (*p) {
+		const char *tok_start;
+		size_t tok_len;
+		const char *sep = NULL;
+		size_t i;
+		uint16_t lo, hi;
+
+		while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n' || *p == ',')
+			p++;
+		if (!*p)
+			break;
+
+		tok_start = p;
+		while (*p && *p != ' ' && *p != '\t' && *p != '\r' && *p != '\n' && *p != ',')
+			p++;
+		tok_len = (size_t)(p - tok_start);
+
+		for (i = 0; i < tok_len; i++) {
+			if (tok_start[i] == '-' || tok_start[i] == ':') {
+				sep = tok_start + i;
+				break;
+			}
+		}
+
+		if (sep) {
+			size_t left_len = (size_t)(sep - tok_start);
+			size_t right_len = tok_len - left_len - 1;
+
+			if (parse_u16_decimal(tok_start, left_len, &lo) != 0 ||
+			    parse_u16_decimal(sep + 1, right_len, &hi) != 0 ||
+			    lo > hi) {
+				fprintf(stderr, "ERROR: invalid port range '%.*s'\n",
+					(int)tok_len, tok_start);
+				return -1;
+			}
+		} else {
+			if (parse_u16_decimal(tok_start, tok_len, &lo) != 0) {
+				fprintf(stderr, "ERROR: invalid port '%.*s'\n",
+					(int)tok_len, tok_start);
+				return -1;
+			}
+			hi = lo;
+		}
+
+		for (uint32_t port = lo; port <= hi; port++)
+			map[port] = 1;
+	}
+	return 0;
+}
+
+static int validate_ifname(const char *name)
+{
+	size_t len;
+
+	if (!name)
+		return -1;
+	len = strlen(name);
+	if (len == 0 || len >= IFNAMSIZ || strchr(name, '/') != NULL) {
+		fprintf(stderr, "ERROR: invalid interface name '%s'\n", name);
+		return -1;
+	}
+	return 0;
+}
+
+static int pack_selector(struct nla_buf *ab, const char *iface, const char *ifname,
+			 uint32_t *ifindex_out)
+{
+	if (iface && ifname) {
+		fprintf(stderr, "ERROR: specify either --ifname or --iface, not both\n");
+		return -1;
+	}
+	if (!iface && !ifname) {
+		fprintf(stderr, "ERROR: missing --ifname or --iface\n");
+		return -1;
+	}
+
+	if (ifname) {
+		if (validate_ifname(ifname) != 0)
+			return -1;
+		if (nla_put_string(ab, MAPE_ATTR_IFNAME, ifname) != 0)
+			return -1;
+		if (ifindex_out)
+			*ifindex_out = 0;
+		return 0;
+	}
+
+	unsigned int idx = if_nametoindex(iface);
+	if (idx == 0) {
+		fprintf(stderr, "ERROR: unknown interface '%s': %s\n", iface, strerror(errno));
+		return -1;
+	}
+	if (nla_put_u32(ab, MAPE_ATTR_IFINDEX, (uint32_t)idx) != 0)
+		return -1;
+	if (ifindex_out)
+		*ifindex_out = (uint32_t)idx;
+	return 0;
+}
+
+struct policy_list {
+	struct policy_record *items;
+	size_t count;
+	size_t cap;
+};
+
+static int on_get_policy(uint8_t cmd, const struct nla_view *attrs, void *arg)
+{
+	struct policy_list *list = arg;
+	struct policy_record rec;
+
+	(void)cmd;
+	if (!attrs[MAPE_ATTR_PUBLIC_IP].present ||
+	    !attrs[MAPE_ATTR_PORT_COUNT].present ||
+	    !attrs[MAPE_ATTR_BUDGET].present ||
+	    !attrs[MAPE_ATTR_STRIDE].present)
+		return 0;
+
+	memset(&rec, 0, sizeof(rec));
+	if (attrs[MAPE_ATTR_IFNAME].present) {
+		rec.has_ifname = true;
+		read_str(&attrs[MAPE_ATTR_IFNAME], rec.ifname, sizeof(rec.ifname));
+	} else if (attrs[MAPE_ATTR_IFINDEX].present &&
+		   attrs[MAPE_ATTR_IFINDEX].len >= sizeof(uint32_t)) {
+		rec.has_ifindex = true;
+		rec.ifindex = read_u32(&attrs[MAPE_ATTR_IFINDEX]);
+		if (!if_indextoname(rec.ifindex, rec.ifname))
+			snprintf(rec.ifname, sizeof(rec.ifname), "ifindex:%u", rec.ifindex);
+	} else {
+		return 0;
+	}
+
+	rec.public_ip = read_u32(&attrs[MAPE_ATTR_PUBLIC_IP]);
+	rec.port_count = read_u32(&attrs[MAPE_ATTR_PORT_COUNT]);
+	rec.budget = read_u32(&attrs[MAPE_ATTR_BUDGET]);
+	rec.stride = read_u32(&attrs[MAPE_ATTR_STRIDE]);
+
+	if (list->count == list->cap) {
+		size_t next_cap = list->cap ? list->cap * 2 : 8;
+		struct policy_record *tmp = realloc(list->items, next_cap * sizeof(*tmp));
+
+		if (!tmp)
+			return -1;
+		list->items = tmp;
+		list->cap = next_cap;
+	}
+	list->items[list->count++] = rec;
+	return 0;
+}
+
+static void print_policy_json(const struct policy_record *rec)
+{
+	struct in_addr in = { .s_addr = rec->public_ip };
+	char ip_buf[INET_ADDRSTRLEN];
+
+	if (!inet_ntop(AF_INET, &in, ip_buf, sizeof(ip_buf)))
+		snprintf(ip_buf, sizeof(ip_buf), "0.0.0.0");
+
+	putchar('{');
+	if (rec->has_ifname) {
+		printf("\"ifname\":");
+		print_json_string(rec->ifname);
+	} else {
+		printf("\"ifindex\":%u,\"iface\":", rec->ifindex);
+		print_json_string(rec->ifname);
+	}
+	printf(",\"public_ip\":");
+	print_json_string(ip_buf);
+	printf(",\"port_count\":%u,\"budget\":%u,\"stride\":%u}",
+	       rec->port_count, rec->budget, rec->stride);
+}
+
+static void print_policy_text(const struct policy_record *rec)
+{
+	struct in_addr in = { .s_addr = rec->public_ip };
+	char ip_buf[INET_ADDRSTRLEN];
+
+	if (!inet_ntop(AF_INET, &in, ip_buf, sizeof(ip_buf)))
+		snprintf(ip_buf, sizeof(ip_buf), "0.0.0.0");
+
+	if (rec->has_ifname) {
+		printf("%s (ifname): ip=%s ports=%u budget=%u stride=%u\n",
+		       rec->ifname, ip_buf, rec->port_count, rec->budget, rec->stride);
+	} else {
+		printf("%s (ifindex=%u): ip=%s ports=%u budget=%u stride=%u\n",
+		       rec->ifname, rec->ifindex, ip_buf,
+		       rec->port_count, rec->budget, rec->stride);
+	}
+}
+
+struct stats_ctx {
+	uint64_t values[sizeof(stat_defs) / sizeof(stat_defs[0])];
+	bool present[sizeof(stat_defs) / sizeof(stat_defs[0])];
+	bool received;
+};
+
+static int on_get_stats(uint8_t cmd, const struct nla_view *attrs, void *arg)
+{
+	struct stats_ctx *ctx = arg;
+	size_t i;
+
+	(void)cmd;
+	ctx->received = true;
+	for (i = 0; i < sizeof(stat_defs) / sizeof(stat_defs[0]); i++) {
+		int a = stat_defs[i].attr;
+
+		if (attrs[a].present && attrs[a].len >= sizeof(uint64_t)) {
+			ctx->values[i] = read_u64(&attrs[a]);
+			ctx->present[i] = true;
+		}
+	}
+	return 0;
+}
+
+static int cmd_set(struct genl_client *ctl, uint16_t fid, bool json,
+		   const char *iface, const char *ifname, const char *ip_str,
+		   const char *ports_spec, const char *reserve_spec, uint32_t budget)
+{
+	struct in_addr addr;
+	uint8_t *allowed = NULL;
+	uint8_t *blocked = NULL;
+	uint16_t *ports = NULL;
+	uint8_t *ab_buf = NULL;
+	size_t count = 0;
+	uint32_t ifindex = 0;
+	int nl_err = 0;
+	int rc = 1;
+
+	if (!ip_str || !ports_spec) {
+		fprintf(stderr, "ERROR: set requires --ip and --ports\n");
+		return 1;
+	}
+	if (inet_pton(AF_INET, ip_str, &addr) != 1 || addr.s_addr == 0) {
+		fprintf(stderr, "ERROR: invalid public IPv4 address '%s'\n", ip_str);
+		return 1;
+	}
+
+	allowed = calloc(65536, 1);
+	blocked = calloc(65536, 1);
+	ports = malloc(65536 * sizeof(uint16_t));
+	ab_buf = malloc(CTL_BUF_CAP);
+	if (!allowed || !blocked || !ports || !ab_buf) {
+		fprintf(stderr, "ERROR: out of memory\n");
+		goto out;
+	}
+
+	if (mark_port_spec(ports_spec, allowed) != 0)
+		goto out;
+	if (reserve_spec && mark_port_spec(reserve_spec, blocked) != 0)
+		goto out;
+
+	for (uint32_t p = 1; p <= 65535; p++) {
+		if (allowed[p] && !blocked[p])
+			ports[count++] = (uint16_t)p;
+	}
+	if (count == 0) {
+		fprintf(stderr, "ERROR: no usable ports left after reservations\n");
+		goto out;
+	}
+	if (sizeof(struct nlattr) + count * sizeof(uint16_t) > 0xffffU) {
+		fprintf(stderr, "ERROR: too many ports (%zu) for single netlink attribute\n", count);
+		goto out;
+	}
+
+	struct nla_buf ab = { .data = ab_buf, .cap = CTL_BUF_CAP - 128, .len = 0 };
+	if (pack_selector(&ab, iface, ifname, &ifindex) != 0)
+		goto out;
+	if (nla_put(&ab, MAPE_ATTR_PUBLIC_IP, &addr.s_addr, sizeof(addr.s_addr)) != 0 ||
+	    nla_put(&ab, MAPE_ATTR_PORTS, ports, count * sizeof(uint16_t)) != 0)
+		goto out;
+	if (budget > 0 && nla_put_u32(&ab, MAPE_ATTR_BUDGET, budget) != 0)
+		goto out;
+
+	if (genl_request(ctl, fid, NLM_F_REQUEST | NLM_F_ACK, MAPE_CMD_SET_POLICY,
+			 MAPE_SNAT_GENL_VERSION, ab.data, ab.len, NULL, NULL, &nl_err) != 0) {
+		fprintf(stderr, "ERROR: SET_POLICY failed: %s\n",
+			nl_err ? strerror(nl_err) : "netlink error");
+		goto out;
+	}
+
+	if (json) {
+		putchar('{');
+		printf("\"ok\":true,");
+		if (ifname) {
+			printf("\"ifname\":");
+			print_json_string(ifname);
+		} else {
+			printf("\"iface\":");
+			print_json_string(iface);
+			printf(",\"ifindex\":%u", ifindex);
+		}
+		printf(",\"public_ip\":");
+		print_json_string(ip_str);
+		printf(",\"port_count\":%zu}\n", count);
+	} else if (ifname) {
+		printf("set %s (ifname) ip=%s ports=%zu\n", ifname, ip_str, count);
+	} else {
+		printf("set %s (ifindex=%u) ip=%s ports=%zu\n", iface, ifindex, ip_str, count);
+	}
+	rc = 0;
+
+out:
+	free(allowed);
+	free(blocked);
+	free(ports);
+	free(ab_buf);
+	return rc;
+}
+
+static int cmd_del(struct genl_client *ctl, uint16_t fid, bool json,
+		   const char *iface, const char *ifname)
+{
+	uint8_t scratch[128];
+	struct nla_buf ab = { .data = scratch, .cap = sizeof(scratch), .len = 0 };
+	uint32_t ifindex = 0;
+	int nl_err = 0;
+
+	if (pack_selector(&ab, iface, ifname, &ifindex) != 0)
+		return 1;
+
+	if (genl_request(ctl, fid, NLM_F_REQUEST | NLM_F_ACK, MAPE_CMD_DEL_POLICY,
+			 MAPE_SNAT_GENL_VERSION, ab.data, ab.len, NULL, NULL, &nl_err) != 0) {
+		fprintf(stderr, "ERROR: DEL_POLICY failed: %s\n",
+			nl_err ? strerror(nl_err) : "netlink error");
+		return 1;
+	}
+
+	if (json) {
+		putchar('{');
+		printf("\"ok\":true,");
+		if (ifname) {
+			printf("\"ifname\":");
+			print_json_string(ifname);
+		} else {
+			printf("\"iface\":");
+			print_json_string(iface);
+			printf(",\"ifindex\":%u", ifindex);
+		}
+		printf("}\n");
+	} else if (ifname) {
+		printf("deleted %s (ifname)\n", ifname);
+	} else {
+		printf("deleted %s (ifindex=%u)\n", iface, ifindex);
+	}
+	return 0;
+}
+
+static int cmd_get(struct genl_client *ctl, uint16_t fid, bool json,
+		   const char *iface, const char *ifname)
+{
+	uint8_t scratch[128];
+	struct nla_buf ab = { .data = scratch, .cap = sizeof(scratch), .len = 0 };
+	struct policy_list list = { 0 };
+	int nl_err = 0;
+	bool single = (iface != NULL || ifname != NULL);
+	uint16_t flags = NLM_F_REQUEST;
+
+	if (single) {
+		if (pack_selector(&ab, iface, ifname, NULL) != 0)
+			return 1;
+	} else {
+		flags |= NLM_F_DUMP;
+	}
+
+	if (genl_request(ctl, fid, flags, MAPE_CMD_GET_POLICY,
+			 MAPE_SNAT_GENL_VERSION, ab.data, ab.len,
+			 on_get_policy, &list, &nl_err) != 0) {
+		fprintf(stderr, "ERROR: GET_POLICY failed: %s\n",
+			nl_err ? strerror(nl_err) : "netlink error");
+		free(list.items);
+		return 1;
+	}
+
+	if (single) {
+		if (list.count == 0) {
+			fprintf(stderr, "ERROR: GET_POLICY returned no data\n");
+			free(list.items);
+			return 1;
+		}
+		if (json) {
+			print_policy_json(&list.items[0]);
+			putchar('\n');
+		} else {
+			print_policy_text(&list.items[0]);
+		}
+	} else if (json) {
+		putchar('[');
+		for (size_t i = 0; i < list.count; i++) {
+			if (i > 0)
+				putchar(',');
+			print_policy_json(&list.items[i]);
+		}
+		printf("]\n");
+	} else if (list.count == 0) {
+		printf("(no policies)\n");
+	} else {
+		for (size_t i = 0; i < list.count; i++)
+			print_policy_text(&list.items[i]);
+	}
+
+	free(list.items);
+	return 0;
+}
+
+static int cmd_stats(struct genl_client *ctl, uint16_t fid, bool json)
+{
+	struct stats_ctx ctx = { 0 };
+	int nl_err = 0;
+	bool first = true;
+
+	if (genl_request(ctl, fid, NLM_F_REQUEST, MAPE_CMD_GET_STATS,
+			 MAPE_SNAT_GENL_VERSION, NULL, 0,
+			 on_get_stats, &ctx, &nl_err) != 0 || !ctx.received) {
+		fprintf(stderr, "ERROR: GET_STATS failed: %s\n",
+			nl_err ? strerror(nl_err) : "netlink error");
+		return 1;
+	}
+
+	if (json) {
+		putchar('{');
+		for (size_t i = 0; i < sizeof(stat_defs) / sizeof(stat_defs[0]); i++) {
+			if (!ctx.present[i])
+				continue;
+			if (!first)
+				putchar(',');
+			first = false;
+			printf("\"%s\":%" PRIu64, stat_defs[i].name, ctx.values[i]);
+		}
+		printf("}\n");
+	} else {
+		for (size_t i = 0; i < sizeof(stat_defs) / sizeof(stat_defs[0]); i++) {
+			if (ctx.present[i])
+				printf("%s=%" PRIu64 "\n", stat_defs[i].name, ctx.values[i]);
+		}
+	}
+	return 0;
+}
+
+static void usage(FILE *fp)
+{
+	fprintf(fp,
+		"Usage:\n"
+		"  mape-snat-ctl [--json] set (--ifname NAME | --iface NAME) --ip IP --ports RANGES [--reserve RANGES] [--budget N]\n"
+		"  mape-snat-ctl [--json] del (--ifname NAME | --iface NAME)\n"
+		"  mape-snat-ctl [--json] get [--ifname NAME | --iface NAME]\n"
+		"  mape-snat-ctl [--json] stats\n");
+}
+
+static const char *next_arg(int argc, char **argv, int *i, const char *opt)
+{
+	if (*i + 1 >= argc) {
+		fprintf(stderr, "ERROR: %s requires an argument\n", opt);
+		return NULL;
+	}
+	(*i)++;
+	return argv[*i];
+}
+
+int main(int argc, char **argv)
+{
+	bool json = false;
+	const char *cmd = NULL;
+	const char *iface = NULL;
+	const char *ifname = NULL;
+	const char *ip = NULL;
+	const char *ports = NULL;
+	const char *reserve = NULL;
+	uint32_t budget = 0;
+	int i = 1;
+
+	while (i < argc) {
+		if (strcmp(argv[i], "--json") == 0) {
+			json = true;
+			i++;
+		} else if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
+			usage(stdout);
+			return 0;
+		} else if (!cmd) {
+			cmd = argv[i++];
+			break;
+		}
+	}
+
+	if (!cmd) {
+		usage(stderr);
+		return 1;
+	}
+
+	for (; i < argc; i++) {
+		const char *a = argv[i];
+
+		if (strcmp(a, "--json") == 0) {
+			json = true;
+		} else if (strcmp(a, "--iface") == 0) {
+			iface = next_arg(argc, argv, &i, a);
+			if (!iface)
+				return 1;
+		} else if (strcmp(a, "--ifname") == 0) {
+			ifname = next_arg(argc, argv, &i, a);
+			if (!ifname)
+				return 1;
+		} else if (strcmp(a, "--ip") == 0) {
+			ip = next_arg(argc, argv, &i, a);
+			if (!ip)
+				return 1;
+		} else if (strcmp(a, "--ports") == 0) {
+			ports = next_arg(argc, argv, &i, a);
+			if (!ports)
+				return 1;
+		} else if (strcmp(a, "--reserve") == 0) {
+			reserve = next_arg(argc, argv, &i, a);
+			if (!reserve)
+				return 1;
+		} else if (strcmp(a, "--budget") == 0) {
+			const char *val = next_arg(argc, argv, &i, a);
+			char *end = NULL;
+			unsigned long parsed;
+
+			if (!val)
+				return 1;
+			errno = 0;
+			parsed = strtoul(val, &end, 10);
+			if (errno || !*val || (end && *end) || parsed > UINT32_MAX) {
+				fprintf(stderr, "ERROR: invalid --budget '%s'\n", val);
+				return 1;
+			}
+			budget = (uint32_t)parsed;
+		} else if (strcmp(a, "-h") == 0 || strcmp(a, "--help") == 0) {
+			usage(stdout);
+			return 0;
+		} else {
+			fprintf(stderr, "ERROR: unknown argument '%s'\n", a);
+			return 1;
+		}
+	}
+
+	struct genl_client ctl;
+	uint16_t fid = 0;
+	int rc;
+
+	if (genl_open(&ctl) != 0)
+		return 1;
+
+	rc = resolve_family_id(&ctl, &fid);
+	if (rc != 0) {
+		genl_close(&ctl);
+		return rc;
+	}
+
+	if (strcmp(cmd, "set") == 0)
+		rc = cmd_set(&ctl, fid, json, iface, ifname, ip, ports, reserve, budget);
+	else if (strcmp(cmd, "del") == 0)
+		rc = cmd_del(&ctl, fid, json, iface, ifname);
+	else if (strcmp(cmd, "get") == 0)
+		rc = cmd_get(&ctl, fid, json, iface, ifname);
+	else if (strcmp(cmd, "stats") == 0)
+		rc = cmd_stats(&ctl, fid, json);
+	else {
+		fprintf(stderr, "ERROR: unknown command '%s'\n", cmd);
+		usage(stderr);
+		rc = 1;
+	}
+
+	genl_close(&ctl);
+	return rc;
+}

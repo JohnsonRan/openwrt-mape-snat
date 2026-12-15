@@ -1,21 +1,24 @@
 # openwrt-mape-snat
 
-Can an optional OpenWrt component choose a free MAP-E source port across
-disjoint blocks **before** setting up SNAT? This is a local feasibility lab,
-not an installable driver or a replacement for luci-app-jp-ipoe.
+Cross-block MAP-E source NAT kernel module (`kmod-mape-snat`) and zero-dependency
+Generic Netlink control utility (`mape-snat-ctl`), built to work standalone or as
+an optional SNAT backend for `luci-app-jp-ipoe`.
 
-**Result so far:** Both `mape_probe.ko` and `mape_snat.ko` compile and pass modpost
-symbol checks on WSL Linux 7.3.8 and the OpenWrt mediatek/filogic 6.18.67 SDK.
-In addition, `mape_snat.ko` has been inserted and verified live inside a
-disposable 4-vCPU KVM Linux 6.18.67 VM (with `LOCKDEP` and `PROVE_RCU` enabled)
-via `make vm-test` across two back-to-back 3-namespace runs (`fw4` preemption &
-bypass coexistence, 32-way concurrent UDP, 16-way concurrent TCP across hot
-policy replacement, ICMP echo, cross-block exhaustion without leaking reserved
-ports, `NETDEV_UNREGISTER`, reaper drain, and clean `rmmod`/`insmod` reload with
-zero kernel/LOCKDEP diagnostics). Target ARM64 TR3000 hardware, flow offloading,
-and live NTT encapsulation remain untested; keep weighted nftables as the
-production path until target-device testing completes. See
-[evidence and limits](docs/feasibility.md).
+**Verification status:** Both `mape_probe.ko` and `mape_snat.ko` compile and pass
+modpost symbol checks on the OpenWrt `mediatek/filogic` 6.18.67 SDK (AArch64) and
+the disposable Linux 6.18.67 KVM VM kernel, and `openwrt/mape-snat/Makefile`
+packages `kmod-mape-snat` and `mape-snat-ctl` for OpenWrt (`aarch64_cortex-a53`). Inside
+a disposable 4-vCPU KVM Linux 6.18.67 VM (`LOCKDEP` + `PROVE_RCU`), `mape_snat.ko`
+passes back-to-back 3-namespace runs with both `mape-snat-ctl.py` and the C
+`mape-snat-ctl` binary (`fw4` preemption & bypass coexistence, 32-way concurrent
+UDP, 16-way concurrent TCP across hot policy replacement, ICMP echo, cross-block
+exhaustion without leaking reserved ports, `NETDEV_UNREGISTER`, `--ifname`
+pre-creation & tunnel recreation survival, reaper drain, and clean
+`rmmod`/`insmod` reload with zero kernel/LOCKDEP diagnostics). Live TR3000 router
+runtime, flow offloading, and NTT encapsulation remain untested on physical
+hardware until flashed; keep weighted nftables as the default fallback until
+verified on target hardware. See [evidence and limits](docs/feasibility.md) and
+[OpenWrt packaging](openwrt/README.md).
 
 ## Run on a Linux test host
 
@@ -38,10 +41,14 @@ a configured kernel output tree if needed. Build on a Linux filesystem.
 ## Scope
 
 - The kernel module consumes a prevalidated, immutable vector of allowed ports
-  over Generic Netlink (`mape_snat` family, managed via `tools/mape-snat-ctl.py`).
-  Port set calculation, forwarding reservations and netifd/fw4 integration remain external.
-- `mape_snat.ko` handles IPv4 TCP, UDP and ICMP on configured egress `ifindex`
-  policies; non-MAP-E interfaces pass through untouched for existing `fw4` NAT.
+  over Generic Netlink (`mape_snat` family, managed via `tools/mape-snat-ctl.c`
+  or `tools/mape-snat-ctl.py`). Port set calculation, forwarding reservations
+  and netifd/fw4 integration remain external (handled by `luci-app-jp-ipoe`).
+- Policies can match by `--ifname` (device-name match usable before netifd
+  creates `map-<cfg>`, surviving tunnel recreations until explicit deletion) or
+  by `--iface` (`ifindex` match, automatically removed on `NETDEV_UNREGISTER`).
+- `mape_snat.ko` handles IPv4 TCP, UDP and ICMP on configured egress policies;
+  non-MAP-E interfaces pass through untouched for existing `fw4` NAT.
 - No performance claim: userspace simulation counts are not throughput, CPU or packet loss.
 
 License: GPL-2.0-only.

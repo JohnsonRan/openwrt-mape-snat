@@ -12,7 +12,13 @@ import sys
 import threading
 import time
 
+CTL_BIN = os.environ.get("MAPE_SNAT_CTL")
 CTL = str(pathlib.Path(__file__).resolve().parent.parent / "tools" / "mape-snat-ctl.py")
+
+
+def ctl_argv(*args):
+    base = [CTL_BIN] if CTL_BIN else [sys.executable, CTL]
+    return [*base, "--json", *args]
 
 
 def check(cond, msg):
@@ -30,7 +36,7 @@ def netns_exec(ns, cmd, *, input_bytes=None, check_rc=True):
 
 
 def run_ctl(ns, *args):
-    res = netns_exec(ns, [sys.executable, CTL, "--json", *args], check_rc=False)
+    res = netns_exec(ns, ctl_argv(*args), check_rc=False)
     return res.returncode, res.stdout.decode(), res.stderr.decode()
 
 
@@ -218,7 +224,7 @@ for line in sys.stdin:
 
 def main():
     if sys.argv[1:] != ["--isolated"]:
-        probe = subprocess.run([sys.executable, CTL, "--json", "stats"],
+        probe = subprocess.run(ctl_argv("stats"),
                                capture_output=True, text=True)
         if probe.returncode == 2:
             print("SKIP: mape_snat Generic Netlink family is not loaded on this kernel; "
@@ -366,11 +372,49 @@ table ip fw4_sim {
         rc, out, err = run_ctl("ns_router", "get")
         check(rc == 0 and json.loads(out) == [], (rc, out, err))
 
+        # 8. --ifname policy: install BEFORE netdev exists & survive recreation.
+        rc, out, err = run_ctl("ns_router", "set", "--ifname", "veth-mape",
+                               "--ip", "192.0.2.1", "--ports", "3000-3002",
+                               "--reserve", "3002")
+        check(rc == 0, err)
+        rc, out, err = run_ctl("ns_router", "get", "--ifname", "veth-mape")
+        check(rc == 0, err)
+        pol_name = json.loads(out)
+        check(pol_name.get("ifname") == "veth-mape" and pol_name["port_count"] == 2, pol_name)
+
+        def setup_mape_link():
+            netns_exec("ns_router", ["ip", "link", "add", "veth-mape", "type", "veth", "peer", "name", "veth-w-mape"])
+            netns_exec("ns_router", ["ip", "link", "set", "veth-w-mape", "netns", "ns_wan"])
+            netns_exec("ns_router", ["ip", "addr", "add", "100.64.0.2/24", "dev", "veth-mape"])
+            netns_exec("ns_router", ["ip", "link", "set", "veth-mape", "up"])
+            netns_exec("ns_router", ["ip", "route", "add", "198.51.100.0/24", "via", "100.64.0.1", "dev", "veth-mape"])
+            netns_exec("ns_wan", ["ip", "addr", "add", "100.64.0.1/24", "dev", "veth-w-mape"])
+            netns_exec("ns_wan", ["ip", "link", "set", "veth-w-mape", "up"])
+            netns_exec("ns_wan", ["ip", "route", "replace", "192.0.2.0/24", "via", "100.64.0.2", "dev", "veth-w-mape"])
+
+        setup_mape_link()
+        u1 = lan_call({"op": "udp_burst", "n": 1, "host": "198.51.100.1", "port": 9201})[0]
+        check(u1["ok"] and u1["ip"] == "192.0.2.1" and u1["port"] in {3000, 3001}, u1)
+
+        # Delete and recreate with a new ifindex: ifname policy must persist and match.
+        netns_exec("ns_router", ["ip", "link", "del", "veth-mape"])
+        rc, out, err = run_ctl("ns_router", "get", "--ifname", "veth-mape")
+        check(rc == 0 and json.loads(out).get("ifname") == "veth-mape", (rc, out, err))
+
+        setup_mape_link()
+        u2 = lan_call({"op": "udp_burst", "n": 1, "host": "198.51.100.1", "port": 9201})[0]
+        check(u2["ok"] and u2["ip"] == "192.0.2.1" and u2["port"] in {3000, 3001}, u2)
+
+        rc, out, err = run_ctl("ns_router", "del", "--ifname", "veth-mape")
+        check(rc == 0, err)
+        rc, out, err = run_ctl("ns_router", "get")
+        check(rc == 0 and json.loads(out) == [], (rc, out, err))
+
         time.sleep(0.8)
         rc, out, err = run_ctl("ns_router", "stats")
         check(rc == 0, err)
         stats = json.loads(out)
-        check(stats["selected"] >= 55 and stats["icmp_mapped"] >= 4, stats)
+        check(stats["selected"] >= 57 and stats["icmp_mapped"] >= 4, stats)
         check(stats["exhausted"] >= 1, stats)
         check(stats["active_claims"] == 0 and stats["claims_reaped"] >= 1, stats)
 

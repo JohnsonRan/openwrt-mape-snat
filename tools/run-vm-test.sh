@@ -22,9 +22,9 @@ cp "$REPO_DIR/kernel/Kbuild" "$REPO_DIR/kernel/mape_probe.c" \
    "$REPO_DIR/kernel/mape_snat.c" "$REPO_DIR/kernel/mape_snat_uapi.h" \
    "$REPO_DIR/kernel/selector.h" "$STAGE/kernel/"
 cp "$REPO_DIR/tests/kmod_netns.py" "$STAGE/tests/"
-cp "$REPO_DIR/tools/mape-snat-ctl.py" "$STAGE/tools/"
+cp "$REPO_DIR/tools/mape-snat-ctl.py" "$REPO_DIR/tools/mape-snat-ctl.c" "$STAGE/tools/"
 
-make -C "$STAGE" KDIR="$VM_KDIR" probe
+make -C "$STAGE" KDIR="$VM_KDIR" probe ctl
 
 cat > "$STAGE/guest-test.sh" <<'EOF'
 #!/bin/sh
@@ -45,10 +45,10 @@ insmod build/probe/mape_snat.ko
 lsmod | grep -w mape_snat
 
 export PYTHONDONTWRITEBYTECODE=1
-echo "=== RUN 1: kmod_netns ==="
+echo "=== RUN 1: kmod_netns (Python CTL) ==="
 python3 tests/kmod_netns.py
-echo "=== RUN 2: kmod_netns (repeat netns exit/reinit) ==="
-python3 tests/kmod_netns.py
+echo "=== RUN 2: kmod_netns (C mape-snat-ctl, netns exit/reinit) ==="
+MAPE_SNAT_CTL="./build/mape-snat-ctl" python3 tests/kmod_netns.py
 
 rmmod mape_snat
 insmod build/probe/mape_snat.ko

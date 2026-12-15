@@ -38,6 +38,7 @@ enum mape_snat_attr {
 	MAPE_ATTR_STAT_NAT_FAIL,	/* u64: nf_nat_setup_info failures */
 	MAPE_ATTR_STAT_ICMP_MAPPED,	/* u64: mapped ICMP packets */
 	MAPE_ATTR_STAT_ACTIVE_CLAIMS,	/* u64: live entries in claim table */
+	MAPE_ATTR_IFNAME,		/* nul-terminated string: netdevice name */
 	__MAPE_ATTR_MAX,
 };
 

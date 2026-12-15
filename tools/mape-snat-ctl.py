@@ -47,6 +47,7 @@ MAPE_ATTR_STAT_CLAIMS_REAPED = 14
 MAPE_ATTR_STAT_NAT_FAIL = 15
 MAPE_ATTR_STAT_ICMP_MAPPED = 16
 MAPE_ATTR_STAT_ACTIVE_CLAIMS = 17
+MAPE_ATTR_IFNAME = 18
 
 STAT_NAMES = {
     MAPE_ATTR_STAT_SELECTED: "selected",
@@ -160,6 +161,9 @@ def expand_port_tokens(spec: str) -> list[int]:
         if "-" in raw:
             parts = raw.split("-", 1)
             lo, hi = int(parts[0], 10), int(parts[1], 10)
+        elif ":" in raw:
+            parts = raw.split(":", 1)
+            lo, hi = int(parts[0], 10), int(parts[1], 10)
         else:
             lo = hi = int(raw, 10)
         if lo < 1 or hi > 65535 or lo > hi:
@@ -169,19 +173,53 @@ def expand_port_tokens(spec: str) -> list[int]:
 
 
 def decode_policy(attrs: dict[int, bytes]) -> dict[str, object]:
-    ifindex = struct.unpack("=I", attrs[MAPE_ATTR_IFINDEX])[0]
-    try:
-        ifname = socket.if_indextoname(ifindex)
-    except OSError:
-        ifname = f"ifindex:{ifindex}"
-    return {
-        "ifindex": ifindex,
-        "iface": ifname,
-        "public_ip": socket.inet_ntoa(attrs[MAPE_ATTR_PUBLIC_IP]),
-        "port_count": struct.unpack("=I", attrs[MAPE_ATTR_PORT_COUNT])[0],
-        "budget": struct.unpack("=I", attrs[MAPE_ATTR_BUDGET])[0],
-        "stride": struct.unpack("=I", attrs[MAPE_ATTR_STRIDE])[0],
-    }
+    out: dict[str, object] = {}
+    if MAPE_ATTR_IFNAME in attrs:
+        out["ifname"] = attrs[MAPE_ATTR_IFNAME].rstrip(b"\x00").decode("utf-8", errors="replace")
+    else:
+        ifindex = struct.unpack("=I", attrs[MAPE_ATTR_IFINDEX])[0]
+        try:
+            ifname = socket.if_indextoname(ifindex)
+        except OSError:
+            ifname = f"ifindex:{ifindex}"
+        out["ifindex"] = ifindex
+        out["iface"] = ifname
+    out["public_ip"] = socket.inet_ntoa(attrs[MAPE_ATTR_PUBLIC_IP])
+    out["port_count"] = struct.unpack("=I", attrs[MAPE_ATTR_PORT_COUNT])[0]
+    out["budget"] = struct.unpack("=I", attrs[MAPE_ATTR_BUDGET])[0]
+    out["stride"] = struct.unpack("=I", attrs[MAPE_ATTR_STRIDE])[0]
+    return out
+
+
+def format_policy_text(item: dict[str, object]) -> str:
+    if "ifname" in item:
+        return (f"{item['ifname']} (ifname): ip={item['public_ip']} "
+                f"ports={item['port_count']} budget={item['budget']} stride={item['stride']}")
+    return (f"{item['iface']} (ifindex={item['ifindex']}): ip={item['public_ip']} "
+            f"ports={item['port_count']} budget={item['budget']} stride={item['stride']}")
+
+
+def add_selector_args(parser: argparse.ArgumentParser, required: bool) -> None:
+    grp = parser.add_mutually_exclusive_group(required=required)
+    grp.add_argument("--iface", default=None, help="Existing interface name (resolved to ifindex)")
+    grp.add_argument("--ifname", default=None, help="Interface name match (does not require device to exist yet)")
+
+
+def pack_selector(args: argparse.Namespace) -> tuple[list[tuple[int, bytes]], dict[str, object], str]:
+    if args.ifname is not None:
+        if not args.ifname or "/" in args.ifname or len(args.ifname.encode("utf-8")) >= 16:
+            raise ValueError(f"invalid interface name: {args.ifname}")
+        return (
+            [(MAPE_ATTR_IFNAME, args.ifname.encode("utf-8") + b"\x00")],
+            {"ifname": args.ifname},
+            f"{args.ifname} (ifname)",
+        )
+    ifindex = socket.if_nametoindex(args.iface)
+    return (
+        [(MAPE_ATTR_IFINDEX, struct.pack("=I", ifindex))],
+        {"iface": args.iface, "ifindex": ifindex},
+        f"{args.iface} (ifindex={ifindex})",
+    )
 
 
 def main() -> int:
@@ -190,17 +228,17 @@ def main() -> int:
     sub = parser.add_subparsers(dest="cmd", required=True)
 
     p_set = sub.add_parser("set", help="Install or replace policy for interface")
-    p_set.add_argument("--iface", required=True)
+    add_selector_args(p_set, required=True)
     p_set.add_argument("--ip", required=True)
     p_set.add_argument("--ports", required=True, help="Comma/space separated ports or lo-hi ranges")
     p_set.add_argument("--reserve", default="", help="Reserved ports/ranges to exclude")
     p_set.add_argument("--budget", type=int, default=0, help="Max probe budget (0 = module default)")
 
     p_del = sub.add_parser("del", help="Delete policy for interface")
-    p_del.add_argument("--iface", required=True)
+    add_selector_args(p_del, required=True)
 
     p_get = sub.add_parser("get", help="Query policy for interface or dump all")
-    p_get.add_argument("--iface", default=None)
+    add_selector_args(p_get, required=False)
 
     sub.add_parser("stats", help="Show netns diagnostic statistics")
 
@@ -216,7 +254,7 @@ def main() -> int:
             raise
 
         if args.cmd == "set":
-            ifindex = socket.if_nametoindex(args.iface)
+            sel_attrs, sel_meta, sel_label = pack_selector(args)
             public_ip = socket.inet_aton(args.ip)
             allowed = expand_port_tokens(args.ports)
             blocked = set(expand_port_tokens(args.reserve)) if args.reserve.strip() else set()
@@ -225,7 +263,7 @@ def main() -> int:
                 print("ERROR: no usable ports left after reservations", file=sys.stderr)
                 return 1
             attrs = [
-                (MAPE_ATTR_IFINDEX, struct.pack("=I", ifindex)),
+                *sel_attrs,
                 (MAPE_ATTR_PUBLIC_IP, public_ip),
                 (MAPE_ATTR_PORTS, struct.pack(f"={len(ports)}H", *ports)),
             ]
@@ -233,31 +271,27 @@ def main() -> int:
                 attrs.append((MAPE_ATTR_BUDGET, struct.pack("=I", args.budget)))
             ctl.request(fid, NLM_F_REQUEST | NLM_F_ACK, MAPE_CMD_SET_POLICY,
                         MAPE_SNAT_GENL_VERSION, attrs)
-            res = {"ok": True, "iface": args.iface, "ifindex": ifindex,
+            res = {"ok": True, **sel_meta,
                    "public_ip": args.ip, "port_count": len(ports)}
             print(json.dumps(res) if args.json else
-                  f"set {args.iface} (ifindex={ifindex}) ip={args.ip} ports={len(ports)}")
+                  f"set {sel_label} ip={args.ip} ports={len(ports)}")
             return 0
 
         if args.cmd == "del":
-            ifindex = socket.if_nametoindex(args.iface)
+            sel_attrs, sel_meta, sel_label = pack_selector(args)
             ctl.request(fid, NLM_F_REQUEST | NLM_F_ACK, MAPE_CMD_DEL_POLICY,
-                        MAPE_SNAT_GENL_VERSION,
-                        [(MAPE_ATTR_IFINDEX, struct.pack("=I", ifindex))])
-            res = {"ok": True, "iface": args.iface, "ifindex": ifindex}
-            print(json.dumps(res) if args.json else f"deleted {args.iface} (ifindex={ifindex})")
+                        MAPE_SNAT_GENL_VERSION, sel_attrs)
+            res = {"ok": True, **sel_meta}
+            print(json.dumps(res) if args.json else f"deleted {sel_label}")
             return 0
 
         if args.cmd == "get":
-            if args.iface:
-                ifindex = socket.if_nametoindex(args.iface)
+            if args.iface is not None or args.ifname is not None:
+                sel_attrs, _, _ = pack_selector(args)
                 replies = ctl.request(fid, NLM_F_REQUEST, MAPE_CMD_GET_POLICY,
-                                      MAPE_SNAT_GENL_VERSION,
-                                      [(MAPE_ATTR_IFINDEX, struct.pack("=I", ifindex))])
+                                      MAPE_SNAT_GENL_VERSION, sel_attrs)
                 item = decode_policy(replies[0][1])
-                print(json.dumps(item) if args.json else
-                      f"{item['iface']} (ifindex={item['ifindex']}): ip={item['public_ip']} "
-                      f"ports={item['port_count']} budget={item['budget']} stride={item['stride']}")
+                print(json.dumps(item) if args.json else format_policy_text(item))
             else:
                 replies = ctl.request(fid, NLM_F_REQUEST | NLM_F_DUMP,
                                       MAPE_CMD_GET_POLICY, MAPE_SNAT_GENL_VERSION, [])
@@ -268,8 +302,7 @@ def main() -> int:
                     print("(no policies)")
                 else:
                     for item in items:
-                        print(f"{item['iface']} (ifindex={item['ifindex']}): ip={item['public_ip']} "
-                              f"ports={item['port_count']} budget={item['budget']} stride={item['stride']}")
+                        print(format_policy_text(item))
             return 0
 
         if args.cmd == "stats":

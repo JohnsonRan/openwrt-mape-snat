@@ -44,7 +44,9 @@
 struct mape_policy {
 	struct list_head list;
 	struct rcu_head rcu;
+	bool by_ifindex;
 	int ifindex;
+	char ifname[IFNAMSIZ];
 	__be32 public_ip;
 	u32 count;
 	u32 budget;
@@ -363,26 +365,55 @@ static int mape_try_claim_port(unsigned short port, void *data)
 	return 0;
 }
 
-static struct mape_policy *mape_policy_find_rcu(const struct mape_net *mnet,
-						int ifindex)
+static struct mape_policy *mape_policy_find_key_rcu(const struct mape_net *mnet,
+						    bool by_ifindex,
+						    int ifindex,
+						    const char *ifname)
 {
 	struct mape_policy *pol;
 
 	list_for_each_entry_rcu(pol, &mnet->policies, list) {
-		if (pol->ifindex == ifindex)
+		if (by_ifindex) {
+			if (pol->by_ifindex && pol->ifindex == ifindex)
+				return pol;
+		} else if (!pol->by_ifindex && strcmp(pol->ifname, ifname) == 0) {
 			return pol;
+		}
 	}
 	return NULL;
 }
 
-static struct mape_policy *mape_policy_find_locked(const struct mape_net *mnet,
-						   int ifindex)
+static struct mape_policy *mape_policy_match_dev_rcu(const struct mape_net *mnet,
+						     const struct net_device *dev)
+{
+	struct mape_policy *pol, *name_match = NULL;
+
+	list_for_each_entry_rcu(pol, &mnet->policies, list) {
+		if (pol->by_ifindex) {
+			if (pol->ifindex == dev->ifindex)
+				return pol;
+		} else if (!name_match &&
+			   strncmp(pol->ifname, dev->name, IFNAMSIZ) == 0) {
+			name_match = pol;
+		}
+	}
+	return name_match;
+}
+
+static struct mape_policy *mape_policy_find_key_locked(const struct mape_net *mnet,
+						       bool by_ifindex,
+						       int ifindex,
+						       const char *ifname)
 {
 	struct mape_policy *pol;
 
 	list_for_each_entry(pol, &mnet->policies, list) {
-		if (pol->ifindex == ifindex)
+		if (by_ifindex) {
+			if (pol->by_ifindex && pol->ifindex == ifindex)
+				return pol;
+		} else if (!pol->by_ifindex && strcmp(pol->ifname, ifname) == 0) {
 			return pol;
+		}
 	}
 	return NULL;
 }
@@ -405,7 +436,7 @@ static unsigned int mape_snat_hook(void *priv, struct sk_buff *skb,
 		return NF_ACCEPT;
 
 	rcu_read_lock();
-	pol = mape_policy_find_rcu(mnet, state->out->ifindex);
+	pol = mape_policy_match_dev_rcu(mnet, state->out);
 	if (!pol) {
 		rcu_read_unlock();
 		return NF_ACCEPT;
@@ -508,6 +539,7 @@ static const struct nla_policy mape_snat_policy[MAPE_ATTR_MAX + 1] = {
 	[MAPE_ATTR_STAT_NAT_FAIL]	= { .type = NLA_U64 },
 	[MAPE_ATTR_STAT_ICMP_MAPPED]	= { .type = NLA_U64 },
 	[MAPE_ATTR_STAT_ACTIVE_CLAIMS]	= { .type = NLA_U64 },
+	[MAPE_ATTR_IFNAME]		= { .type = NLA_NUL_STRING, .len = IFNAMSIZ - 1 },
 };
 
 static int mape_ensure_hook_locked(struct net *net, struct mape_net *mnet)
@@ -551,6 +583,36 @@ static void mape_maybe_unhook_locked(struct net *net, struct mape_net *mnet)
 	nf_ct_netns_put(net, NFPROTO_IPV4);
 }
 
+static int mape_parse_selector(struct genl_info *info, bool *by_ifindex,
+			       int *ifindex, char ifname[IFNAMSIZ])
+{
+	bool has_ifindex = info->attrs[MAPE_ATTR_IFINDEX] != NULL;
+	bool has_ifname = info->attrs[MAPE_ATTR_IFNAME] != NULL;
+	ssize_t len;
+	u32 ifindex_u32;
+
+	if (has_ifindex == has_ifname)
+		return -EINVAL;
+
+	if (has_ifindex) {
+		ifindex_u32 = nla_get_u32(info->attrs[MAPE_ATTR_IFINDEX]);
+		if (!ifindex_u32 || ifindex_u32 > INT_MAX)
+			return -EINVAL;
+		*by_ifindex = true;
+		*ifindex = (int)ifindex_u32;
+		ifname[0] = '\0';
+		return 0;
+	}
+
+	len = nla_strscpy(ifname, info->attrs[MAPE_ATTR_IFNAME], IFNAMSIZ);
+	if (len < 1 || strchr(ifname, '/'))
+		return -EINVAL;
+
+	*by_ifindex = false;
+	*ifindex = 0;
+	return 0;
+}
+
 static int mape_cmd_set_policy(struct sk_buff *skb, struct genl_info *info)
 {
 	struct net *net = genl_info_net(info);
@@ -558,19 +620,21 @@ static int mape_cmd_set_policy(struct sk_buff *skb, struct genl_info *info)
 	struct mape_policy *pol, *old;
 	unsigned long *seen;
 	const u16 *ports;
-	u32 ifindex_u32, count, budget, stride, i;
+	char ifname[IFNAMSIZ];
+	bool by_ifindex = false;
+	int ifindex = 0;
+	u32 count, budget, stride, i;
 	__be32 public_ip;
 	size_t ports_bytes;
 	bool dev_exists;
 	int err;
 
-	if (!info->attrs[MAPE_ATTR_IFINDEX] ||
-	    !info->attrs[MAPE_ATTR_PUBLIC_IP] ||
-	    !info->attrs[MAPE_ATTR_PORTS])
-		return -EINVAL;
+	err = mape_parse_selector(info, &by_ifindex, &ifindex, ifname);
+	if (err)
+		return err;
 
-	ifindex_u32 = nla_get_u32(info->attrs[MAPE_ATTR_IFINDEX]);
-	if (!ifindex_u32 || ifindex_u32 > INT_MAX)
+	if (!info->attrs[MAPE_ATTR_PUBLIC_IP] ||
+	    !info->attrs[MAPE_ATTR_PORTS])
 		return -EINVAL;
 
 	public_ip = nla_get_be32(info->attrs[MAPE_ATTR_PUBLIC_IP]);
@@ -585,11 +649,13 @@ static int mape_cmd_set_policy(struct sk_buff *skb, struct genl_info *info)
 	if (!count || count > 65535)
 		return -EINVAL;
 
-	rcu_read_lock();
-	dev_exists = dev_get_by_index_rcu(net, (int)ifindex_u32) != NULL;
-	rcu_read_unlock();
-	if (!dev_exists)
-		return -ENODEV;
+	if (by_ifindex) {
+		rcu_read_lock();
+		dev_exists = dev_get_by_index_rcu(net, ifindex) != NULL;
+		rcu_read_unlock();
+		if (!dev_exists)
+			return -ENODEV;
+	}
 
 	ports = nla_data(info->attrs[MAPE_ATTR_PORTS]);
 	seen = bitmap_zalloc(65536, GFP_KERNEL);
@@ -623,7 +689,9 @@ static int mape_cmd_set_policy(struct sk_buff *skb, struct genl_info *info)
 	if (!pol)
 		return -ENOMEM;
 
-	pol->ifindex = (int)ifindex_u32;
+	pol->by_ifindex = by_ifindex;
+	pol->ifindex = ifindex;
+	strscpy(pol->ifname, ifname, IFNAMSIZ);
 	pol->public_ip = public_ip;
 	pol->count = count;
 	pol->budget = budget;
@@ -644,7 +712,8 @@ static int mape_cmd_set_policy(struct sk_buff *skb, struct genl_info *info)
 		return err;
 	}
 
-	old = mape_policy_find_locked(mnet, pol->ifindex);
+	old = mape_policy_find_key_locked(mnet, pol->by_ifindex, pol->ifindex,
+					  pol->ifname);
 	if (old) {
 		list_replace_rcu(&old->list, &pol->list);
 		kvfree_rcu(old, rcu);
@@ -661,17 +730,17 @@ static int mape_cmd_del_policy(struct sk_buff *skb, struct genl_info *info)
 	struct net *net = genl_info_net(info);
 	struct mape_net *mnet = net_generic(net, mape_net_id);
 	struct mape_policy *old;
-	u32 ifindex_u32;
+	char ifname[IFNAMSIZ];
+	bool by_ifindex = false;
+	int ifindex = 0;
+	int err;
 
-	if (!info->attrs[MAPE_ATTR_IFINDEX])
-		return -EINVAL;
-
-	ifindex_u32 = nla_get_u32(info->attrs[MAPE_ATTR_IFINDEX]);
-	if (!ifindex_u32 || ifindex_u32 > INT_MAX)
-		return -EINVAL;
+	err = mape_parse_selector(info, &by_ifindex, &ifindex, ifname);
+	if (err)
+		return err;
 
 	mutex_lock(&mnet->lock);
-	old = mape_policy_find_locked(mnet, (int)ifindex_u32);
+	old = mape_policy_find_key_locked(mnet, by_ifindex, ifindex, ifname);
 	if (!old) {
 		mutex_unlock(&mnet->lock);
 		return -ENOENT;
@@ -686,8 +755,8 @@ static int mape_cmd_del_policy(struct sk_buff *skb, struct genl_info *info)
 }
 
 static int mape_fill_policy(struct sk_buff *skb, u32 portid, u32 seq, int flags,
-			    int ifindex, __be32 public_ip, u32 count,
-			    u32 budget, u32 stride)
+			    bool by_ifindex, int ifindex, const char *ifname,
+			    __be32 public_ip, u32 count, u32 budget, u32 stride)
 {
 	void *hdr;
 
@@ -696,7 +765,8 @@ static int mape_fill_policy(struct sk_buff *skb, u32 portid, u32 seq, int flags,
 	if (!hdr)
 		return -EMSGSIZE;
 
-	if (nla_put_u32(skb, MAPE_ATTR_IFINDEX, (u32)ifindex) ||
+	if ((by_ifindex ? nla_put_u32(skb, MAPE_ATTR_IFINDEX, (u32)ifindex)
+			: nla_put_string(skb, MAPE_ATTR_IFNAME, ifname)) ||
 	    nla_put_be32(skb, MAPE_ATTR_PUBLIC_IP, public_ip) ||
 	    nla_put_u32(skb, MAPE_ATTR_PORT_COUNT, count) ||
 	    nla_put_u32(skb, MAPE_ATTR_BUDGET, budget) ||
@@ -715,20 +785,20 @@ static int mape_cmd_get_policy(struct sk_buff *skb, struct genl_info *info)
 	struct mape_net *mnet = net_generic(net, mape_net_id);
 	struct mape_policy *pol;
 	struct sk_buff *msg;
-	u32 ifindex_u32, count = 0, budget = 0, stride = 0;
+	char ifname[IFNAMSIZ];
+	bool by_ifindex = false;
+	int ifindex = 0;
+	u32 count = 0, budget = 0, stride = 0;
 	__be32 public_ip = 0;
 	bool found = false;
 	int err;
 
-	if (!info->attrs[MAPE_ATTR_IFINDEX])
-		return -EINVAL;
-
-	ifindex_u32 = nla_get_u32(info->attrs[MAPE_ATTR_IFINDEX]);
-	if (!ifindex_u32 || ifindex_u32 > INT_MAX)
-		return -EINVAL;
+	err = mape_parse_selector(info, &by_ifindex, &ifindex, ifname);
+	if (err)
+		return err;
 
 	rcu_read_lock();
-	pol = mape_policy_find_rcu(mnet, (int)ifindex_u32);
+	pol = mape_policy_find_key_rcu(mnet, by_ifindex, ifindex, ifname);
 	if (pol) {
 		found = true;
 		public_ip = pol->public_ip;
@@ -746,8 +816,8 @@ static int mape_cmd_get_policy(struct sk_buff *skb, struct genl_info *info)
 		return -ENOMEM;
 
 	err = mape_fill_policy(msg, info->snd_portid, info->snd_seq, 0,
-			       (int)ifindex_u32, public_ip, count, budget,
-			       stride);
+			       by_ifindex, ifindex, ifname, public_ip, count,
+			       budget, stride);
 	if (err) {
 		nlmsg_free(msg);
 		return err;
@@ -772,7 +842,8 @@ static int mape_cmd_dump_policy(struct sk_buff *skb, struct netlink_callback *cb
 		}
 		if (mape_fill_policy(skb, NETLINK_CB(cb->skb).portid,
 				     cb->nlh->nlmsg_seq, NLM_F_MULTI,
-				     pol->ifindex, pol->public_ip, pol->count,
+				     pol->by_ifindex, pol->ifindex, pol->ifname,
+				     pol->public_ip, pol->count,
 				     pol->budget, pol->stride))
 			break;
 		idx++;
@@ -889,7 +960,7 @@ static int mape_netdev_event(struct notifier_block *nb, unsigned long event,
 		return NOTIFY_DONE;
 
 	mutex_lock(&mnet->lock);
-	old = mape_policy_find_locked(mnet, dev->ifindex);
+	old = mape_policy_find_key_locked(mnet, true, dev->ifindex, NULL);
 	if (old) {
 		list_del_rcu(&old->list);
 		mnet->policy_count--;
