@@ -104,6 +104,8 @@ struct mape_net {
 	struct net *net;
 	struct work_struct unhook_work;
 	unsigned int policy_count;
+	/* Bumped under lock on every policy list change; never 0 (see dump). */
+	unsigned int policy_gen;
 	bool hook_registered;
 	bool reap_stop;
 	struct nf_hook_ops nat_hook;
@@ -393,6 +395,17 @@ static struct mape_policy *mape_policy_match_dev_rcu(const struct mape_net *mnet
 		}
 	}
 	return name_match;
+}
+
+/*
+ * Netlink skips the consistency check while cb->seq is 0, so the generation
+ * skips 0 on wrap. Readers use READ_ONCE without the lock.
+ */
+static void mape_policy_gen_bump_locked(struct mape_net *mnet)
+{
+	unsigned int gen = mnet->policy_gen + 1;
+
+	WRITE_ONCE(mnet->policy_gen, gen ? gen : 1);
 }
 
 static struct mape_policy *mape_policy_find_key_locked(const struct mape_net *mnet,
@@ -757,6 +770,7 @@ static int mape_cmd_set_policy(struct sk_buff *skb, struct genl_info *info)
 		list_add_rcu(&pol->list, &mnet->policies);
 		mnet->policy_count++;
 	}
+	mape_policy_gen_bump_locked(mnet);
 	mutex_unlock(&mnet->lock);
 	return 0;
 }
@@ -784,6 +798,7 @@ static int mape_cmd_del_policy(struct sk_buff *skb, struct genl_info *info)
 
 	list_del_rcu(&old->list);
 	mnet->policy_count--;
+	mape_policy_gen_bump_locked(mnet);
 	kvfree_rcu(old, rcu);
 	mape_maybe_unhook_locked(net, mnet);
 	mutex_unlock(&mnet->lock);
@@ -791,13 +806,16 @@ static int mape_cmd_del_policy(struct sk_buff *skb, struct genl_info *info)
 }
 
 static int mape_fill_policy(struct sk_buff *skb, u32 portid, u32 seq, int flags,
-			    const struct mape_policy *pol, u8 cmd)
+			    const struct mape_policy *pol, u8 cmd,
+			    struct netlink_callback *cb)
 {
 	void *hdr;
 
 	hdr = genlmsg_put(skb, portid, seq, &mape_snat_family, flags, cmd);
 	if (!hdr)
 		return -EMSGSIZE;
+	if (cb)
+		genl_dump_check_consistent(cb, hdr);
 
 	if ((pol->by_ifindex ? nla_put_u32(skb, MAPE_ATTR_IFINDEX, pol->ifindex)
 			     : nla_put_string(skb, MAPE_ATTR_IFNAME, pol->ifname)) ||
@@ -855,7 +873,7 @@ static int mape_cmd_get_policy(struct sk_buff *skb, struct genl_info *info)
 	rcu_read_lock();
 	pol = mape_policy_find_key_rcu(mnet, by_ifindex, ifindex, ifname);
 	err = pol ? mape_fill_policy(msg, info->snd_portid, info->snd_seq, 0,
-				     pol, cmd) : -ENOENT;
+				     pol, cmd, NULL) : -ENOENT;
 	rcu_read_unlock();
 	if (err) {
 		nlmsg_free(msg);
@@ -873,6 +891,13 @@ static int mape_cmd_dump_policy(struct sk_buff *skb, struct netlink_callback *cb
 	long skip = cb->args[0];
 	long idx = 0;
 
+	/*
+	 * The walk resumes by position, so a list change between batches can
+	 * skip or repeat a policy. Netlink then marks the next message and
+	 * NLMSG_DONE with NLM_F_DUMP_INTR; clients must retry the dump.
+	 */
+	cb->seq = READ_ONCE(mnet->policy_gen);
+
 	rcu_read_lock();
 	list_for_each_entry_rcu(pol, &mnet->policies, list) {
 		if (idx < skip) {
@@ -881,7 +906,7 @@ static int mape_cmd_dump_policy(struct sk_buff *skb, struct netlink_callback *cb
 		}
 		if (mape_fill_policy(skb, NETLINK_CB(cb->skb).portid,
 				     cb->nlh->nlmsg_seq, NLM_F_MULTI,
-				     pol, MAPE_CMD_GET_POLICY))
+				     pol, MAPE_CMD_GET_POLICY, cb))
 			break;
 		idx++;
 	}
@@ -1011,6 +1036,7 @@ static int mape_netdev_event(struct notifier_block *nb, unsigned long event,
 	if (old) {
 		list_del_rcu(&old->list);
 		mnet->policy_count--;
+		mape_policy_gen_bump_locked(mnet);
 		kvfree_rcu(old, rcu);
 		if (!mnet->policy_count)
 			schedule_work(&mnet->unhook_work);
@@ -1030,6 +1056,7 @@ static int __net_init mape_net_init(struct net *net)
 
 	mutex_init(&mnet->lock);
 	INIT_LIST_HEAD(&mnet->policies);
+	mnet->policy_gen = 1;
 	mnet->net = net;
 	INIT_WORK(&mnet->unhook_work, mape_unhook_work);
 	INIT_DELAYED_WORK(&mnet->reaper, mape_claim_reaper);

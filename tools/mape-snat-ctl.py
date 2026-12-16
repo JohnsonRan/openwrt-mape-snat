@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: GPL-2.0-only
 """Zero-dependency Generic Netlink client for the mape_snat kernel module."""
 import argparse
+import errno
 import json
 import os
 import re
@@ -14,6 +15,8 @@ NLM_F_REQUEST = 0x01
 NLM_F_MULTI = 0x02
 NLM_F_ACK = 0x04
 NLM_F_DUMP = 0x300
+NLM_F_DUMP_INTR = 0x10
+DUMP_RETRIES = 5
 
 NLMSG_ERROR = 2
 NLMSG_DONE = 3
@@ -120,6 +123,7 @@ class GenlClient:
         self.sock.sendall(nlhdr + genlhdr + payload)
 
         replies: list[tuple[int, dict[int, bytes]]] = []
+        dump_intr = False
         while True:
             data = self.sock.recv(65536)
             pos = 0
@@ -132,6 +136,8 @@ class GenlClient:
                 pos += nla_align(msg_len)
                 if msg_seq != seq:
                     continue
+                if msg_flags & NLM_F_DUMP_INTR:
+                    dump_intr = True
                 if msg_type == NLMSG_ERROR:
                     err = struct.unpack_from("=i", body, 0)[0]
                     if err < 0:
@@ -148,7 +154,20 @@ class GenlClient:
                     done = True
             if done:
                 break
+        if dump_intr:
+            # Drained, but entries may be skipped or repeated: caller retries.
+            raise BlockingIOError(errno.EAGAIN, "policy list changed during dump")
         return replies
+
+    def dump(self, nl_type: int, cmd: int, version: int,
+             attrs: list[tuple[int, bytes]]) -> list[tuple[int, dict[int, bytes]]]:
+        for attempt in range(DUMP_RETRIES):
+            try:
+                return self.request(nl_type, NLM_F_REQUEST | NLM_F_DUMP, cmd, version, attrs)
+            except BlockingIOError:
+                if attempt + 1 == DUMP_RETRIES:
+                    raise
+        raise AssertionError("unreachable")
 
     def get_family_id(self, name: str = MAPE_SNAT_GENL_NAME) -> int:
         replies = self.request(
@@ -329,8 +348,7 @@ def main() -> int:
                 if args.show_ports and not args.json:
                     print(f"port_ranges={item['port_ranges']}")
             else:
-                replies = ctl.request(fid, NLM_F_REQUEST | NLM_F_DUMP,
-                                      MAPE_CMD_GET_POLICY, MAPE_SNAT_GENL_VERSION, [])
+                replies = ctl.dump(fid, MAPE_CMD_GET_POLICY, MAPE_SNAT_GENL_VERSION, [])
                 items = [decode_policy(a) for _, a in replies]
                 if args.json:
                     print(json.dumps(items))

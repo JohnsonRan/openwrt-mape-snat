@@ -144,7 +144,9 @@ model as an atomic conntrack allocator.
   was retired, the post-claim recheck catches the confirmed entry, releases the
   new claim and advances to the next port.
 - **Control plane & teardown:** Both clients support compact dumps and an
-  admin-only `GET_POLICY_DETAIL` query. The latter returns metadata and an
+  admin-only `GET_POLICY_DETAIL` query. A dump resumes by list position, so a
+  policy change between batches sets `NLM_F_DUMP_INTR`; both clients then
+  discard the listing and retry up to five times. The latter returns metadata and an
   8,192-byte bitmap from one RCU snapshot. Bit `p % 8` of byte `p / 8`
   represents port `p`; bit zero is forbidden. SET accepts either the original
   host-order u16 list or this bitmap. Clients use the bitmap only when the

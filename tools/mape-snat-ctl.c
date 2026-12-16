@@ -27,7 +27,12 @@
 #define NLA_TYPE_MASK ~((uint16_t)(NLA_F_NESTED | NLA_F_NET_BYTEORDER))
 #endif
 
+#ifndef NLM_F_DUMP_INTR
+#define NLM_F_DUMP_INTR 0x10
+#endif
+
 #define CTL_BUF_CAP 131072U
+#define DUMP_RETRIES 5
 #define MAX_POLICY_ATTRS (MAPE_ATTR_MAX + 1)
 
 struct nla_buf {
@@ -249,6 +254,7 @@ static int genl_request(struct genl_client *c, uint16_t nl_type, uint16_t flags,
 	struct nla_view parsed[MAX_POLICY_ATTRS];
 	uint32_t seq = ++c->seq;
 	bool done = false;
+	bool dump_intr = false;
 
 	if (nl_errno_out)
 		*nl_errno_out = 0;
@@ -313,6 +319,9 @@ static int genl_request(struct genl_client *c, uint16_t nl_type, uint16_t flags,
 				continue;
 			}
 
+			if (msg.nlmsg_flags & NLM_F_DUMP_INTR)
+				dump_intr = true;
+
 			if (msg.nlmsg_type == NLMSG_ERROR) {
 				struct nlmsgerr nle;
 
@@ -353,6 +362,12 @@ static int genl_request(struct genl_client *c, uint16_t nl_type, uint16_t flags,
 		}
 	}
 
+	/* The dump was drained; its contents may skip or repeat entries. */
+	if (dump_intr) {
+		if (nl_errno_out)
+			*nl_errno_out = EAGAIN;
+		return -1;
+	}
 	return 0;
 }
 
@@ -829,10 +844,20 @@ static int cmd_get(struct genl_client *ctl, uint16_t fid, bool json,
 
 	uint8_t cmd = show_ports ? MAPE_CMD_GET_POLICY_DETAIL : MAPE_CMD_GET_POLICY;
 
-	if (genl_request(ctl, fid, flags, cmd,
-			 MAPE_SNAT_GENL_VERSION, ab.data, ab.len,
-			 on_get_policy, &list, &nl_err) != 0) {
+	for (int attempt = 0;; attempt++) {
+		if (genl_request(ctl, fid, flags, cmd,
+				 MAPE_SNAT_GENL_VERSION, ab.data, ab.len,
+				 on_get_policy, &list, &nl_err) == 0)
+			break;
+		/* Policies changed mid-dump: discard the partial list and retry. */
+		if (!single && nl_err == EAGAIN && attempt + 1 < DUMP_RETRIES) {
+			free(list.items);
+			memset(&list, 0, sizeof(list));
+			continue;
+		}
 		fprintf(stderr, "ERROR: GET_POLICY failed: %s\n",
+			nl_err == EAGAIN && !single ?
+			"policy list kept changing during dump" :
 			nl_err ? strerror(nl_err) : "netlink error");
 		free(list.items);
 		return 1;

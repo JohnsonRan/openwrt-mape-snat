@@ -225,6 +225,46 @@ for line in sys.stdin:
 '''
 
 
+DUMP_PROBE = r'''
+import importlib.util, json, struct, subprocess, sys
+
+spec = importlib.util.spec_from_file_location("ctl", sys.argv[1])
+m = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(m)
+mutate = json.loads(sys.argv[2])
+
+fid = m.GenlClient().get_family_id()
+# A fresh socket: an earlier large recv would grow the first batch to 32 KiB.
+c = m.GenlClient()
+seq = 1
+genl = struct.pack("=BBH", m.MAPE_CMD_GET_POLICY, m.MAPE_SNAT_GENL_VERSION, 0)
+c.sock.sendall(struct.pack("=IHHII", 20, fid, m.NLM_F_REQUEST | m.NLM_F_DUMP,
+                           seq, c.pid) + genl)
+names, intr, done, first = [], False, False, True
+while not done:
+    data = c.sock.recv(65536)
+    pos = 0
+    while pos + 16 <= len(data):
+        ln, typ, flags, s, _ = struct.unpack_from("=IHHII", data, pos)
+        body = data[pos + 16:pos + ln]
+        pos += m.nla_align(ln)
+        if s != seq:
+            continue
+        intr |= bool(flags & m.NLM_F_DUMP_INTR)
+        if typ in (m.NLMSG_DONE, m.NLMSG_ERROR):
+            done = True
+            break
+        name = m.parse_nlas(body[4:]).get(m.MAPE_ATTR_IFNAME, b"")
+        names.append(name.rstrip(b"\0").decode())
+    # The first batch (~4 KiB) is built at sendmsg; later batches and DONE
+    # are built on recv, so a change here lands mid-dump.
+    if first and mutate:
+        subprocess.run(mutate, check=True, capture_output=True)
+    first = False
+print(json.dumps({"count": len(names), "unique": len(set(names)), "intr": intr}))
+'''
+
+
 def main():
     if sys.argv[1:] != ["--isolated"]:
         probe = subprocess.run(ctl_argv("stats"),
@@ -345,6 +385,34 @@ table ip fw4_sim {
                     ["--ifname", "valid", "--budget", "4294967296"]):
             rc, _, err = run_ctl("ns_router", "set", "--ip", "192.0.2.1", "--ports", "1234", *bad)
             check(rc != 0 and "Traceback" not in err, (bad, err))
+
+        # Policy dump spans several batches; a change between them must set
+        # NLM_F_DUMP_INTR so clients discard the skipped/repeated listing.
+        dump_names = [f"dump{i:03d}" for i in range(120)]
+        for name in dump_names:
+            rc, _, err = run_ctl("ns_router", "set", "--ifname", name,
+                                 "--ip", "192.0.2.1", "--ports", "1234")
+            check(rc == 0, err)
+
+        def dump_probe(mutate):
+            res = netns_exec("ns_router", [sys.executable, "-c", DUMP_PROBE, CTL,
+                                           json.dumps(mutate)])
+            return json.loads(res.stdout)
+
+        quiet = dump_probe([])
+        check(quiet == {"count": 120, "unique": 120, "intr": False}, quiet)
+        racy = dump_probe(ctl_argv("set", "--ifname", "dump120",
+                                   "--ip", "192.0.2.1", "--ports", "1234"))
+        check(racy["intr"], racy)
+        dump_names.append("dump120")
+        rc, out, err = run_ctl("ns_router", "get")
+        check(rc == 0, err)
+        listed = [p.get("ifname") for p in json.loads(out)]
+        check(sorted(listed) == dump_names, listed)
+        for name in dump_names:
+            rc, _, err = run_ctl("ns_router", "del", "--ifname", name)
+            check(rc == 0, err)
+        wait_unhook()
 
         rc, out, err = run_ctl("ns_router", "set", "--iface", "veth-mape",
                                "--ip", "192.0.2.1", "--ports", "1250,1252,2000-2031",
