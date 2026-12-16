@@ -101,6 +101,11 @@ reach index 15 because `13 * 619 % 1004 == 15`.
 | Identical start | 1 | 15 |
 | Atomic ticket for start only | 15 | 1 |
 | Ticket + atomic pending claim | 16 | 0 |
+| Random start + atomic pending claim | 16 | 0 |
+
+The module uses the last row. The claim, not distinct starts, prevents
+duplicates, so the start can be random. A sequential ticket would let
+anyone who sees one mapping predict the next public port (RFC 6056).
 
 A temporary claim protects only cooperating writers. A production design
 needs bounded memory, keys including namespace, zone, protocol, remote
@@ -214,9 +219,10 @@ network namespaces (`ns_lan` → `ns_router` → `ns_wan`):
   leaking `1251` or falling through to nftables, while a 4th flow to another
   destination reuses `{1250, 1252}`.
 - **Control and search boundaries:** Both clients round-trip 32,765, 32,766
-  and 65,535 ports plus a sparse large set. With 64 of 65 ports occupied, a
-  replacement preserves the ticket and rescues the last slot on probe 65.
-  An explicit budget of 64 then causes the expected budget drop.
+  and 65,535 ports plus a sparse large set. With all 65 ports towards one
+  endpoint occupied, a search without a positive budget continues past
+  probe 64 and reports exhaustion, whatever its random start. An explicit
+  budget of 64 then causes the expected budget drop.
 - **Cleanup & reload:** Racing a replacement with link deletion leaves no
   policy or hook. The reaper drains `active_claims` to `0`
   (`selected: 122, extended: 1, exhausted: 1, budget_miss: 1, claims_reaped: 122`).

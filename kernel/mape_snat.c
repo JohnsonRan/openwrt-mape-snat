@@ -60,7 +60,6 @@ struct mape_policy {
 	u32 count;
 	u32 budget;
 	u32 stride;
-	atomic_t ticket;
 	u8 port_bits[MAPE_SNAT_BITMAP_BYTES];
 	/* ports[0..count-1] followed by precomputed hybrid order[0..count-1]. */
 	u16 data[];
@@ -974,7 +973,11 @@ static unsigned int mape_snat_hook(void *priv, struct sk_buff *skb,
 	}
 
 	if (rc != MAPE_FOUND) {
-		start = (unsigned int)atomic_fetch_add_relaxed(1, &pol->ticket) % pol->count;
+		/* Not a counter: a sequential start would let anyone who sees
+		 * one mapping predict the next public port (RFC 6056). Claims,
+		 * not distinct starts, keep concurrent flows apart.
+		 */
+		start = get_random_u32_below(pol->count);
 		limit = pol->auto_budget ? min_t(u32, pol->budget, MAPE_SNAT_FAST_PROBES)
 					 : pol->budget;
 
@@ -1263,7 +1266,6 @@ static int mape_cmd_set_policy(struct sk_buff *skb, struct genl_info *info)
 	/* Count throttling via budget_miss instead of logging in the packet path. */
 	ratelimit_set_flags(&pol->extend_limit, RATELIMIT_MSG_ON_RELEASE);
 	pol->stride = stride;
-	atomic_set(&pol->ticket, 0);
 	if (bits) {
 		u32 n = 0;
 
@@ -1326,7 +1328,6 @@ static int mape_cmd_set_policy(struct sk_buff *skb, struct genl_info *info)
 		bool disabled_eim = (old->flags & MAPE_POLICY_F_EIM_UDP) &&
 				    !(pol->flags & MAPE_POLICY_F_EIM_UDP);
 
-		atomic_set(&pol->ticket, atomic_read(&old->ticket));
 		list_replace_rcu(&old->list, &pol->list);
 		kvfree_rcu(old, rcu);
 		if (disabled_eim)

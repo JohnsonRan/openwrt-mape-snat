@@ -578,29 +578,32 @@ table ip fw4_sim {
         rc, out, err = run_ctl("ns_router", "get")
         check(rc == 0 and json.loads(out) == [], (rc, out, err))
 
-        # 9. Fill 64 ports. On replacement the ticket is 64; the final hybrid
-        # offset for 65 entries is 27 (stride 38), so slot 26 is probed last.
+        # 9. Fill all 65 ports towards one endpoint. Wherever the random start
+        # lands, the first 64 probes are busy; without a positive budget the
+        # throttled continuation walks the 65th and reports exhaustion, while
+        # an explicit budget of 64 stops short and reports a budget miss.
         wait_unhook()
         policy = ("set", "--iface", "veth-mape", "--ip", "192.0.2.1", "--ports", "4000-4064")
-        rc, _, err = run_ctl("ns_router", *policy, "--reserve", "4026")
-        check(rc == 0, err)
-        udp = {"op": "udp_burst", "host": "198.51.100.1", "port": 9204, "timeout": 2}
-        filled = lan_call(dict(udp, n=64, source=15000))
-        check({r["port"] for r in filled if r["ok"]} == set(range(4000, 4065)) - {4026}, filled)
-        before = read_stats()
         rc, _, err = run_ctl("ns_router", *policy)
         check(rc == 0, err)
-        rescued = lan_call(dict(udp, n=1, source=15100))[0]
-        check(rescued["ok"] and rescued["port"] == 4026, rescued)
+        udp = {"op": "udp_burst", "host": "198.51.100.1", "port": 9204, "timeout": 2}
+        filled = lan_call(dict(udp, n=65, source=15000))
+        check({r["port"] for r in filled if r["ok"]} == set(range(4000, 4065)), filled)
+        time.sleep(0.2)  # let the per-policy continuation rate limit refill
+        before = read_stats()
+        check(not lan_call(dict(udp, n=1, source=15100, timeout=0.25))[0]["ok"],
+              "expected exhaustion drop after continuation")
         resumed = read_stats()
-        check(resumed["extended"] == before["extended"] + 1, resumed)
+        check(resumed["extended"] == before["extended"] + 1 and
+              resumed["exhausted"] == before["exhausted"] + 1 and
+              resumed["budget_miss"] == before["budget_miss"], resumed)
 
         rc, _, err = run_ctl("ns_router", *policy, "--budget", "64")
         check(rc == 0, err)
         check(not lan_call(dict(udp, n=1, source=15101, timeout=0.25))[0]["ok"], "expected budget drop")
         after = read_stats()
-        check(after["extended"] == before["extended"] + 1 and
-              after["budget_miss"] == before["budget_miss"] + 1, after)
+        check(after["extended"] == resumed["extended"] and
+              after["budget_miss"] == resumed["budget_miss"] + 1, after)
 
         # Compete with an ifindex replacement. Either SET result is valid;
         # the removed device must never leave a policy or hook behind.
