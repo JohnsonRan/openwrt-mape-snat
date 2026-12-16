@@ -111,13 +111,14 @@ while True:
             ihl = (pkt[0] & 0x0f) * 4
             src_ip = socket.inet_ntoa(pkt[12:16])
             icmp_pkt = pkt[ihl:]
-            if len(icmp_pkt) < 8 or icmp_pkt[0] != 8:
+            if len(icmp_pkt) < 8 or icmp_pkt[0] not in (8, 13):
                 continue
-            _, _, _, ident, seq = struct.unpack("!BBHHH", icmp_pkt[:8])
-            print(json.dumps({"icmp": {"src_ip": src_ip, "id": ident, "seq": seq}}), flush=True)
-            reply = struct.pack("!BBHHH", 0, 0, 0, ident, seq) + icmp_pkt[8:]
-            reply = reply[:2] + struct.pack("!H", checksum(reply)) + reply[4:]
-            s.sendmsg([reply], ancdata, 0, (src_ip, 0))
+            itype, _, _, ident, seq = struct.unpack("!BBHHH", icmp_pkt[:8])
+            print(json.dumps({"icmp": {"type": itype, "src_ip": src_ip, "id": ident, "seq": seq}}), flush=True)
+            if itype == 8:
+                reply = struct.pack("!BBHHH", 0, 0, 0, ident, seq) + icmp_pkt[8:]
+                reply = reply[:2] + struct.pack("!H", checksum(reply)) + reply[4:]
+                s.sendmsg([reply], ancdata, 0, (src_ip, 0))
 '''
 
 LAN_WORKER = r'''
@@ -245,12 +246,15 @@ for line in sys.stdin:
         print(json.dumps(res), flush=True)
     elif op == "icmp_echo":
         host, ids = req["host"], req["ids"]
+        req_type = req.get("type", 8)
+        rep_type = req.get("reply_type", 0)
         raw = socket.socket(socket.AF_INET, socket.SOCK_RAW, socket.IPPROTO_ICMP)
         raw.settimeout(1.0)
         got = []
         try:
             for seq, ident in enumerate(ids, 1):
-                pkt = struct.pack("!BBHHH", 8, 0, 0, ident, seq) + f"ping-{ident}".encode()
+                body = struct.pack("!III", 0, 0, 0) if req_type == 13 else f"ping-{ident}".encode()
+                pkt = struct.pack("!BBHHH", req_type, 0, 0, ident, seq) + body
                 pkt = pkt[:2] + struct.pack("!H", checksum(pkt)) + pkt[4:]
                 raw.sendto(pkt, (host, 0))
                 deadline = time.monotonic() + 1.0
@@ -258,7 +262,7 @@ for line in sys.stdin:
                     rx, _ = raw.recvfrom(2048)
                     ihl = (rx[0] & 0x0f) * 4
                     icmp_rx = rx[ihl:]
-                    if len(icmp_rx) >= 8 and icmp_rx[0] == 0:
+                    if len(icmp_rx) >= 8 and icmp_rx[0] == rep_type:
                         _, _, _, rid, rseq = struct.unpack("!BBHHH", icmp_rx[:8])
                         if rid == ident and rseq == seq:
                             got.append(rid)
@@ -434,6 +438,16 @@ table ip fw4_sim {
             rc, _, err = run_ctl("ns_router", "set", "--ip", "192.0.2.1", "--ports", "1234", *bad)
             check(rc != 0 and "Traceback" not in err, (bad, err))
 
+        # A refused SET whose port list nearly fills one attribute must fail
+        # promptly: its error ACK used to overflow the client's receive buffer.
+        refused = subprocess.run(
+            ["ip", "netns", "exec", "ns_router", "setpriv", "--bounding-set=-net_admin",
+             *ctl_argv("set", "--ifname", "refused", "--ip", "192.0.2.1",
+                       "--ports", "1024-33760")],
+            capture_output=True, text=True, timeout=20)
+        check(refused.returncode != 0 and "Operation not permitted" in refused.stderr and
+              "Traceback" not in refused.stderr, refused.stderr)
+
         # Policy dump spans several batches; a change between them must set
         # NLM_F_DUMP_INTR so clients discard the skipped/repeated listing.
         dump_names = [f"dump{i:03d}" for i in range(120)]
@@ -485,12 +499,21 @@ table ip fw4_sim {
         tcp_ports = [p for _, p in tcp16]
         check(len(set(tcp_ports)) == 16 and set(tcp_ports).issubset(allowed_pool), tcp16)
 
-        # 4. ICMP Echo end-to-end with raw WAN ID verification.
+        # 4. ICMP Echo and Timestamp end-to-end with raw WAN ID verification.
         orig_ids = [1111, 2222, 3333, 4444]
         replies = lan_call({"op": "icmp_echo", "host": "198.51.100.1", "ids": orig_ids})
         check(replies == orig_ids, (replies, orig_ids))
         icmp_seen = [json.loads(wan_proc.stdout.readline())["icmp"] for _ in orig_ids]
-        check(all(ev["src_ip"] == "192.0.2.1" and ev["id"] in allowed_pool for ev in icmp_seen), icmp_seen)
+        check(all(ev["type"] == 8 and ev["src_ip"] == "192.0.2.1" and ev["id"] in allowed_pool
+                  for ev in icmp_seen), icmp_seen)
+
+        ts_ids = [5555, 6666]
+        ts_replies = lan_call({"op": "icmp_echo", "host": "198.51.100.1", "ids": ts_ids,
+                               "type": 13, "reply_type": 14})
+        check(ts_replies == ts_ids, (ts_replies, ts_ids))
+        ts_seen = [json.loads(wan_proc.stdout.readline())["icmp"] for _ in ts_ids]
+        check(all(ev["type"] == 13 and ev["src_ip"] == "192.0.2.1" and ev["id"] in allowed_pool
+                  for ev in ts_seen), ts_seen)
 
         # 5. Atomic hot policy replacement -> tighten to 2 ports {1250, 1252} (1251 reserved).
         rc, _, err = run_ctl("ns_router", "set", "--iface", "veth-mape",
@@ -568,29 +591,32 @@ table ip fw4_sim {
         rc, out, err = run_ctl("ns_router", "get")
         check(rc == 0 and json.loads(out) == [], (rc, out, err))
 
-        # 9. Fill 64 ports. On replacement the ticket is 64; the final hybrid
-        # offset for 65 entries is 27 (stride 38), so slot 26 is probed last.
+        # 9. Fill all 65 ports towards one endpoint. Wherever the random start
+        # lands, the first 64 probes are busy; without a positive budget the
+        # throttled continuation walks the 65th and reports exhaustion, while
+        # an explicit budget of 64 stops short and reports a budget miss.
         wait_unhook()
         policy = ("set", "--iface", "veth-mape", "--ip", "192.0.2.1", "--ports", "4000-4064")
-        rc, _, err = run_ctl("ns_router", *policy, "--reserve", "4026")
-        check(rc == 0, err)
-        udp = {"op": "udp_burst", "host": "198.51.100.1", "port": 9204, "timeout": 2}
-        filled = lan_call(dict(udp, n=64, source=15000))
-        check({r["port"] for r in filled if r["ok"]} == set(range(4000, 4065)) - {4026}, filled)
-        before = read_stats()
         rc, _, err = run_ctl("ns_router", *policy)
         check(rc == 0, err)
-        rescued = lan_call(dict(udp, n=1, source=15100))[0]
-        check(rescued["ok"] and rescued["port"] == 4026, rescued)
+        udp = {"op": "udp_burst", "host": "198.51.100.1", "port": 9204, "timeout": 2}
+        filled = lan_call(dict(udp, n=65, source=15000))
+        check({r["port"] for r in filled if r["ok"]} == set(range(4000, 4065)), filled)
+        time.sleep(0.2)  # let the per-policy continuation rate limit refill
+        before = read_stats()
+        check(not lan_call(dict(udp, n=1, source=15100, timeout=0.25))[0]["ok"],
+              "expected exhaustion drop after continuation")
         resumed = read_stats()
-        check(resumed["extended"] == before["extended"] + 1, resumed)
+        check(resumed["extended"] == before["extended"] + 1 and
+              resumed["exhausted"] == before["exhausted"] + 1 and
+              resumed["budget_miss"] == before["budget_miss"], resumed)
 
         rc, _, err = run_ctl("ns_router", *policy, "--budget", "64")
         check(rc == 0, err)
         check(not lan_call(dict(udp, n=1, source=15101, timeout=0.25))[0]["ok"], "expected budget drop")
         after = read_stats()
-        check(after["extended"] == before["extended"] + 1 and
-              after["budget_miss"] == before["budget_miss"] + 1, after)
+        check(after["extended"] == resumed["extended"] and
+              after["budget_miss"] == resumed["budget_miss"] + 1, after)
 
         # Compete with an ifindex replacement. Either SET result is valid;
         # the removed device must never leave a policy or hook behind.
@@ -695,6 +721,34 @@ table ip fw4_sim {
         # Socket 31001 still hits its sticky EIM port a["port"] for a new destination.
         a_again = lan_call({"op": "udp_eim", "source": 31001, "targets": [["198.51.100.1", 9203]]})[0]
         check(a_again["ok"] and a_again["port"] == a["port"], (a, a_again))
+
+        # Explicit --budget stays a hard cap under --eim: occupy a["port"] on
+        # 9205 (keeping EIM enabled so 31001's cache survives), then restore
+        # {5000, 5002} with --budget 1. 31001's cached conflict spends the sole
+        # probe and must budget-miss instead of spilling into the other port.
+        other_port = 5002 if a["port"] == 5000 else 5000
+        rc, _, err = run_ctl("ns_router", "set", "--ifname", "veth-mape",
+                             "--ip", "192.0.2.1", "--ports", str(a["port"]), "--eim")
+        check(rc == 0, err)
+        occ = lan_call({"op": "udp_eim", "source": 31002, "targets": [["198.51.100.1", 9205]]})[0]
+        check(occ["ok"] and occ["port"] == a["port"], occ)
+        rc, _, err = run_ctl("ns_router", "set", "--ifname", "veth-mape",
+                             "--ip", "192.0.2.1", "--ports", "5000-5002",
+                             "--reserve", "5001", "--eim", "--budget", "1")
+        check(rc == 0, err)
+        bcap_before = read_stats()
+        bcap_drop = lan_call({"op": "udp_eim", "source": 31001, "targets": [["198.51.100.1", 9205]], "timeout": 0.25})[0]
+        check(not bcap_drop["ok"], f"expected --eim --budget 1 drop on cached conflict, got {bcap_drop}")
+        bcap_after = read_stats()
+        check(bcap_after["eim_conflicts"] == bcap_before["eim_conflicts"] + 1 and
+              bcap_after["budget_miss"] == bcap_before["budget_miss"] + 1 and
+              bcap_after["exhausted"] == bcap_before["exhausted"], (bcap_before, bcap_after))
+        rc, _, err = run_ctl("ns_router", "set", "--ifname", "veth-mape",
+                             "--ip", "192.0.2.1", "--ports", "5000-5002",
+                             "--reserve", "5001", "--eim", "--budget", "2")
+        check(rc == 0, err)
+        bcap_ok = lan_call({"op": "udp_eim", "source": 31001, "targets": [["198.51.100.1", 9205]]})[0]
+        check(bcap_ok["ok"] and bcap_ok["port"] == other_port, (other_port, bcap_ok))
 
         # TCP stays unaffected by UDP EIM counters.
         tcp_before = read_stats()

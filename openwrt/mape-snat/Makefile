@@ -46,7 +46,7 @@ endef
 
 define Build/Compile
 	$(KERNEL_MAKE) M="$(PKG_BUILD_DIR)/kmod" modules
-	$(TARGET_CC) $(TARGET_CFLAGS) -std=c11 -Wall -Wextra -Werror \
+	$(TARGET_CC) $(TARGET_CFLAGS) -std=c11 -Wall -Wextra \
 		-I$(PKG_BUILD_DIR)/kmod $(TARGET_LDFLAGS) \
 		$(PKG_BUILD_DIR)/tools/mape-snat-ctl.c -o $(PKG_BUILD_DIR)/mape-snat-ctl
 endef

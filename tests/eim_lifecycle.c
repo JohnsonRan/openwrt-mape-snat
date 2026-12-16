@@ -536,13 +536,25 @@ struct tuple_db {
 	bool taken[8][65536];
 };
 
+enum eim_filter {
+	EIM_ANY = 0,
+	EIM_FREE_ONLY,
+	EIM_USED_ONLY,
+};
+
 struct cand_ctx {
 	struct claim_table *claims;
 	struct eim_table *eim;
 	struct tuple_db *db;
 	struct mock_ct *ct;
 	uint8_t dst_idx;
-	bool prefer_eim_free;
+	enum eim_filter eim_filter;
+	uint16_t skip_port1;
+	uint16_t skip_port2;
+	unsigned int probes_used;
+	unsigned int probe_limit;
+	unsigned int eim_skipped;
+	bool budget_capped;
 };
 
 static bool db_taken(struct tuple_db *db, uint8_t dst_idx, uint16_t port)
@@ -559,8 +571,23 @@ static int try_claim(unsigned short port, void *data)
 {
 	struct cand_ctx *c = data;
 
-	if (c->prefer_eim_free && c->eim && atomic_load(&c->eim->port_use[port]) > 0)
+	if (port == c->skip_port1 || port == c->skip_port2)
 		return 1;
+	if (c->eim_filter != EIM_ANY && c->eim) {
+		bool used = atomic_load(&c->eim->port_use[port]) > 0;
+
+		if (c->eim_filter == EIM_FREE_ONLY && used) {
+			c->eim_skipped++;
+			return 1;
+		}
+		if (c->eim_filter == EIM_USED_ONLY && !used)
+			return 1;
+	}
+	if (c->probe_limit && c->probes_used >= c->probe_limit) {
+		c->budget_capped = true;
+		return 1;
+	}
+	c->probes_used++;
 	if (db_taken(c->db, c->dst_idx, port))
 		return 1;
 	struct claim_key k = {
@@ -605,7 +632,8 @@ static uint16_t simulate_flow(struct claim_table *claims, struct eim_table *eim,
 		.db = db,
 		.ct = ct,
 		.dst_idx = dst_idx,
-		.prefer_eim_free = false,
+		.eim_filter = EIM_ANY,
+		.probe_limit = count,
 	};
 	unsigned short port = 0;
 	uint16_t cached = 0;
@@ -619,6 +647,7 @@ static uint16_t simulate_flow(struct claim_table *claims, struct eim_table *eim,
 				rc = MAPE_FOUND;
 				hit = true;
 			} else {
+				ctx.skip_port1 = cached;
 				conflict = true;
 			}
 		} else {
@@ -629,18 +658,30 @@ static uint16_t simulate_flow(struct claim_table *claims, struct eim_table *eim,
 	if (rc != MAPE_FOUND) {
 		unsigned int start = atomic_fetch_add(ticket, 1) % count;
 
-		ctx.prefer_eim_free = true;
+		ctx.eim_filter = EIM_FREE_ONLY;
+		ctx.eim_skipped = 0;
 		rc = mape_select_order(ports, order, count, start, count, try_claim, &ctx, &port);
-		ctx.prefer_eim_free = false;
-		if (rc != MAPE_FOUND)
-			rc = mape_select_order(ports, order, count, start, count, try_claim, &ctx, &port);
+		if (rc != MAPE_FOUND && ctx.eim_skipped) {
+			if (ctx.probes_used >= ctx.probe_limit) {
+				ctx.budget_capped = true;
+			} else {
+				ctx.eim_filter = EIM_USED_ONLY;
+				rc = mape_select_order(ports, order, count, start, count, try_claim, &ctx, &port);
+			}
+		}
+		ctx.eim_filter = EIM_ANY;
 	}
 	assert(rc == MAPE_FOUND);
+	assert(ctx.probes_used <= count);
 
 	if (!hit && !conflict) {
 		uint16_t winner = eim_publish(eim, &ek, port, ct, now, force_update, port_bits, &anchored);
 
 		if (winner != port) {
+			ctx.eim_filter = EIM_ANY;
+			ctx.probe_limit = 0;
+			ctx.skip_port1 = 0;
+			ctx.skip_port2 = 0;
 			if (!try_claim(winner, &ctx)) {
 				port = winner;
 				hit = true;
@@ -1036,6 +1077,94 @@ static void test_concurrent_same_key_race(void)
 	puts("PASS: concurrent first-flow race on one key converges on one public port");
 }
 
+static void test_eim_budget_cap(void)
+{
+	struct claim_table claims;
+	struct eim_table eim;
+	struct tuple_db db = { .lock = PTHREAD_MUTEX_INITIALIZER };
+	unsigned short ports[65], order[65], port = 0;
+	uint8_t bits[MAPE_SNAT_BITMAP_BYTES] = { 0 };
+	struct mock_ct *ct = ct_alloc();
+	enum mape_result rc;
+
+	claim_table_init(&claims, 0x5555u);
+	eim_table_init(&eim, 0x6666u);
+	assert(mape_build_hybrid_order(order, 65, 16) == 65);
+	for (unsigned int i = 0; i < 65; i++) {
+		ports[i] = (unsigned short)(23000 + i);
+		mape_port_set(bits, ports[i]);
+		db.taken[0][ports[i]] = true;
+		if (i < 30)
+			atomic_store(&eim.port_use[ports[i]], 1);
+	}
+
+	/* Mixed EIM-free and EIM-used busy pool: Pass 1 + Pass 2 must share
+	 * the explicit budget of 64 without duplicate probes.
+	 */
+	struct cand_ctx ctx = {
+		.claims = &claims,
+		.eim = &eim,
+		.db = &db,
+		.ct = ct,
+		.dst_idx = 0,
+		.eim_filter = EIM_FREE_ONLY,
+		.probe_limit = 64,
+	};
+	rc = mape_select_order(ports, order, 65, 0, 64, try_claim, &ctx, &port);
+	assert(rc == MAPE_BUDGET && ctx.eim_skipped > 0);
+	ctx.eim_filter = EIM_USED_ONLY;
+	rc = mape_select_order(ports, order, 65, 0, 64, try_claim, &ctx, &port);
+	assert(rc == MAPE_BUDGET && ctx.probes_used == 64);
+
+	/* Cached conflict consumes 1 probe from budget 1; remaining ports are not tried. */
+	unsigned short order2[2];
+	assert(mape_build_hybrid_order(order2, 2, 16) == 2);
+	db.taken[0][ports[1]] = false;
+	memset(&ctx, 0, sizeof(ctx));
+	ctx.claims = &claims;
+	ctx.eim = &eim;
+	ctx.db = &db;
+	ctx.ct = ct;
+	ctx.dst_idx = 0;
+	ctx.probe_limit = 1;
+	assert(try_claim(ports[0], &ctx) == 1);
+	ctx.skip_port1 = ports[0];
+	ctx.eim_filter = EIM_FREE_ONLY;
+	rc = mape_select_order(ports, order2, 2, 0, 1, try_claim, &ctx, &port);
+	if (rc != MAPE_FOUND && ctx.eim_skipped && ctx.probes_used >= ctx.probe_limit)
+		ctx.budget_capped = true;
+	if (rc != MAPE_FOUND && ctx.budget_capped)
+		rc = MAPE_BUDGET;
+	assert(rc == MAPE_BUDGET && ctx.probes_used == 1);
+
+	/* With budget 2 on a 2-port pool, skip_port1 lets the 2nd probe find ports[1]. */
+	memset(&ctx, 0, sizeof(ctx));
+	ctx.claims = &claims;
+	ctx.eim = &eim;
+	ctx.db = &db;
+	ctx.ct = ct;
+	ctx.dst_idx = 0;
+	ctx.probe_limit = 2;
+	assert(try_claim(ports[0], &ctx) == 1);
+	ctx.skip_port1 = ports[0];
+	ctx.eim_filter = EIM_FREE_ONLY;
+	rc = mape_select_order(ports, order2, 2, 0, 2, try_claim, &ctx, &port);
+	if (rc != MAPE_FOUND && ctx.eim_skipped) {
+		ctx.eim_filter = EIM_USED_ONLY;
+		rc = mape_select_order(ports, order2, 2, 0, 2, try_claim, &ctx, &port);
+	}
+	assert(rc == MAPE_FOUND && port == ports[1] && ctx.probes_used == 2);
+
+	for (unsigned int i = 0; i < 30; i++)
+		atomic_store(&eim.port_use[ports[i]], 0);
+	ct_put(ct);
+	claim_sweep(&claims, true);
+	eim_table_destroy(&eim);
+	claim_table_destroy(&claims);
+	assert(atomic_load(&live_ct_allocs) == 0);
+	puts("PASS: EIM Pass 1 + Pass 2 share explicit budget without exceeding or duplicating probes");
+}
+
 int main(void)
 {
 	test_pass1_pass2_migration_and_conflict();
@@ -1043,5 +1172,6 @@ int main(void)
 	test_bucket_eviction();
 	test_concurrent_eim_storm();
 	test_concurrent_same_key_race();
+	test_eim_budget_cap();
 	return 0;
 }

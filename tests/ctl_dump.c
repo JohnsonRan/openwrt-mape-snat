@@ -35,11 +35,12 @@ static ssize_t mock_recv(int fd, void *buf, size_t len, int flags);
 #undef recv
 #undef sendto
 
-enum scenario { CLEAN, CLEAN_EIM, DONE_EIO, INTR_ONCE, INTR_ALWAYS };
+enum scenario { CLEAN, CLEAN_EIM, DONE_EIO, INTR_ONCE, INTR_ALWAYS, TRUNCATED, MALFORMED };
 
 static enum scenario scenario;
 static uint32_t last_seq;
 static int sends;
+static int recvs;
 
 static ssize_t mock_sendto(int fd, const void *buf, size_t len, int flags,
 			   const struct sockaddr *addr, socklen_t alen)
@@ -84,8 +85,13 @@ static ssize_t mock_recv(int fd, void *buf, size_t len, int flags)
 	size_t n = 0;
 
 	(void)fd;
-	(void)flags;
 	assert(len >= 512);
+	assert(flags & MSG_TRUNC);
+	/* A client that keeps reading after a bad datagram would spin here. */
+	assert(++recvs < 16);
+	/* With MSG_TRUNC the kernel reports the length of the whole datagram. */
+	if (scenario == TRUNCATED)
+		return (ssize_t)len + 1;
 	if (scenario == INTR_ALWAYS || (scenario == INTR_ONCE && sends == 1))
 		intr = NLM_F_DUMP_INTR;
 	if (scenario == DONE_EIO)
@@ -103,6 +109,14 @@ static ssize_t mock_recv(int fd, void *buf, size_t len, int flags)
 	n += put_msg((uint8_t *)buf + n, 0x20, NLM_F_MULTI | intr, pol, GENL_HDRLEN + ab.len);
 	n += put_msg((uint8_t *)buf + n, NLMSG_DONE, NLM_F_MULTI | intr,
 		     &done_err, sizeof(done_err));
+	if (scenario == MALFORMED) {
+		struct nlmsghdr h;
+
+		/* The first message claims more bytes than the datagram holds. */
+		memcpy(&h, buf, sizeof(h));
+		h.nlmsg_len = (uint32_t)n + 64;
+		memcpy(buf, &h, sizeof(h));
+	}
 	return (ssize_t)n;
 }
 
@@ -124,6 +138,7 @@ static int run_get(enum scenario s, int *printed, bool *saw_eim_true, bool *saw_
 	assert(c.tx && c.rx);
 	scenario = s;
 	sends = 0;
+	recvs = 0;
 
 	fflush(stdout);
 	dup2(fileno(out), STDOUT_FILENO);
@@ -152,10 +167,24 @@ static int run_get(enum scenario s, int *printed, bool *saw_eim_true, bool *saw_
 	return rc;
 }
 
+static void cap_ack(void)
+{
+	struct genl_client c;
+	int on = 0;
+	socklen_t len = sizeof(on);
+
+	assert(genl_open(&c) == 0);
+	assert(getsockopt(c.fd, SOL_NETLINK, NETLINK_CAP_ACK, &on, &len) == 0 && on == 1);
+	genl_close(&c);
+	puts("PASS: client asks for error ACKs without the echoed request");
+}
+
 int main(void)
 {
 	int printed;
 	bool eim_true = false, eim_false = false;
+
+	cap_ack();
 
 	assert(run_get(CLEAN, &printed, &eim_true, &eim_false) == 0 &&
 	       sends == 1 && printed == 1 && !eim_true && eim_false);
@@ -173,5 +202,13 @@ int main(void)
 
 	assert(run_get(INTR_ALWAYS, &printed, NULL, NULL) != 0 && sends == DUMP_RETRIES && printed == 0);
 	puts("PASS: persistent NLM_F_DUMP_INTR fails after the retry limit");
+
+	assert(run_get(TRUNCATED, &printed, NULL, NULL) != 0 && sends == 1 && recvs == 1 &&
+	       printed == 0);
+	puts("PASS: a datagram larger than the buffer fails instead of waiting for the rest");
+
+	assert(run_get(MALFORMED, &printed, NULL, NULL) != 0 && sends == 1 && recvs == 1 &&
+	       printed == 0);
+	puts("PASS: a message overrunning its datagram fails instead of waiting for the rest");
 	return 0;
 }

@@ -7,10 +7,13 @@
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include "selector.h"
 
 enum { N = 1004, WORKERS = 16, BUDGET = 32 };
-enum mode { SAME_START, TICKET, CLAIM };
+/* RANDOM_CLAIM is what the module does: an unpredictable start, with the
+ * pending claim (not distinct starts) keeping concurrent flows apart. */
+enum mode { SAME_START, TICKET, CLAIM, RANDOM_CLAIM };
 struct batch {
 	pthread_barrier_t start;
 	atomic_uint ticket;
@@ -23,6 +26,7 @@ struct batch {
 
 struct worker {
 	struct batch *batch;
+	unsigned int seed;
 	unsigned short selected;
 	enum mape_result result;
 };
@@ -33,7 +37,8 @@ static int unavailable(unsigned short port, void *ctx)
 
 	if (b->used[port])
 		return 1;
-	return b->mode == CLAIM && atomic_exchange(&b->pending[port], 1);
+	return (b->mode == CLAIM || b->mode == RANDOM_CLAIM) &&
+	       atomic_exchange(&b->pending[port], 1);
 }
 
 static void *run(void *ctx)
@@ -43,7 +48,9 @@ static void *run(void *ctx)
 	unsigned int start = b->occupied == N - 1 ? N - 1 : 0;
 
 	pthread_barrier_wait(&b->start);
-	if (b->mode != SAME_START)
+	if (b->mode == RANDOM_CLAIM)
+		start = (unsigned int)rand_r(&w->seed) % N;
+	else if (b->mode != SAME_START)
 		start = (start + atomic_fetch_add(&b->ticket, 1)) % N;
 	w->result = mape_select(b->ports, N, start, mape_stride(N), BUDGET,
 				unavailable, b, &w->selected);
@@ -68,6 +75,7 @@ static void experiment(enum mode mode, unsigned int occupied)
 	}
 	for (unsigned int i = 0; i < WORKERS; i++) {
 		workers[i].batch = &b;
+		workers[i].seed = 0x9e3779b9u * (i + 1) + occupied;
 		assert(!pthread_create(&threads[i], NULL, run, &workers[i]));
 	}
 	for (unsigned int i = 0; i < WORKERS; i++) {
@@ -84,25 +92,27 @@ static void experiment(enum mode mode, unsigned int occupied)
 			unique++;
 	}
 	assert(!pthread_barrier_destroy(&b.start));
-	if (mode == CLAIM)
+	if (mode == CLAIM || mode == RANDOM_CLAIM)
 		assert(!ties);
 	if (!occupied)
 		assert(unique == (mode == SAME_START ? 1 : WORKERS));
 	if (occupied == 13 && mode == TICKET)
 		assert(ties == 1);
-	if (occupied == 13 && mode == CLAIM)
+	if (occupied == 13 && (mode == CLAIM || mode == RANDOM_CLAIM))
 		assert(unique == WORKERS);
+	/* Random starts mostly miss the one free slot within the budget. */
 	if (occupied == N - 1)
-		assert(unique == 1);
+		assert(mode == RANDOM_CLAIM ? unique <= 1 : unique == 1);
 	printf("%u,%s,%u,%u,%u\n", occupied,
-	       mode == SAME_START ? "same" : mode == TICKET ? "ticket" : "claim",
+	       mode == SAME_START ? "same" : mode == TICKET ? "ticket" :
+	       mode == CLAIM ? "claim" : "random+claim",
 	       unique, ties, misses);
 }
 
 int main(void)
 {
 	puts("occupied,mode,unique,ties,budget_misses");
-	for (enum mode mode = SAME_START; mode <= CLAIM; mode++) {
+	for (enum mode mode = SAME_START; mode <= RANDOM_CLAIM; mode++) {
 		experiment(mode, 0);
 		experiment(mode, 13);
 		experiment(mode, 904);

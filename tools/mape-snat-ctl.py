@@ -11,6 +11,9 @@ import struct
 import sys
 
 NETLINK_GENERIC = 16
+SOL_NETLINK = 270
+NETLINK_CAP_ACK = 10
+RECV_BUF = 131072
 NLM_F_REQUEST = 0x01
 NLM_F_MULTI = 0x02
 NLM_F_ACK = 0x04
@@ -114,6 +117,12 @@ class GenlClient:
         self.sock.bind((0, 0))
         self.pid = self.sock.getsockname()[0]
         self.seq = 0
+        # Without this an error ACK echoes the whole request, which can exceed
+        # the receive buffer for a large port list. request() still detects that.
+        try:
+            self.sock.setsockopt(SOL_NETLINK, NETLINK_CAP_ACK, 1)
+        except OSError:
+            pass
 
     def close(self) -> None:
         self.sock.close()
@@ -137,13 +146,18 @@ class GenlClient:
         replies: list[tuple[int, dict[int, bytes]]] = []
         dump_intr = False
         while True:
-            data = self.sock.recv(65536)
+            data, _, recv_flags, _ = self.sock.recvmsg(RECV_BUF)
+            if not data:
+                raise OSError(errno.EPIPE, "netlink socket returned no data")
+            # The rest of a cut datagram is gone; waiting for it would hang.
+            if recv_flags & socket.MSG_TRUNC:
+                raise OSError(errno.EMSGSIZE, "netlink reply truncated")
             pos = 0
             done = False
             while pos + 16 <= len(data):
                 msg_len, msg_type, msg_flags, msg_seq, _ = struct.unpack_from("=IHHII", data, pos)
                 if msg_len < 16 or pos + msg_len > len(data):
-                    break
+                    raise OSError(errno.EBADMSG, "malformed netlink reply")
                 body = data[pos + 16:pos + msg_len]
                 pos += nla_align(msg_len)
                 if msg_seq != seq:
@@ -228,7 +242,13 @@ def port_ranges(bits: bytes) -> str:
     return ",".join(ranges)
 
 
-def decode_policy(attrs: dict[int, bytes]) -> dict[str, object]:
+def decode_policy(attrs: dict[int, bytes]) -> dict[str, object] | None:
+    """Decode one policy reply, or return None if it lacks a field (as the C client)."""
+    u32_fields = (MAPE_ATTR_PORT_COUNT, MAPE_ATTR_BUDGET, MAPE_ATTR_STRIDE)
+    if (len(attrs.get(MAPE_ATTR_PUBLIC_IP, b"")) != 4 or
+            any(len(attrs.get(a, b"")) != 4 for a in u32_fields) or
+            (MAPE_ATTR_IFNAME not in attrs and len(attrs.get(MAPE_ATTR_IFINDEX, b"")) != 4)):
+        return None
     out: dict[str, object] = {}
     if MAPE_ATTR_IFNAME in attrs:
         out["ifname"] = attrs[MAPE_ATTR_IFNAME].rstrip(b"\x00").decode("utf-8", errors="replace")
@@ -313,10 +333,13 @@ def main() -> int:
         try:
             fid = ctl.get_family_id()
         except OSError as exc:
-            if exc.errno == 2:
+            if exc.errno == errno.ENOENT:
                 print(f"ERROR: Generic Netlink family '{MAPE_SNAT_GENL_NAME}' not loaded ({exc})", file=sys.stderr)
                 return 2
             raise
+        except RuntimeError as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 2
 
         if args.cmd == "set":
             sel_attrs, sel_meta, sel_label = pack_selector(args)
@@ -368,7 +391,9 @@ def main() -> int:
                 sel_attrs, _, _ = pack_selector(args)
                 cmd = MAPE_CMD_GET_POLICY_DETAIL if args.show_ports else MAPE_CMD_GET_POLICY
                 replies = ctl.request(fid, NLM_F_REQUEST, cmd, MAPE_SNAT_GENL_VERSION, sel_attrs)
-                item = decode_policy(replies[0][1])
+                item = decode_policy(replies[0][1]) if replies else None
+                if item is None:
+                    raise RuntimeError("GET_POLICY returned incomplete data")
                 if args.show_ports:
                     item["port_ranges"] = port_ranges(replies[0][1].get(MAPE_ATTR_PORT_BITMAP, b""))
                 print(json.dumps(item) if args.json else format_policy_text(item))
@@ -376,7 +401,7 @@ def main() -> int:
                     print(f"port_ranges={item['port_ranges']}")
             else:
                 replies = ctl.dump(fid, MAPE_CMD_GET_POLICY, MAPE_SNAT_GENL_VERSION, [])
-                items = [decode_policy(a) for _, a in replies]
+                items = [item for _, a in replies if (item := decode_policy(a)) is not None]
                 if args.json:
                     print(json.dumps(items))
                 elif not items:
@@ -389,11 +414,13 @@ def main() -> int:
         if args.cmd == "stats":
             replies = ctl.request(fid, NLM_F_REQUEST, MAPE_CMD_GET_STATS,
                                   MAPE_SNAT_GENL_VERSION, [])
+            if not replies:
+                raise RuntimeError("GET_STATS returned no data")
             attrs = replies[0][1]
             stats = {
-                name: struct.unpack("=Q", attrs[attr])[0]
+                name: struct.unpack_from("=Q", attrs[attr])[0]
                 for attr, name in STAT_NAMES.items()
-                if attr in attrs
+                if len(attrs.get(attr, b"")) >= 8
             }
             if args.json:
                 print(json.dumps(stats))
@@ -408,6 +435,6 @@ def main() -> int:
 if __name__ == "__main__":
     try:
         raise SystemExit(main())
-    except (ValueError, OSError) as exc:
+    except (ValueError, OSError, RuntimeError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         raise SystemExit(1)

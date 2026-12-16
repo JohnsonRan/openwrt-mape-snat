@@ -4,6 +4,7 @@
 import errno
 import importlib.util
 import pathlib
+import socket
 import struct
 
 CTL = pathlib.Path(__file__).resolve().parent.parent / "tools" / "mape-snat-ctl.py"
@@ -25,6 +26,7 @@ class FakeSock:
     def __init__(self, scenario):
         self.scenario = scenario
         self.sends = 0
+        self.recvs = 0
         self.seq = 0
 
     def sendall(self, data):
@@ -32,7 +34,20 @@ class FakeSock:
         assert flags & m.NLM_F_DUMP == m.NLM_F_DUMP
         self.sends += 1
 
-    def recv(self, _bufsize):
+    def recvmsg(self, bufsize):
+        # A client that keeps reading after a bad datagram would spin here.
+        self.recvs += 1
+        assert self.recvs < 16
+        data = self.dump_reply()
+        assert len(data) <= bufsize
+        if self.scenario == "truncated":
+            return data, [], socket.MSG_TRUNC, None
+        if self.scenario == "malformed":
+            # The first message claims more bytes than the datagram holds.
+            data = struct.pack("=I", len(data) + 64) + data[4:]
+        return data, [], 0, None
+
+    def dump_reply(self):
         intr = m.NLM_F_DUMP_INTR if (
             self.scenario == "intr_always"
             or (self.scenario == "intr_once" and self.sends == 1)) else 0
@@ -77,6 +92,13 @@ def main():
     assert c.sock.sends == 1 and decoded[0]["ifname"] == "wan" and decoded[0]["eim_udp"]
     print("PASS: clean dump with MAPE_ATTR_FLAGS reports eim_udp True")
 
+    complete = replies[0][1]
+    for missing in (m.MAPE_ATTR_IFNAME, m.MAPE_ATTR_PUBLIC_IP, m.MAPE_ATTR_STRIDE):
+        partial = {k: v for k, v in complete.items() if k != missing}
+        assert m.decode_policy(partial) is None, missing
+    assert m.decode_policy({**complete, m.MAPE_ATTR_BUDGET: b"\0\0"}) is None
+    print("PASS: incomplete or short policy attributes are rejected, not raised")
+
     c = client("done_eio")
     try:
         dump(c)
@@ -99,6 +121,25 @@ def main():
     else:
         raise AssertionError("persistent NLM_F_DUMP_INTR was taken as success")
     print("PASS: persistent NLM_F_DUMP_INTR fails after the retry limit")
+
+    for scenario, code, what in (
+            ("truncated", errno.EMSGSIZE, "a datagram larger than the buffer"),
+            ("malformed", errno.EBADMSG, "a message overrunning its datagram")):
+        c = client(scenario)
+        try:
+            dump(c)
+        except OSError as exc:
+            assert exc.errno == code and c.sock.sends == 1 and c.sock.recvs == 1, exc
+        else:
+            raise AssertionError(f"{scenario} reply was taken as success")
+        print(f"PASS: {what} fails instead of waiting for the rest")
+
+    real = m.GenlClient()
+    try:
+        assert real.sock.getsockopt(m.SOL_NETLINK, m.NETLINK_CAP_ACK) == 1
+    finally:
+        real.close()
+    print("PASS: client asks for error ACKs without the echoed request")
 
 
 if __name__ == "__main__":
