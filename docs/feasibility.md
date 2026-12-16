@@ -123,9 +123,10 @@ model as an atomic conntrack allocator.
   `NF_INET_POST_ROUTING` at priority `NF_IP_PRI_NAT_SRC - 10` (ahead of `fw4`
   `srcnat`). Policies match by `ifindex` first, then by name. Unmatched interfaces return
   `NF_ACCEPT` untouched so `pppoe-wan` / other interfaces fall through to `fw4`.
-  TCP, UDP and ICMP echo requests select an available assigned port via
-  `mape_build_hybrid_order()` / `mape_select_order()` and call
-  `nf_nat_setup_info()` once with an exact single-port `nf_nat_range2`.
+  TCP, UDP and ID-bearing ICMP requests (echo, timestamp, info, address)
+  select an available assigned port via `mape_build_hybrid_order()` /
+  `mape_select_order()` and call `nf_nat_setup_info()` once with an exact
+  single-port `nf_nat_range2`.
   With no explicit positive budget, searches still busy after 64 probes
   may resume up to 1,024 total probes, limited to 16 extensions per policy
   per `HZ / 8` ticks. A throttled search fails closed with `budget_miss`.

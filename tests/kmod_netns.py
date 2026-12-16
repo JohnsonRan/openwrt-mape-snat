@@ -111,13 +111,14 @@ while True:
             ihl = (pkt[0] & 0x0f) * 4
             src_ip = socket.inet_ntoa(pkt[12:16])
             icmp_pkt = pkt[ihl:]
-            if len(icmp_pkt) < 8 or icmp_pkt[0] != 8:
+            if len(icmp_pkt) < 8 or icmp_pkt[0] not in (8, 13):
                 continue
-            _, _, _, ident, seq = struct.unpack("!BBHHH", icmp_pkt[:8])
-            print(json.dumps({"icmp": {"src_ip": src_ip, "id": ident, "seq": seq}}), flush=True)
-            reply = struct.pack("!BBHHH", 0, 0, 0, ident, seq) + icmp_pkt[8:]
-            reply = reply[:2] + struct.pack("!H", checksum(reply)) + reply[4:]
-            s.sendmsg([reply], ancdata, 0, (src_ip, 0))
+            itype, _, _, ident, seq = struct.unpack("!BBHHH", icmp_pkt[:8])
+            print(json.dumps({"icmp": {"type": itype, "src_ip": src_ip, "id": ident, "seq": seq}}), flush=True)
+            if itype == 8:
+                reply = struct.pack("!BBHHH", 0, 0, 0, ident, seq) + icmp_pkt[8:]
+                reply = reply[:2] + struct.pack("!H", checksum(reply)) + reply[4:]
+                s.sendmsg([reply], ancdata, 0, (src_ip, 0))
 '''
 
 LAN_WORKER = r'''
@@ -245,12 +246,15 @@ for line in sys.stdin:
         print(json.dumps(res), flush=True)
     elif op == "icmp_echo":
         host, ids = req["host"], req["ids"]
+        req_type = req.get("type", 8)
+        rep_type = req.get("reply_type", 0)
         raw = socket.socket(socket.AF_INET, socket.SOCK_RAW, socket.IPPROTO_ICMP)
         raw.settimeout(1.0)
         got = []
         try:
             for seq, ident in enumerate(ids, 1):
-                pkt = struct.pack("!BBHHH", 8, 0, 0, ident, seq) + f"ping-{ident}".encode()
+                body = struct.pack("!III", 0, 0, 0) if req_type == 13 else f"ping-{ident}".encode()
+                pkt = struct.pack("!BBHHH", req_type, 0, 0, ident, seq) + body
                 pkt = pkt[:2] + struct.pack("!H", checksum(pkt)) + pkt[4:]
                 raw.sendto(pkt, (host, 0))
                 deadline = time.monotonic() + 1.0
@@ -258,7 +262,7 @@ for line in sys.stdin:
                     rx, _ = raw.recvfrom(2048)
                     ihl = (rx[0] & 0x0f) * 4
                     icmp_rx = rx[ihl:]
-                    if len(icmp_rx) >= 8 and icmp_rx[0] == 0:
+                    if len(icmp_rx) >= 8 and icmp_rx[0] == rep_type:
                         _, _, _, rid, rseq = struct.unpack("!BBHHH", icmp_rx[:8])
                         if rid == ident and rseq == seq:
                             got.append(rid)
@@ -495,12 +499,21 @@ table ip fw4_sim {
         tcp_ports = [p for _, p in tcp16]
         check(len(set(tcp_ports)) == 16 and set(tcp_ports).issubset(allowed_pool), tcp16)
 
-        # 4. ICMP Echo end-to-end with raw WAN ID verification.
+        # 4. ICMP Echo and Timestamp end-to-end with raw WAN ID verification.
         orig_ids = [1111, 2222, 3333, 4444]
         replies = lan_call({"op": "icmp_echo", "host": "198.51.100.1", "ids": orig_ids})
         check(replies == orig_ids, (replies, orig_ids))
         icmp_seen = [json.loads(wan_proc.stdout.readline())["icmp"] for _ in orig_ids]
-        check(all(ev["src_ip"] == "192.0.2.1" and ev["id"] in allowed_pool for ev in icmp_seen), icmp_seen)
+        check(all(ev["type"] == 8 and ev["src_ip"] == "192.0.2.1" and ev["id"] in allowed_pool
+                  for ev in icmp_seen), icmp_seen)
+
+        ts_ids = [5555, 6666]
+        ts_replies = lan_call({"op": "icmp_echo", "host": "198.51.100.1", "ids": ts_ids,
+                               "type": 13, "reply_type": 14})
+        check(ts_replies == ts_ids, (ts_replies, ts_ids))
+        ts_seen = [json.loads(wan_proc.stdout.readline())["icmp"] for _ in ts_ids]
+        check(all(ev["type"] == 13 and ev["src_ip"] == "192.0.2.1" and ev["id"] in allowed_pool
+                  for ev in ts_seen), ts_seen)
 
         # 5. Atomic hot policy replacement -> tighten to 2 ports {1250, 1252} (1251 reserved).
         rc, _, err = run_ctl("ns_router", "set", "--iface", "veth-mape",

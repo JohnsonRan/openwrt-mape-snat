@@ -776,7 +776,7 @@ struct mape_candidate_ctx {
 	u16 skip_port1;
 	u16 skip_port2;
 	u8 proto;
-	bool is_icmp_echo;
+	bool is_icmp;
 	enum mape_eim_filter eim_filter;
 	u32 probes_used;
 	u32 probe_limit;
@@ -813,7 +813,7 @@ static int mape_try_claim_port(unsigned short port, void *data)
 	c->probes_used++;
 
 	c->reply.dst.u3.ip = c->pol->public_ip;
-	if (c->is_icmp_echo)
+	if (c->is_icmp)
 		c->reply.src.u.icmp.id = htons(port);
 	else
 		c->reply.dst.u.all = htons(port);
@@ -824,7 +824,10 @@ static int mape_try_claim_port(unsigned short port, void *data)
 	memset(&key, 0, sizeof(key));
 	key.remote_ip = c->reply.src.u3.ip;
 	key.public_ip = c->pol->public_ip;
-	key.remote_port = c->is_icmp_echo ? 0 : c->reply.src.u.all;
+	key.remote_port = c->is_icmp ?
+		htons(((u16)c->reply.dst.u.icmp.type << 8) |
+		      c->reply.dst.u.icmp.code) :
+		c->reply.src.u.all;
 	key.public_port = htons(port);
 	key.zone_id = c->zone_id;
 	key.proto = c->proto;
@@ -906,6 +909,12 @@ static struct mape_policy *mape_policy_find_key_locked(const struct mape_net *mn
 	return NULL;
 }
 
+static bool mape_icmp_has_id(u8 type)
+{
+	return type == ICMP_ECHO || type == ICMP_TIMESTAMP ||
+	       type == ICMP_INFO_REQUEST || type == ICMP_ADDRESS;
+}
+
 static unsigned int mape_snat_hook(void *priv, struct sk_buff *skb,
 				   const struct nf_hook_state *state)
 {
@@ -947,19 +956,15 @@ static unsigned int mape_snat_hook(void *priv, struct sk_buff *skb,
 		return NF_ACCEPT;
 	}
 
+	/* Only ICMP queries with an Identifier can be mapped into the PSID
+	 * port set; drop any other IP_CT_NEW ICMP type instead of leaking an
+	 * unmapped ID onto the shared IPv4 address. ICMP errors are
+	 * IP_CT_RELATED and handled by nf_nat_icmp_reply_translation().
+	 */
 	if (proto == IPPROTO_ICMP &&
-	    ct->tuplehash[IP_CT_DIR_ORIGINAL].tuple.dst.u.icmp.type != ICMP_ECHO) {
-		range.flags = NF_NAT_RANGE_MAP_IPS;
-		range.min_addr.ip = pol->public_ip;
-		range.max_addr.ip = pol->public_ip;
-		ret = nf_nat_setup_info(ct, &range, NF_NAT_MANIP_SRC);
+	    !mape_icmp_has_id(ct->tuplehash[IP_CT_DIR_ORIGINAL].tuple.dst.u.icmp.type)) {
 		rcu_read_unlock();
-		if (ret != NF_ACCEPT) {
-			atomic64_inc(&mnet->stats.nat_fail);
-			return NF_DROP;
-		}
-		atomic64_inc(&mnet->stats.icmp_mapped);
-		return NF_ACCEPT;
+		return NF_DROP;
 	}
 
 	use_eim = (proto == IPPROTO_UDP && (pol->flags & MAPE_POLICY_F_EIM_UDP));
@@ -972,7 +977,7 @@ static unsigned int mape_snat_hook(void *priv, struct sk_buff *skb,
 	ctx.reply = ct->tuplehash[IP_CT_DIR_REPLY].tuple;
 	ctx.zone_id = nf_ct_zone_id(nf_ct_zone(ct), IP_CT_DIR_REPLY);
 	ctx.proto = proto;
-	ctx.is_icmp_echo = (proto == IPPROTO_ICMP);
+	ctx.is_icmp = (proto == IPPROTO_ICMP);
 	ctx.probe_limit = pol->budget;
 
 	if (use_eim) {
@@ -1109,7 +1114,7 @@ static unsigned int mape_snat_hook(void *priv, struct sk_buff *skb,
 	range.flags = NF_NAT_RANGE_MAP_IPS | NF_NAT_RANGE_PROTO_SPECIFIED;
 	range.min_addr.ip = pol->public_ip;
 	range.max_addr.ip = pol->public_ip;
-	if (ctx.is_icmp_echo) {
+	if (ctx.is_icmp) {
 		range.min_proto.icmp.id = htons(port);
 		range.max_proto.icmp.id = htons(port);
 	} else {
@@ -1129,7 +1134,7 @@ static unsigned int mape_snat_hook(void *priv, struct sk_buff *skb,
 	}
 
 	atomic64_inc(&mnet->stats.selected);
-	if (ctx.is_icmp_echo)
+	if (ctx.is_icmp)
 		atomic64_inc(&mnet->stats.icmp_mapped);
 	if (eim_hit) {
 		atomic64_inc(&mnet->stats.eim_hits);
