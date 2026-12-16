@@ -148,7 +148,12 @@ model as an atomic conntrack allocator.
   rechecks `nf_conntrack_tuple_taken()` before accepting the candidate. If a
   racing CPU confirmed the tuple after the initial lookup and its stale claim
   was retired, the post-claim recheck catches the confirmed entry, releases the
-  new claim and advances to the next port.
+  new claim and advances to the next port. This guarantee relies on conntrack
+  inserting the tuple into its hash table *before* setting `IPS_CONFIRMED`
+  (Linux 6.18 and patched 6.6/6.12 stable releases; earlier 6.6/6.12 point
+  releases set `IPS_CONFIRMED` first and leave a narrow window whose worst case
+  is a confirm-time clash drop). The module itself requires **Linux 6.2+** to
+  compile (`resv_start_op` needs 6.1+, `get_random_u32_below()` needs 6.2+).
 - **Control plane & teardown:** Both clients support compact dumps and an
   admin-only `GET_POLICY_DETAIL` query. A dump resumes by list position, so a
   policy change between batches sets `NLM_F_DUMP_INTR`; both clients then

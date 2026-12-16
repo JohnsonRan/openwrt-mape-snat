@@ -40,6 +40,7 @@ missing descriptions even though both source files declare them.
 
 ## Architecture notes
 
+- Kernel requirement: requires **Linux 6.2+** (OpenWrt 24.10+ / SNAPSHOT; OpenWrt 23.05 / Linux 5.15 is unsupported). The confirm-vs-retire race protection assumes conntrack hashes the tuple before setting `IPS_CONFIRMED` (present in Linux 6.18 and patched 6.6/6.12 stable releases).
 - Hook priority: `nf_nat_ipv4_register_fn` runs at `NF_IP_PRI_NAT_SRC - 10` (`90`), ahead of OpenWrt `fw4` masquerade/SNAT (`100`) and behind `luci-app-jp-ipoe`'s nftables backend (`0`), enabling gap-free backend switching without flushing conntrack or dropping flows to `fw4`.
 - Policy selectors: `MAPE_ATTR_IFNAME` (`--ifname map-<cfg>`) matches by netdevice name so policies can be installed before `netifd` brings up the `ip6_tnl` device and survive tunnel recreation; `MAPE_ATTR_IFINDEX` (`--iface <dev>`) tracks an existing interface index and auto-cleans on `NETDEV_UNREGISTER`.
 - Runtime status: `mape_snat.ko` and `mape-snat-ctl` have passed x86_64 4-vCPU KVM Linux 6.18.67 (`LOCKDEP`) data-plane verification (`make vm-test`) and ARM64 Filogic 6.18.67 SDK `.apk` packaging. A prior build has positive router field feedback. Revalidate this build on the target with hardware/software flow offloading and NTT MAP-E traffic; keep `nft` available as a fallback.

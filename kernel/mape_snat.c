@@ -24,6 +24,7 @@
 #include <linux/slab.h>
 #include <linux/spinlock.h>
 #include <linux/string.h>
+#include <linux/version.h>
 #include <linux/workqueue.h>
 #include <net/genetlink.h>
 #include <net/net_namespace.h>
@@ -36,6 +37,10 @@
 
 #include "mape_snat_uapi.h"
 #include "selector.h"
+
+#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 2, 0)
+#error "mape_snat requires Linux 6.2 or newer (genl resv_start_op and get_random_u32_below)"
+#endif
 
 #define MAPE_CLAIM_BUCKETS		128
 #define MAPE_CLAIM_WAYS			8
@@ -786,6 +791,8 @@ struct mape_candidate_ctx {
 
 /* Check confirmed conntrack first, then claim a pending slot, then recheck
  * confirmed conntrack so confirm-vs-retire races cannot duplicate a tuple.
+ * Relies on conntrack inserting into the hash before setting IPS_CONFIRMED
+ * (Linux 6.18, and backported to 6.6 / 6.12 stable).
  */
 static int mape_try_claim_port(unsigned short port, void *data)
 {

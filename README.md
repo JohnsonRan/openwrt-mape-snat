@@ -83,8 +83,16 @@ is removed.
 - Policies can match by `--ifname` (device-name match usable before netifd
   creates `map-<cfg>`, surviving tunnel recreations until explicit deletion) or
   by `--iface` (`ifindex` match, automatically removed on `NETDEV_UNREGISTER`).
-- `mape_snat.ko` handles IPv4 TCP, UDP and ICMP on configured egress policies;
-  non-MAP-E interfaces pass through untouched for existing `fw4` NAT.
+- `mape_snat.ko` handles IPv4 TCP, UDP and ID-bearing ICMP requests on
+  configured egress policies; non-MAP-E interfaces pass through untouched for
+  existing `fw4` NAT.
+- Kernel requirement: **Linux 6.2+** to compile (`resv_start_op` requires 6.1+,
+  `get_random_u32_below()` requires 6.2+; OpenWrt 23.05 / Linux 5.15 is not
+  supported). The confirm-vs-retire recheck also assumes conntrack hashes the
+  tuple before setting `IPS_CONFIRMED` (present in Linux 6.18 and current
+  6.6/6.12 stable kernels such as OpenWrt 24.10+ / SNAPSHOT; older 6.6/6.12
+  point releases leave a narrow race window whose worst case is a confirm-time
+  clash drop).
 - No performance claim: userspace simulation counts are not throughput, CPU or packet loss.
 
 License: GPL-2.0-only.
