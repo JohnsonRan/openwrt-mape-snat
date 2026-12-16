@@ -434,6 +434,16 @@ table ip fw4_sim {
             rc, _, err = run_ctl("ns_router", "set", "--ip", "192.0.2.1", "--ports", "1234", *bad)
             check(rc != 0 and "Traceback" not in err, (bad, err))
 
+        # A refused SET whose port list nearly fills one attribute must fail
+        # promptly: its error ACK used to overflow the client's receive buffer.
+        refused = subprocess.run(
+            ["ip", "netns", "exec", "ns_router", "setpriv", "--bounding-set=-net_admin",
+             *ctl_argv("set", "--ifname", "refused", "--ip", "192.0.2.1",
+                       "--ports", "1024-33760")],
+            capture_output=True, text=True, timeout=20)
+        check(refused.returncode != 0 and "Operation not permitted" in refused.stderr and
+              "Traceback" not in refused.stderr, refused.stderr)
+
         # Policy dump spans several batches; a change between them must set
         # NLM_F_DUMP_INTR so clients discard the skipped/repeated listing.
         dump_names = [f"dump{i:03d}" for i in range(120)]
