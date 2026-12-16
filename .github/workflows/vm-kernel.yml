@@ -1,0 +1,98 @@
+name: Build CI VM kernel
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - tools/vm-kernel.config
+      - tools/build-vm-kernel.sh
+      - .github/workflows/vm-kernel.yml
+  workflow_dispatch:
+    inputs:
+      force:
+        description: Rebuild and replace the release asset even if it exists
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ci-vm-kernel
+  cancel-in-progress: false
+
+env:
+  VM_KERNEL_VERSION: 6.18.67
+  VM_KERNEL_RELEASE: ci-vm-kernel
+
+jobs:
+  build-kernel:
+    name: Build and publish VM kernel asset
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Check existing release asset
+        id: key
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          hash="$(cat tools/vm-kernel.config tools/build-vm-kernel.sh | sha256sum | cut -c1-12)"
+          asset="vm-kernel-${VM_KERNEL_VERSION}-${hash}.tar.zst"
+          echo "asset=$asset" >> "$GITHUB_OUTPUT"
+          if [ "${{ inputs.force }}" != "true" ] &&
+             gh release view "$VM_KERNEL_RELEASE" --json assets --jq '.assets[].name' 2>/dev/null | grep -qx "$asset"; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+            echo "Asset already published: $asset"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+            echo "Will build and publish: $asset"
+          fi
+
+      - name: Install build tools
+        if: steps.key.outputs.exists != 'true'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bc bison flex libelf-dev libssl-dev virtme-ng zstd
+          vng --version
+
+      - name: Build and prune VM kernel
+        if: steps.key.outputs.exists != 'true'
+        env:
+          VM_ROOT: ${{ runner.temp }}/vm-kernel
+          VM_KERNEL_PRUNE: '1'
+        run: sh tools/build-vm-kernel.sh
+
+      - name: Pack and publish release asset
+        if: steps.key.outputs.exists != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ASSET: ${{ steps.key.outputs.asset }}
+        run: |
+          set -eu
+          out="$RUNNER_TEMP/out"
+          mkdir -p "$out"
+          tar -C "$RUNNER_TEMP/vm-kernel" -I 'zstd -T0 -6' -cf "$out/$ASSET" "linux-$VM_KERNEL_VERSION"
+          (cd "$out" && sha256sum "$ASSET" > "$ASSET.sha256")
+          ls -lh "$out/$ASSET" "$out/$ASSET.sha256"
+
+          if ! gh release view "$VM_KERNEL_RELEASE" >/dev/null 2>&1; then
+            gh release create "$VM_KERNEL_RELEASE" \
+              --target main \
+              --prerelease \
+              --latest=false \
+              --title "CI VM test kernel" \
+              --notes "Prebuilt pruned Linux VM kernel for CI (vm-test.yml). Rebuilt automatically when tools/vm-kernel.config or tools/build-vm-kernel.sh changes."
+          fi
+
+          gh release upload "$VM_KERNEL_RELEASE" "$out/$ASSET" "$out/$ASSET.sha256" --clobber
+
+          for old in $(gh release view "$VM_KERNEL_RELEASE" --json assets --jq '.assets[].name'); do
+            case "$old" in
+              "$ASSET"|"$ASSET.sha256") ;;
+              vm-kernel-*) gh release delete-asset "$VM_KERNEL_RELEASE" "$old" --yes ;;
+            esac
+          done

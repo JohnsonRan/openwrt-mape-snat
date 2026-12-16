@@ -76,21 +76,34 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y bc bison flex libelf-dev libssl-dev \
-            qemu-system-x86 virtme-ng nftables iproute2
+            qemu-system-x86 virtme-ng nftables iproute2 zstd
           vng --version
 
-      - name: Restore VM kernel
+      - name: Download VM kernel
         id: kernel
-        uses: actions/cache@v6
-        with:
-          path: ${{ runner.temp }}/vm-kernel
-          key: vm-kernel-${{ env.VM_KERNEL_VERSION }}-${{ hashFiles('tools/vm-kernel.config', 'tools/build-vm-kernel.sh') }}
+        run: |
+          set -eu
+          hash="$(cat tools/vm-kernel.config tools/build-vm-kernel.sh | sha256sum | cut -c1-12)"
+          asset="vm-kernel-${VM_KERNEL_VERSION}-${hash}.tar.zst"
+          base="https://github.com/JohnsonRan/openwrt-mape-snat/releases/download/ci-vm-kernel"
+          if curl -fsSL -o "$RUNNER_TEMP/$asset" "$base/$asset" &&
+             curl -fsSL -o "$RUNNER_TEMP/$asset.sha256" "$base/$asset.sha256"; then
+            (cd "$RUNNER_TEMP" && sha256sum -c "$asset.sha256")
+            mkdir -p "$RUNNER_TEMP/vm-kernel"
+            tar -C "$RUNNER_TEMP/vm-kernel" --zstd -xf "$RUNNER_TEMP/$asset"
+            rm -f "$RUNNER_TEMP/$asset" "$RUNNER_TEMP/$asset.sha256"
+            echo "hit=true" >> "$GITHUB_OUTPUT"
+            echo "Restored VM kernel from release asset: $asset"
+          else
+            rm -f "$RUNNER_TEMP/$asset" "$RUNNER_TEMP/$asset.sha256"
+            echo "hit=false" >> "$GITHUB_OUTPUT"
+            echo "Release asset not found ($asset); will build from source"
+          fi
 
       - name: Build VM kernel
-        if: steps.kernel.outputs.cache-hit != 'true'
+        if: steps.kernel.outputs.hit != 'true'
         env:
           VM_ROOT: ${{ runner.temp }}/vm-kernel
-          VM_KERNEL_PRUNE: '1'
         run: sh tools/build-vm-kernel.sh
 
       # The guest runs as root to insmod; vng shares the host root filesystem.
