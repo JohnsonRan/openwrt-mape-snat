@@ -145,6 +145,11 @@ class GenlClient:
                     done = True
                     break
                 if msg_type == NLMSG_DONE:
+                    # A dump that failed part-way reports its errno here.
+                    if len(body) >= 4:
+                        err = struct.unpack_from("=i", body, 0)[0]
+                        if err < 0:
+                            raise OSError(-err, os.strerror(-err))
                     done = True
                     break
                 if len(body) >= 4:

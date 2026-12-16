@@ -1,0 +1,165 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * Policy dump handling in the C mape-snat-ctl, driven by scripted Netlink
+ * replies: NLMSG_DONE errors, NLM_F_DUMP_INTR retry and retry exhaustion.
+ */
+#define _DEFAULT_SOURCE
+
+#include <arpa/inet.h>
+#include <assert.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <linux/genetlink.h>
+#include <linux/netlink.h>
+#include <net/if.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/types.h>
+#include <unistd.h>
+
+static ssize_t mock_sendto(int fd, const void *buf, size_t len, int flags,
+			   const struct sockaddr *addr, socklen_t alen);
+static ssize_t mock_recv(int fd, void *buf, size_t len, int flags);
+
+/* features.h redefined it as 1; the client defines it empty. */
+#undef _DEFAULT_SOURCE
+#define sendto mock_sendto
+#define recv mock_recv
+#define main ctl_main
+#include "../tools/mape-snat-ctl.c"
+#undef main
+#undef recv
+#undef sendto
+
+enum scenario { CLEAN, DONE_EIO, INTR_ONCE, INTR_ALWAYS };
+
+static enum scenario scenario;
+static uint32_t last_seq;
+static int sends;
+
+static ssize_t mock_sendto(int fd, const void *buf, size_t len, int flags,
+			   const struct sockaddr *addr, socklen_t alen)
+{
+	struct nlmsghdr h;
+
+	(void)fd;
+	(void)flags;
+	(void)addr;
+	(void)alen;
+	memcpy(&h, buf, sizeof(h));
+	assert(h.nlmsg_flags & NLM_F_DUMP);
+	last_seq = h.nlmsg_seq;
+	sends++;
+	return (ssize_t)len;
+}
+
+static size_t put_msg(uint8_t *out, uint16_t type, uint16_t flags,
+		      const void *payload, size_t plen)
+{
+	struct nlmsghdr h = {
+		.nlmsg_len = (uint32_t)(NLMSG_HDRLEN + plen),
+		.nlmsg_type = type,
+		.nlmsg_flags = flags,
+		.nlmsg_seq = last_seq,
+	};
+
+	memset(out, 0, NLMSG_ALIGN(h.nlmsg_len));
+	memcpy(out, &h, sizeof(h));
+	memcpy(out + NLMSG_HDRLEN, payload, plen);
+	return NLMSG_ALIGN(h.nlmsg_len);
+}
+
+/* One whole dump per recv: a "wan" policy, then NLMSG_DONE. */
+static ssize_t mock_recv(int fd, void *buf, size_t len, int flags)
+{
+	uint8_t pol[256];
+	struct nla_buf ab = { .data = pol + GENL_HDRLEN, .cap = sizeof(pol) - GENL_HDRLEN };
+	struct genlmsghdr gh = { .cmd = MAPE_CMD_GET_POLICY, .version = MAPE_SNAT_GENL_VERSION };
+	uint16_t intr = 0;
+	int32_t done_err = 0;
+	size_t n = 0;
+
+	(void)fd;
+	(void)flags;
+	assert(len >= 512);
+	if (scenario == INTR_ALWAYS || (scenario == INTR_ONCE && sends == 1))
+		intr = NLM_F_DUMP_INTR;
+	if (scenario == DONE_EIO)
+		done_err = -EIO;
+
+	memcpy(pol, &gh, sizeof(gh));
+	assert(nla_put_string(&ab, MAPE_ATTR_IFNAME, "wan") == 0);
+	assert(nla_put_u32(&ab, MAPE_ATTR_PUBLIC_IP, htonl(0xc0000201)) == 0);
+	assert(nla_put_u32(&ab, MAPE_ATTR_PORT_COUNT, 2) == 0);
+	assert(nla_put_u32(&ab, MAPE_ATTR_BUDGET, 2) == 0);
+	assert(nla_put_u32(&ab, MAPE_ATTR_STRIDE, 1) == 0);
+
+	n += put_msg((uint8_t *)buf + n, 0x20, NLM_F_MULTI | intr, pol, GENL_HDRLEN + ab.len);
+	n += put_msg((uint8_t *)buf + n, NLMSG_DONE, NLM_F_MULTI | intr,
+		     &done_err, sizeof(done_err));
+	return (ssize_t)n;
+}
+
+/* Run `get` (dump, JSON); return its exit code and how many policies it printed. */
+static int run_get(enum scenario s, int *printed)
+{
+	struct genl_client c = { .fd = -1, .pid = 1 };
+	FILE *out = tmpfile();
+	int saved_out = dup(STDOUT_FILENO);
+	int saved_err = dup(STDERR_FILENO);
+	int devnull = open("/dev/null", O_WRONLY);
+	char text[4096] = { 0 };
+	const char *p;
+	int rc;
+
+	assert(out && saved_out >= 0 && saved_err >= 0 && devnull >= 0);
+	c.tx = malloc(CTL_BUF_CAP);
+	c.rx = malloc(CTL_BUF_CAP);
+	assert(c.tx && c.rx);
+	scenario = s;
+	sends = 0;
+
+	fflush(stdout);
+	dup2(fileno(out), STDOUT_FILENO);
+	dup2(devnull, STDERR_FILENO);
+	rc = cmd_get(&c, 0x20, true, NULL, NULL, false);
+	fflush(stdout);
+	dup2(saved_out, STDOUT_FILENO);
+	dup2(saved_err, STDERR_FILENO);
+
+	rewind(out);
+	assert(fread(text, 1, sizeof(text) - 1, out) < sizeof(text) - 1);
+	*printed = 0;
+	for (p = text; (p = strstr(p, "\"ifname\":\"wan\"")); p++)
+		(*printed)++;
+
+	fclose(out);
+	close(devnull);
+	close(saved_out);
+	close(saved_err);
+	free(c.tx);
+	free(c.rx);
+	return rc;
+}
+
+int main(void)
+{
+	int printed;
+
+	assert(run_get(CLEAN, &printed) == 0 && sends == 1 && printed == 1);
+	puts("PASS: clean dump lists the policy once");
+
+	assert(run_get(DONE_EIO, &printed) != 0 && sends == 1 && printed == 0);
+	puts("PASS: NLMSG_DONE carrying -EIO fails the dump instead of printing it");
+
+	assert(run_get(INTR_ONCE, &printed) == 0 && sends == 2 && printed == 1);
+	puts("PASS: NLM_F_DUMP_INTR discards the listing and the retry prints it once");
+
+	assert(run_get(INTR_ALWAYS, &printed) != 0 && sends == DUMP_RETRIES && printed == 0);
+	puts("PASS: persistent NLM_F_DUMP_INTR fails after the retry limit");
+	return 0;
+}

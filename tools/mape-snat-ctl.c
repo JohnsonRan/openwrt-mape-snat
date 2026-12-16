@@ -338,6 +338,17 @@ static int genl_request(struct genl_client *c, uint16_t nl_type, uint16_t flags,
 			}
 
 			if (msg.nlmsg_type == NLMSG_DONE) {
+				int32_t err;
+
+				/* A dump that failed part-way reports its errno here. */
+				if (mlen >= NLMSG_HDRLEN + sizeof(err)) {
+					memcpy(&err, c->rx + pos + NLMSG_HDRLEN, sizeof(err));
+					if (err < 0) {
+						if (nl_errno_out)
+							*nl_errno_out = -err;
+						return -1;
+					}
+				}
 				done = true;
 				break;
 			}
