@@ -35,7 +35,7 @@ static ssize_t mock_recv(int fd, void *buf, size_t len, int flags);
 #undef recv
 #undef sendto
 
-enum scenario { CLEAN, DONE_EIO, INTR_ONCE, INTR_ALWAYS };
+enum scenario { CLEAN, CLEAN_EIM, DONE_EIO, INTR_ONCE, INTR_ALWAYS };
 
 static enum scenario scenario;
 static uint32_t last_seq;
@@ -97,6 +97,8 @@ static ssize_t mock_recv(int fd, void *buf, size_t len, int flags)
 	assert(nla_put_u32(&ab, MAPE_ATTR_PORT_COUNT, 2) == 0);
 	assert(nla_put_u32(&ab, MAPE_ATTR_BUDGET, 2) == 0);
 	assert(nla_put_u32(&ab, MAPE_ATTR_STRIDE, 1) == 0);
+	if (scenario == CLEAN_EIM)
+		assert(nla_put_u32(&ab, MAPE_ATTR_FLAGS, MAPE_POLICY_F_EIM_UDP) == 0);
 
 	n += put_msg((uint8_t *)buf + n, 0x20, NLM_F_MULTI | intr, pol, GENL_HDRLEN + ab.len);
 	n += put_msg((uint8_t *)buf + n, NLMSG_DONE, NLM_F_MULTI | intr,
@@ -105,7 +107,7 @@ static ssize_t mock_recv(int fd, void *buf, size_t len, int flags)
 }
 
 /* Run `get` (dump, JSON); return its exit code and how many policies it printed. */
-static int run_get(enum scenario s, int *printed)
+static int run_get(enum scenario s, int *printed, bool *saw_eim_true, bool *saw_eim_false)
 {
 	struct genl_client c = { .fd = -1, .pid = 1 };
 	FILE *out = tmpfile();
@@ -136,6 +138,10 @@ static int run_get(enum scenario s, int *printed)
 	*printed = 0;
 	for (p = text; (p = strstr(p, "\"ifname\":\"wan\"")); p++)
 		(*printed)++;
+	if (saw_eim_true)
+		*saw_eim_true = strstr(text, "\"eim_udp\":true") != NULL;
+	if (saw_eim_false)
+		*saw_eim_false = strstr(text, "\"eim_udp\":false") != NULL;
 
 	fclose(out);
 	close(devnull);
@@ -149,17 +155,23 @@ static int run_get(enum scenario s, int *printed)
 int main(void)
 {
 	int printed;
+	bool eim_true = false, eim_false = false;
 
-	assert(run_get(CLEAN, &printed) == 0 && sends == 1 && printed == 1);
-	puts("PASS: clean dump lists the policy once");
+	assert(run_get(CLEAN, &printed, &eim_true, &eim_false) == 0 &&
+	       sends == 1 && printed == 1 && !eim_true && eim_false);
+	puts("PASS: clean dump without MAPE_ATTR_FLAGS defaults eim_udp to false");
 
-	assert(run_get(DONE_EIO, &printed) != 0 && sends == 1 && printed == 0);
+	assert(run_get(CLEAN_EIM, &printed, &eim_true, &eim_false) == 0 &&
+	       sends == 1 && printed == 1 && eim_true && !eim_false);
+	puts("PASS: clean dump with MAPE_ATTR_FLAGS reports eim_udp true");
+
+	assert(run_get(DONE_EIO, &printed, NULL, NULL) != 0 && sends == 1 && printed == 0);
 	puts("PASS: NLMSG_DONE carrying -EIO fails the dump instead of printing it");
 
-	assert(run_get(INTR_ONCE, &printed) == 0 && sends == 2 && printed == 1);
+	assert(run_get(INTR_ONCE, &printed, NULL, NULL) == 0 && sends == 2 && printed == 1);
 	puts("PASS: NLM_F_DUMP_INTR discards the listing and the retry prints it once");
 
-	assert(run_get(INTR_ALWAYS, &printed) != 0 && sends == DUMP_RETRIES && printed == 0);
+	assert(run_get(INTR_ALWAYS, &printed, NULL, NULL) != 0 && sends == DUMP_RETRIES && printed == 0);
 	puts("PASS: persistent NLM_F_DUMP_INTR fails after the retry limit");
 	return 0;
 }

@@ -156,6 +156,26 @@ model as an atomic conntrack allocator.
   before removing the hook outside RTNL. The reaper retains live pending claims
   across policy reinstalls. Namespace teardown cancels the unhook worker,
   unregisters the hook, waits for RCU, cancels the reaper and drains all claims.
+- **Opt-in soft UDP Endpoint-Independent Mapping (`--eim`):** Policies with
+  `MAPE_POLICY_F_EIM_UDP` maintain a per-netns 512-bucket × 4-way table
+  keyed by `(orig_zone_id, proto, src_ip, src_port, public_ip)` alongside an
+  O(1) netns-wide per-port `port_use` reference counter and a policy-local
+  `port_bits` bitmap. Inbound filtering remains address- and port-dependent
+  (Port-Restricted Cone NAT via `fw4`, no EIF). On UDP `IP_CT_NEW`, a cached
+  port still present in `port_bits` is probed first; on miss (or reservation
+  invalidation), Pass 1 prefers ports with `port_use[p] == 0` (including matching
+  `orig_port` if legal and unowned) and Pass 2 falls back to normal hybrid sharing
+  if all ports already have active EIM entries, preserving full 240-port v6plus /
+  1,008-port OCN capacity. Concurrent first-flow misses publish before
+  `nf_nat_setup_info()` so racing CPUs converge on the winner's port; bucket
+  eviction prefers anchor-less idle entries and then unassured entries, never
+  evicting live `IPS_ASSURED` mappings. Each slot holds up to 2 `nf_conn` anchor
+  references (replacing unconfirmed, unassured, or soonest-expiring anchors once
+  full) so long-lived confirmed flows (including offloaded flows) retain EIM past
+  the 120s idle TTL, while unconfirmed anchors expire after a 2s grace window so
+  aborted packets do not deadlock with `mape_claim_table`. Disabling or removing
+  the last `--eim` policy drains cached entries after `synchronize_rcu()`, and
+  netns teardown drains and frees the EIM table before `nf_ct_netns_put()`.
 
 ### Userspace lifecycle verification (`claim-lifecycle`)
 

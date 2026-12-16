@@ -68,6 +68,8 @@ for ip, port in [
     ("198.51.100.1", 9202),
     ("198.51.100.1", 9203),
     ("198.51.100.1", 9204),
+    ("198.51.100.1", 9205),
+    ("198.51.100.2", 9201),
     ("203.0.113.1", 9201),
 ]:
     u = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -131,6 +133,7 @@ def checksum(data):
     return (~acc) & 0xffff
 
 open_tcp = []
+open_udp = None
 
 def recv_line(sock):
     buf = bytearray()
@@ -196,6 +199,50 @@ for line in sys.stdin:
         with ThreadPoolExecutor(max_workers=n) as pool:
             out = list(pool.map(uwork, range(n)))
         print(json.dumps(out), flush=True)
+    elif op == "udp_eim":
+        targets = req["targets"]
+        timeout = req.get("timeout", 0.6)
+        u = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        u.settimeout(timeout)
+        results = []
+        try:
+            if "source" in req:
+                u.bind(("", req["source"]))
+            for idx, (host, port) in enumerate(targets):
+                try:
+                    u.sendto(f"e{idx}".encode(), (host, port))
+                    data, _ = u.recvfrom(512)
+                    ip_str, p_str, msg = data.decode().split(":", 2)
+                    results.append({"ok": True, "ip": ip_str, "port": int(p_str), "msg": msg})
+                except TimeoutError:
+                    results.append({"ok": False, "err": "TIMEOUT"})
+                except PermissionError as exc:
+                    results.append({"ok": False, "err": f"EPERM:{exc.errno}"})
+        finally:
+            u.close()
+        print(json.dumps(results), flush=True)
+    elif op == "udp_open_one":
+        if open_udp is not None:
+            open_udp.close()
+        u = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        u.settimeout(req.get("timeout", 0.6))
+        u.bind(("", req["source"]))
+        u.sendto(b"open", (req["host"], req["port"]))
+        data, _ = u.recvfrom(512)
+        ip_str, p_str, msg = data.decode().split(":", 2)
+        open_udp = u
+        print(json.dumps({"ok": True, "ip": ip_str, "port": int(p_str), "msg": msg}), flush=True)
+    elif op == "udp_recv_check":
+        open_udp.settimeout(req.get("timeout", 0.25))
+        try:
+            data, peer = open_udp.recvfrom(512)
+            res = {"received": True, "peer": list(peer), "len": len(data)}
+        except TimeoutError:
+            res = {"received": False}
+        finally:
+            open_udp.close()
+            open_udp = None
+        print(json.dumps(res), flush=True)
     elif op == "icmp_echo":
         host, ids = req["host"], req["ids"]
         raw = socket.socket(socket.AF_INET, socket.SOCK_RAW, socket.IPPROTO_ICMP)
@@ -316,6 +363,7 @@ def main():
         netns_exec("ns_wan", ["ip", "addr", "add", "100.64.1.1/24", "dev", "veth-w-bp"])
         netns_exec("ns_wan", ["ip", "link", "set", "veth-w-bp", "up"])
         netns_exec("ns_wan", ["ip", "addr", "add", "198.51.100.1/32", "dev", "lo"])
+        netns_exec("ns_wan", ["ip", "addr", "add", "198.51.100.2/32", "dev", "lo"])
         netns_exec("ns_wan", ["ip", "addr", "add", "203.0.113.1/32", "dev", "lo"])
         netns_exec("ns_wan", ["ip", "route", "add", "192.0.2.0/24", "via", "100.64.0.2", "dev", "veth-w-mape"])
         netns_exec("ns_wan", ["ip", "route", "add", "203.0.113.99/32", "via", "100.64.1.2", "dev", "veth-w-bp"])
@@ -558,6 +606,144 @@ table ip fw4_sim {
         check(stats["selected"] >= 57 and stats["icmp_mapped"] >= 4, stats)
         check(stats["exhausted"] >= 1, stats)
         check(stats["active_claims"] == 0 and stats["claims_reaped"] >= 1, stats)
+
+        # 10. Opt-in UDP Endpoint-Independent Mapping (--eim): CLI round-trip,
+        # multi-destination port reuse, hot reservation migration, saturation
+        # fallback without artificial exhaustion, and non-UDP isolation.
+        setup_mape_link()
+        rc, out, err = run_ctl("ns_router", "set", "--ifname", "veth-mape",
+                               "--ip", "192.0.2.1", "--ports", "6000-6063", "--eim")
+        check(rc == 0 and json.loads(out).get("eim_udp") is True, (rc, out, err))
+        rc, out, err = run_ctl("ns_router", "get", "--ifname", "veth-mape")
+        check(rc == 0 and json.loads(out).get("eim_udp") is True, (rc, out, err))
+        rc, _, _ = run_ctl("ns_router", "del", "--ifname", "veth-mape", "--eim")
+        check(rc != 0, "del must reject --eim")
+        rc, _, err = run_ctl("ns_router", "set", "--ifname", "veth-mape",
+                             "--ip", "192.0.2.1", "--ports", "6000-6063")
+        check(rc == 0, err)
+        rc, out, err = run_ctl("ns_router", "get", "--ifname", "veth-mape")
+        check(rc == 0 and json.loads(out).get("eim_udp") is False, (rc, out, err))
+        rc, _, err = run_ctl("ns_router", "set", "--ifname", "veth-mape",
+                             "--ip", "192.0.2.1", "--ports", "6000-6063", "--eim")
+        check(rc == 0, err)
+
+        eim_before = read_stats()
+        s1 = lan_call({
+            "op": "udp_eim", "source": 30001,
+            "targets": [["198.51.100.1", 9201], ["198.51.100.2", 9201], ["198.51.100.1", 9202]],
+        })
+        check(all(r["ok"] and r["ip"] == "192.0.2.1" for r in s1), s1)
+        p1 = s1[0]["port"]
+        check(p1 in range(6000, 6064) and all(r["port"] == p1 for r in s1), s1)
+
+        s2 = lan_call({
+            "op": "udp_eim", "source": 30002,
+            "targets": [["198.51.100.1", 9201], ["198.51.100.2", 9201], ["198.51.100.1", 9202]],
+        })
+        check(all(r["ok"] and r["ip"] == "192.0.2.1" for r in s2), s2)
+        p2 = s2[0]["port"]
+        check(p2 in range(6000, 6064) and p2 != p1 and all(r["port"] == p2 for r in s2), s2)
+
+        # Port-Restricted Cone (no EIF): unsolicited inbound from another WAN IP drops.
+        opened = lan_call({"op": "udp_open_one", "source": 30005, "host": "198.51.100.1", "port": 9201})
+        check(opened["ok"] and opened["port"] in range(6000, 6064), opened)
+        netns_exec("ns_wan", [sys.executable, "-c",
+                              f"import socket; s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM); "
+                              f"s.bind(('198.51.100.2', 9299)); s.sendto(b'unsolicited', ('192.0.2.1', {opened['port']}))"])
+        rx_unsolicited = lan_call({"op": "udp_recv_check", "timeout": 0.25})
+        check(rx_unsolicited == {"received": False}, rx_unsolicited)
+
+        eim_mid = read_stats()
+        check(eim_mid["eim_misses"] >= eim_before["eim_misses"] + 2, eim_mid)
+        check(eim_mid["eim_hits"] >= eim_before["eim_hits"] + 4, eim_mid)
+        check(eim_mid["eim_active"] >= 2, eim_mid)
+
+        # Hot policy replacement reserves p1: socket 30001 must migrate safely.
+        rc, _, err = run_ctl("ns_router", "set", "--ifname", "veth-mape",
+                             "--ip", "192.0.2.1", "--ports", "6000-6063",
+                             "--reserve", str(p1), "--eim")
+        check(rc == 0, err)
+        s1_mig = lan_call({
+            "op": "udp_eim", "source": 30001,
+            "targets": [["198.51.100.1", 9204], ["198.51.100.1", 9205]],
+        })
+        check(all(r["ok"] and r["ip"] == "192.0.2.1" for r in s1_mig), s1_mig)
+        p1_new = s1_mig[0]["port"]
+        check(p1_new != p1 and p1_new in range(6000, 6064) and s1_mig[1]["port"] == p1_new, s1_mig)
+
+        # Saturation fallback on a 2-port pool {5000, 5002} (5001 reserved).
+        rc, _, err = run_ctl("ns_router", "set", "--ifname", "veth-mape",
+                             "--ip", "192.0.2.1", "--ports", "5000-5002",
+                             "--reserve", "5001", "--eim")
+        check(rc == 0, err)
+        a = lan_call({"op": "udp_eim", "source": 31001, "targets": [["198.51.100.1", 9201]]})[0]
+        b = lan_call({"op": "udp_eim", "source": 31002, "targets": [["198.51.100.1", 9201]]})[0]
+        check(a["ok"] and b["ok"] and {a["port"], b["port"]} == {5000, 5002}, (a, b))
+
+        # Third socket to a distinct destination shares one of {5000, 5002} (Pass 2).
+        c_ok = lan_call({"op": "udp_eim", "source": 31003, "targets": [["198.51.100.1", 9202]]})[0]
+        check(c_ok["ok"] and c_ok["ip"] == "192.0.2.1" and c_ok["port"] in {5000, 5002}, c_ok)
+
+        # Same third socket to saturated 9201 drops cleanly with conflict + exhausted.
+        sat_before = read_stats()
+        c_drop = lan_call({"op": "udp_eim", "source": 31003, "targets": [["198.51.100.1", 9201]], "timeout": 0.25})[0]
+        check(not c_drop["ok"], f"expected saturation drop on 9201, got {c_drop}")
+        sat_after = read_stats()
+        check(sat_after["eim_conflicts"] >= sat_before["eim_conflicts"] + 1, sat_after)
+        check(sat_after["exhausted"] >= sat_before["exhausted"] + 1, sat_after)
+
+        # Socket 31001 still hits its sticky EIM port a["port"] for a new destination.
+        a_again = lan_call({"op": "udp_eim", "source": 31001, "targets": [["198.51.100.1", 9203]]})[0]
+        check(a_again["ok"] and a_again["port"] == a["port"], (a, a_again))
+
+        # TCP stays unaffected by UDP EIM counters.
+        tcp_before = read_stats()
+        tcp_eim = lan_call({"op": "tcp_open", "n": 1, "host": "198.51.100.1", "port": 9200})
+        check(len(tcp_eim) == 1 and tcp_eim[0][0] == "192.0.2.1" and tcp_eim[0][1] in {5000, 5002}, tcp_eim)
+        lan_call({"op": "tcp_close_all"})
+        tcp_after = read_stats()
+        check(tcp_after["eim_hits"] == tcp_before["eim_hits"] and
+              tcp_after["eim_misses"] == tcp_before["eim_misses"], tcp_after)
+
+        # Disabling EIM on the last EIM policy drains cached entries to zero.
+        rc, _, err = run_ctl("ns_router", "set", "--ifname", "veth-mape",
+                             "--ip", "192.0.2.1", "--ports", "5000-5002", "--reserve", "5001")
+        check(rc == 0, err)
+        check(read_stats()["eim_active"] == 0, read_stats())
+
+        # Deleting the last EIM policy also drains active EIM entries.
+        rc, _, err = run_ctl("ns_router", "set", "--ifname", "veth-mape",
+                             "--ip", "192.0.2.1", "--ports", "5000-5002", "--reserve", "5001", "--eim")
+        check(rc == 0, err)
+        repop = lan_call({"op": "udp_eim", "source": 31004, "targets": [["198.51.100.1", 9204]]})[0]
+        check(repop["ok"], repop)
+        check(read_stats()["eim_active"] >= 1, read_stats())
+
+        rc, _, err = run_ctl("ns_router", "del", "--ifname", "veth-mape")
+        check(rc == 0, err)
+        wait_unhook()
+        time.sleep(0.8)
+        stats = read_stats()
+        check(stats["active_claims"] == 0 and stats["eim_active"] == 0, stats)
+
+        # Unregister the only EIM device while a non-EIM policy keeps the hook.
+        rc, _, err = run_ctl("ns_router", "set", "--ifname", "keep-hook",
+                             "--ip", "192.0.2.1", "--ports", "6000")
+        check(rc == 0, err)
+        rc, _, err = run_ctl("ns_router", "set", "--iface", "veth-mape",
+                             "--ip", "192.0.2.1", "--ports", "6001-6010", "--eim")
+        check(rc == 0, err)
+        repop = lan_call({"op": "udp_eim", "source": 31005, "targets": [["198.51.100.1", 9204]]})[0]
+        check(repop["ok"] and read_stats()["eim_active"] >= 1, repop)
+        netns_exec("ns_router", ["ip", "link", "del", "veth-mape"])
+        deadline = time.monotonic() + 3
+        while read_stats()["eim_active"]:
+            check(time.monotonic() < deadline, "EIM cache survived device unregister")
+            time.sleep(0.02)
+        check(read_stats()["hook_registered"], "non-EIM policy lost its hook")
+        rc, _, err = run_ctl("ns_router", "del", "--ifname", "keep-hook")
+        check(rc == 0, err)
+        wait_unhook()
 
         lan_call({"op": "quit"})
         print(f"PASS: 3-netns live data-plane suite ({stats})")

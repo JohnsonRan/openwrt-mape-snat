@@ -37,15 +37,17 @@ class FakeSock:
             self.scenario == "intr_always"
             or (self.scenario == "intr_once" and self.sends == 1)) else 0
         done_err = -errno.EIO if self.scenario == "done_eio" else 0
-        attrs = b"".join((
+        attrs = [
             m.pack_nla(m.MAPE_ATTR_IFNAME, b"wan\0"),
             m.pack_nla(m.MAPE_ATTR_PUBLIC_IP, bytes([192, 0, 2, 1])),
             m.pack_nla(m.MAPE_ATTR_PORT_COUNT, struct.pack("=I", 2)),
             m.pack_nla(m.MAPE_ATTR_BUDGET, struct.pack("=I", 2)),
             m.pack_nla(m.MAPE_ATTR_STRIDE, struct.pack("=I", 1)),
-        ))
+        ]
+        if self.scenario == "clean_eim":
+            attrs.append(m.pack_nla(m.MAPE_ATTR_FLAGS, struct.pack("=I", m.MAPE_POLICY_F_EIM_UDP)))
         genl = struct.pack("=BBH", m.MAPE_CMD_GET_POLICY, m.MAPE_SNAT_GENL_VERSION, 0)
-        return (nlmsg(FID, m.NLM_F_MULTI | intr, self.seq, genl + attrs)
+        return (nlmsg(FID, m.NLM_F_MULTI | intr, self.seq, genl + b"".join(attrs))
                 + nlmsg(m.NLMSG_DONE, m.NLM_F_MULTI | intr, self.seq,
                         struct.pack("=i", done_err)))
 
@@ -65,8 +67,15 @@ def dump(c):
 def main():
     c = client("clean")
     replies = dump(c)
-    assert c.sock.sends == 1 and [m.decode_policy(a)["ifname"] for _, a in replies] == ["wan"]
-    print("PASS: clean dump lists the policy once")
+    decoded = [m.decode_policy(a) for _, a in replies]
+    assert c.sock.sends == 1 and [p["ifname"] for p in decoded] == ["wan"] and not decoded[0]["eim_udp"]
+    print("PASS: clean dump without MAPE_ATTR_FLAGS defaults eim_udp to False")
+
+    c = client("clean_eim")
+    replies = dump(c)
+    decoded = [m.decode_policy(a) for _, a in replies]
+    assert c.sock.sends == 1 and decoded[0]["ifname"] == "wan" and decoded[0]["eim_udp"]
+    print("PASS: clean dump with MAPE_ATTR_FLAGS reports eim_udp True")
 
     c = client("done_eio")
     try:

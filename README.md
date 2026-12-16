@@ -42,13 +42,26 @@ a configured kernel output tree if needed. Build on a Linux filesystem.
 ```sh
 mape-snat-ctl --json get
 mape-snat-ctl --json get --ifname map-wan --show-ports
+mape-snat-ctl set --ifname map-wan --ip 192.0.2.1 --ports 1250-1252 --eim
 mape-snat-ctl stats
 ```
 
 Use the selector that installed the policy (`--iface` for an ifindex key).
 The privileged single-policy query adds `port_ranges`, the actual set after
 reservations, in a format accepted by `--ports`. Dumps remain compact. Upgrade
-both the module and CLI for this query and for sets larger than 32,765 ports.
+both the module and CLI for this query, `--eim`, and sets larger than 32,765 ports.
+
+Passing `--eim` to `set` enables soft UDP endpoint-independent mapping
+(`eim_udp: true`): outbound UDP flows from the same `(orig_zone, src_ip, src_port)`
+reuse one public port across destinations whenever that port remains legal and
+available for the 5-tuple, while falling back to shared multi-destination
+hybrid selection under port saturation so 240-port v6plus and 1,008-port OCN
+pools do not exhaust earlier. Inbound filtering stays address- and
+port-dependent (Port-Restricted Cone NAT via `fw4`; no EIF / firewall bypass).
+`port_use` tracking is netns-wide, live `IPS_ASSURED` entries are protected
+from bucket eviction, and disabling or deleting the last `--eim` policy drains
+cached entries. TCP and ICMP remain unaffected. `stats` reports
+`eim_hits`, `eim_misses`, `eim_conflicts`, `eim_active`, and `eim_evictions`.
 
 Without a positive `--budget`, the module tries 64 candidates first, then
 continues up to 1,024 total when the per-policy rate limit permits. A positive

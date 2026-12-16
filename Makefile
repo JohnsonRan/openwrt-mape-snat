@@ -4,10 +4,11 @@ OUT := $(CURDIR)/build
 PROBE := $(OUT)/probe
 
 .PHONY: test ctl netns kmod-netns vm-test coverage probe kmod clean
-test: $(OUT)/selector-test $(OUT)/concurrent $(OUT)/claim-lifecycle $(OUT)/mape-snat-ctl $(OUT)/ctl-dump
+test: $(OUT)/selector-test $(OUT)/concurrent $(OUT)/claim-lifecycle $(OUT)/eim-lifecycle $(OUT)/mape-snat-ctl $(OUT)/ctl-dump
 	$(OUT)/selector-test
 	$(OUT)/concurrent
 	$(OUT)/claim-lifecycle
+	$(OUT)/eim-lifecycle
 	$(OUT)/ctl-dump
 	python3 tests/ctl_dump.py
 
@@ -22,6 +23,10 @@ $(OUT)/mape-snat-ctl: tools/mape-snat-ctl.c kernel/mape_snat_uapi.h
 	$(CC) $(CFLAGS) -std=c11 -O2 -Wall -Wextra -Werror -Ikernel $< -o $@
 
 $(OUT)/claim-lifecycle: tests/claim_lifecycle.c kernel/selector.h
+	mkdir -p $(OUT)
+	$(CC) $(CFLAGS) -std=c11 -O2 -Wall -Wextra -Werror -UNDEBUG -pthread -Ikernel $< -o $@
+
+$(OUT)/eim-lifecycle: tests/eim_lifecycle.c kernel/selector.h kernel/mape_snat_uapi.h
 	mkdir -p $(OUT)
 	$(CC) $(CFLAGS) -std=c11 -O2 -Wall -Wextra -Werror -UNDEBUG -pthread -Ikernel $< -o $@
 

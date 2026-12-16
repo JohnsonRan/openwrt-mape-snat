@@ -9,6 +9,7 @@
 #define MAPE_SNAT_DEFAULT_BUDGET 1024
 #define MAPE_SNAT_HYBRID_NEAR 16
 #define MAPE_SNAT_BITMAP_BYTES 8192
+#define MAPE_POLICY_F_EIM_UDP (1u << 0)
 
 /* Byte-oriented wire format; independent of word size and endianness. */
 static inline void mape_port_set(unsigned char *bits, unsigned int port)
@@ -56,6 +57,12 @@ enum mape_snat_attr {
 	MAPE_ATTR_STAT_EXTENDED,	/* u64: searches continued after fast probes */
 	MAPE_ATTR_STAT_HOOK_REGISTERED,	/* u64: NAT hook currently registered */
 	MAPE_ATTR_PORT_BITMAP,		/* 8192 bytes; bit 0 must be clear */
+	MAPE_ATTR_FLAGS,		/* u32: policy feature bitmask (MAPE_POLICY_F_*) */
+	MAPE_ATTR_STAT_EIM_HITS,	/* u64: UDP flows mapped via cached EIM port */
+	MAPE_ATTR_STAT_EIM_MISSES,	/* u64: UDP flows without a reusable EIM port */
+	MAPE_ATTR_STAT_EIM_CONFLICTS,	/* u64: cached EIM port busy for this 5-tuple */
+	MAPE_ATTR_STAT_EIM_ACTIVE,	/* u64: live entries in EIM table */
+	MAPE_ATTR_STAT_EIM_EVICTIONS,	/* u64: EIM slots evicted on bucket full */
 	__MAPE_ATTR_MAX,
 };
 

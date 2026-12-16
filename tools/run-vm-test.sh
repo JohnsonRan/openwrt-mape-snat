@@ -61,7 +61,7 @@ echo "=== RUN 2: kmod_netns (C mape-snat-ctl, netns exit/reinit) ==="
 MAPE_SNAT_CTL="./build/mape-snat-ctl" python3 tests/kmod_netns.py
 if [ -d jp-ipoe ]; then
 	echo "=== RUN 3: jp-ipoe nft <-> kmod backend switch ==="
-	python3 jp-ipoe/tests/snat-backend-switch.py --ctl ./build/mape-snat-ctl
+	REQUIRE_EIM=1 python3 jp-ipoe/tests/snat-backend-switch.py --ctl ./build/mape-snat-ctl
 fi
 
 rmmod mape_snat

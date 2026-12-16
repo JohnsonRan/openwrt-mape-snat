@@ -41,6 +41,11 @@
 #define MAPE_CLAIM_WAYS			8
 #define MAPE_EXTEND_BURST		16
 #define MAPE_CLAIM_REAP_INTERVAL	(HZ / 2)
+#define MAPE_EIM_BUCKETS		512
+#define MAPE_EIM_WAYS			4
+#define MAPE_EIM_ANCHORS		2
+#define MAPE_EIM_IDLE_TTL		(120 * HZ)
+#define MAPE_EIM_UNCONFIRMED_GRACE	(2 * HZ)
 
 struct mape_policy {
 	struct list_head list;
@@ -51,10 +56,12 @@ struct mape_policy {
 	struct ratelimit_state extend_limit;
 	char ifname[IFNAMSIZ];
 	__be32 public_ip;
+	u32 flags;
 	u32 count;
 	u32 budget;
 	u32 stride;
 	atomic_t ticket;
+	u8 port_bits[MAPE_SNAT_BITMAP_BYTES];
 	/* ports[0..count-1] followed by precomputed hybrid order[0..count-1]. */
 	u16 data[];
 };
@@ -85,6 +92,36 @@ struct mape_claim_table {
 	struct mape_claim_bucket buckets[MAPE_CLAIM_BUCKETS];
 };
 
+struct mape_eim_key {
+	__be32 src_ip;
+	__be32 public_ip;
+	__be16 src_port;
+	u16 zone_id;
+	u8 proto;
+	u8 pad[3];
+};
+
+struct mape_eim_slot {
+	struct mape_eim_key key;
+	u16 public_port; /* host order; 0 = unused */
+	u16 pad;
+	unsigned long last_used;
+	struct nf_conn *anchors[MAPE_EIM_ANCHORS];
+	unsigned long anchor_born[MAPE_EIM_ANCHORS];
+};
+
+struct mape_eim_bucket {
+	spinlock_t lock;
+	struct mape_eim_slot slots[MAPE_EIM_WAYS];
+};
+
+struct mape_eim_table {
+	u32 hash_seed;
+	atomic_t active;
+	atomic_t port_use[65536];
+	struct mape_eim_bucket buckets[MAPE_EIM_BUCKETS];
+};
+
 struct mape_stats {
 	atomic64_t selected;
 	atomic64_t pending_hits;
@@ -96,6 +133,10 @@ struct mape_stats {
 	atomic64_t claims_reaped;
 	atomic64_t nat_fail;
 	atomic64_t icmp_mapped;
+	atomic64_t eim_hits;
+	atomic64_t eim_misses;
+	atomic64_t eim_conflicts;
+	atomic64_t eim_evictions;
 };
 
 struct mape_net {
@@ -110,6 +151,7 @@ struct mape_net {
 	bool reap_stop;
 	struct nf_hook_ops nat_hook;
 	struct mape_claim_table *claims;
+	struct mape_eim_table *eim;
 	struct delayed_work reaper;
 	struct mape_stats stats;
 };
@@ -193,23 +235,428 @@ static void mape_claim_table_drain(struct mape_net *mnet)
 		atomic64_add(reaped, &mnet->stats.claims_reaped);
 }
 
+static inline u32 mape_eim_hash(const struct mape_eim_table *eim,
+				const struct mape_eim_key *key)
+{
+	return jhash(key, sizeof(*key), eim->hash_seed) &
+	       (MAPE_EIM_BUCKETS - 1);
+}
+
+static inline bool mape_eim_anchor_dead(struct nf_conn *ct, unsigned long born,
+					unsigned long now)
+{
+	if (nf_ct_is_dying(ct) || refcount_read(&ct->ct_general.use) <= 1)
+		return true;
+	/* If an unconfirmed packet is dropped after NAT setup, both claim and
+	 * EIM tables hold a ref (use == 2). Release the EIM anchor after a short
+	 * grace window so mape_claim_reaper observes use <= 1 and reclaims ct.
+	 * Confirmed flows keep their anchor for their entire conntrack lifetime
+	 * (including while hardware/software flow-offloaded).
+	 */
+	return !nf_ct_is_confirmed(ct) &&
+	       time_after_eq(now, born + MAPE_EIM_UNCONFIRMED_GRACE);
+}
+
+static struct mape_eim_table *mape_eim_table_alloc(void)
+{
+	struct mape_eim_table *eim;
+	unsigned int i;
+
+	eim = kvzalloc(sizeof(*eim), GFP_KERNEL);
+	if (!eim)
+		return NULL;
+
+	eim->hash_seed = get_random_u32();
+	atomic_set(&eim->active, 0);
+	for (i = 0; i < MAPE_EIM_BUCKETS; i++)
+		spin_lock_init(&eim->buckets[i].lock);
+
+	return eim;
+}
+
+static bool mape_eim_slot_prune_locked(struct mape_eim_slot *slot,
+				       unsigned long now,
+				       struct nf_conn **to_put,
+				       unsigned int *n_put)
+{
+	bool live = false;
+	unsigned int a;
+
+	for (a = 0; a < MAPE_EIM_ANCHORS; a++) {
+		struct nf_conn *ct = slot->anchors[a];
+
+		if (!ct)
+			continue;
+		if (mape_eim_anchor_dead(ct, slot->anchor_born[a], now)) {
+			to_put[(*n_put)++] = ct;
+			slot->anchors[a] = NULL;
+		} else {
+			live = true;
+		}
+	}
+	return live;
+}
+
+static void mape_eim_slot_clear_locked(struct mape_eim_table *eim,
+				       struct mape_eim_slot *slot,
+				       struct nf_conn **to_put,
+				       unsigned int *n_put)
+{
+	unsigned int a;
+
+	for (a = 0; a < MAPE_EIM_ANCHORS; a++) {
+		if (slot->anchors[a]) {
+			to_put[(*n_put)++] = slot->anchors[a];
+			slot->anchors[a] = NULL;
+		}
+	}
+	if (slot->public_port) {
+		atomic_dec(&eim->port_use[slot->public_port]);
+		atomic_dec(&eim->active);
+		slot->public_port = 0;
+	}
+}
+
+static void mape_eim_sweep_bucket(struct mape_eim_table *eim,
+				  struct mape_eim_bucket *bucket,
+				  bool drain_all)
+{
+	struct nf_conn *to_put[MAPE_EIM_WAYS * MAPE_EIM_ANCHORS + 1];
+	unsigned long now = jiffies;
+	unsigned int n_put = 0, i;
+
+	spin_lock_bh(&bucket->lock);
+	for (i = 0; i < MAPE_EIM_WAYS; i++) {
+		struct mape_eim_slot *slot = &bucket->slots[i];
+
+		if (!slot->public_port)
+			continue;
+		if (drain_all) {
+			mape_eim_slot_clear_locked(eim, slot, to_put, &n_put);
+		} else if (!mape_eim_slot_prune_locked(slot, now, to_put, &n_put) &&
+			   time_after_eq(now, slot->last_used + MAPE_EIM_IDLE_TTL)) {
+			mape_eim_slot_clear_locked(eim, slot, to_put, &n_put);
+		}
+	}
+	spin_unlock_bh(&bucket->lock);
+
+	for (i = 0; i < n_put; i++)
+		nf_ct_put(to_put[i]);
+}
+
+static void mape_eim_table_drain(struct mape_net *mnet)
+{
+	struct mape_eim_table *eim = mnet->eim;
+	unsigned int b;
+
+	if (!eim)
+		return;
+
+	for (b = 0; b < MAPE_EIM_BUCKETS; b++)
+		mape_eim_sweep_bucket(eim, &eim->buckets[b], true);
+}
+
+static void mape_maybe_drain_eim_locked(struct mape_net *mnet)
+{
+	struct mape_policy *pol;
+
+	if (!mnet->eim)
+		return;
+
+	list_for_each_entry(pol, &mnet->policies, list) {
+		if (pol->flags & MAPE_POLICY_F_EIM_UDP)
+			return;
+	}
+
+	if (mnet->hook_registered)
+		synchronize_rcu();
+	mape_eim_table_drain(mnet);
+}
+
+static bool mape_eim_lookup(struct mape_net *mnet,
+			    const struct mape_eim_key *key, u16 *port_out)
+{
+	struct mape_eim_table *eim = smp_load_acquire(&mnet->eim);
+	struct nf_conn *to_put[MAPE_EIM_WAYS * MAPE_EIM_ANCHORS + 1];
+	struct mape_eim_bucket *bucket;
+	unsigned long now = jiffies;
+	unsigned int n_put = 0, i;
+	bool found = false;
+
+	if (!eim)
+		return false;
+
+	bucket = &eim->buckets[mape_eim_hash(eim, key)];
+	spin_lock_bh(&bucket->lock);
+	for (i = 0; i < MAPE_EIM_WAYS; i++) {
+		struct mape_eim_slot *slot = &bucket->slots[i];
+
+		if (!slot->public_port)
+			continue;
+		if (!mape_eim_slot_prune_locked(slot, now, to_put, &n_put) &&
+		    time_after_eq(now, slot->last_used + MAPE_EIM_IDLE_TTL)) {
+			mape_eim_slot_clear_locked(eim, slot, to_put, &n_put);
+			continue;
+		}
+		if (!memcmp(&slot->key, key, sizeof(*key))) {
+			*port_out = slot->public_port;
+			found = true;
+			break;
+		}
+	}
+	spin_unlock_bh(&bucket->lock);
+
+	for (i = 0; i < n_put; i++)
+		nf_ct_put(to_put[i]);
+
+	return found;
+}
+
+static int mape_eim_anchor_tier(const struct nf_conn *ct)
+{
+	if (!nf_ct_is_confirmed(ct))
+		return 0;
+	if (!test_bit(IPS_ASSURED_BIT, &ct->status))
+		return 1;
+	return 2;
+}
+
+static bool mape_eim_slot_assured_locked(const struct mape_eim_slot *slot)
+{
+	unsigned int a;
+
+	for (a = 0; a < MAPE_EIM_ANCHORS; a++) {
+		struct nf_conn *ct = slot->anchors[a];
+
+		if (ct && test_bit(IPS_ASSURED_BIT, &ct->status))
+			return true;
+	}
+	return false;
+}
+
+static void mape_eim_slot_add_anchor_locked(struct mape_eim_slot *slot,
+					    struct nf_conn *ct,
+					    unsigned long now,
+					    struct nf_conn **to_put,
+					    unsigned int *n_put)
+{
+	unsigned int a, victim = 0;
+	int victim_tier;
+	unsigned long victim_exp;
+
+	for (a = 0; a < MAPE_EIM_ANCHORS; a++) {
+		if (slot->anchors[a] == ct)
+			return;
+	}
+	for (a = 0; a < MAPE_EIM_ANCHORS; a++) {
+		if (!slot->anchors[a]) {
+			nf_conntrack_get(&ct->ct_general);
+			slot->anchors[a] = ct;
+			slot->anchor_born[a] = now;
+			return;
+		}
+	}
+
+	victim_tier = mape_eim_anchor_tier(slot->anchors[0]);
+	victim_exp = victim_tier > 0 ? nf_ct_expires(slot->anchors[0]) : 0;
+	for (a = 1; a < MAPE_EIM_ANCHORS; a++) {
+		int tier = mape_eim_anchor_tier(slot->anchors[a]);
+		unsigned long exp = tier > 0 ? nf_ct_expires(slot->anchors[a]) : 0;
+
+		if (tier < victim_tier ||
+		    (tier == victim_tier &&
+		     (exp < victim_exp ||
+		      (exp == victim_exp &&
+		       time_before(slot->anchor_born[a],
+				   slot->anchor_born[victim]))))) {
+			victim = a;
+			victim_tier = tier;
+			victim_exp = exp;
+		}
+	}
+
+	to_put[(*n_put)++] = slot->anchors[victim];
+	nf_conntrack_get(&ct->ct_general);
+	slot->anchors[victim] = ct;
+	slot->anchor_born[victim] = now;
+}
+
+static u16 mape_eim_publish(struct mape_net *mnet,
+			    const struct mape_eim_key *key, u16 port,
+			    struct nf_conn *ct, bool force_update,
+			    const u8 *allowed_bits, bool *anchored)
+{
+	struct mape_eim_table *eim = smp_load_acquire(&mnet->eim);
+	struct nf_conn *to_put[MAPE_EIM_WAYS * MAPE_EIM_ANCHORS + 1];
+	struct mape_eim_bucket *bucket;
+	unsigned long now = jiffies;
+	unsigned int n_put = 0, i;
+	int match_idx = -1, free_idx = -1, idle_victim = -1, unassured_victim = -1;
+	u16 result = port;
+	bool evicted = false;
+
+	*anchored = false;
+	if (!eim || !port)
+		return port;
+
+	bucket = &eim->buckets[mape_eim_hash(eim, key)];
+	spin_lock_bh(&bucket->lock);
+	for (i = 0; i < MAPE_EIM_WAYS; i++) {
+		struct mape_eim_slot *slot = &bucket->slots[i];
+		bool live;
+
+		if (!slot->public_port) {
+			if (free_idx < 0)
+				free_idx = (int)i;
+			continue;
+		}
+		live = mape_eim_slot_prune_locked(slot, now, to_put, &n_put);
+		if (!live && time_after_eq(now, slot->last_used + MAPE_EIM_IDLE_TTL)) {
+			mape_eim_slot_clear_locked(eim, slot, to_put, &n_put);
+			if (free_idx < 0)
+				free_idx = (int)i;
+			continue;
+		}
+		if (!memcmp(&slot->key, key, sizeof(*key))) {
+			match_idx = (int)i;
+			continue;
+		}
+		if (!live) {
+			if (idle_victim < 0 ||
+			    time_before(slot->last_used,
+					bucket->slots[idle_victim].last_used))
+				idle_victim = (int)i;
+		} else if (!mape_eim_slot_assured_locked(slot)) {
+			if (unassured_victim < 0 ||
+			    time_before(slot->last_used,
+					bucket->slots[unassured_victim].last_used))
+				unassured_victim = (int)i;
+		}
+	}
+
+	if (match_idx >= 0) {
+		struct mape_eim_slot *slot = &bucket->slots[match_idx];
+
+		if (slot->public_port == port) {
+			slot->last_used = now;
+			mape_eim_slot_add_anchor_locked(slot, ct, now, to_put,
+							&n_put);
+			*anchored = true;
+		} else if (force_update &&
+			   (!allowed_bits ||
+			    !mape_port_test(allowed_bits, slot->public_port))) {
+			mape_eim_slot_clear_locked(eim, slot, to_put, &n_put);
+			slot->key = *key;
+			slot->public_port = port;
+			slot->last_used = now;
+			atomic_inc(&eim->port_use[port]);
+			atomic_inc(&eim->active);
+			mape_eim_slot_add_anchor_locked(slot, ct, now, to_put,
+							&n_put);
+			*anchored = true;
+		} else if (allowed_bits && mape_port_test(allowed_bits, slot->public_port)) {
+			/* A concurrent publisher may use a different policy or
+			 * generation. Keep our claim unless its port is legal here.
+			 */
+			slot->last_used = now;
+			result = slot->public_port;
+		}
+	} else {
+		int idx = free_idx >= 0 ? free_idx :
+			  (idle_victim >= 0 ? idle_victim : unassured_victim);
+
+		if (idx >= 0) {
+			struct mape_eim_slot *slot = &bucket->slots[idx];
+
+			if (free_idx < 0) {
+				mape_eim_slot_clear_locked(eim, slot, to_put,
+							   &n_put);
+				evicted = true;
+			}
+			slot->key = *key;
+			slot->public_port = port;
+			slot->last_used = now;
+			atomic_inc(&eim->port_use[port]);
+			atomic_inc(&eim->active);
+			mape_eim_slot_add_anchor_locked(slot, ct, now, to_put,
+							&n_put);
+			*anchored = true;
+		}
+	}
+	spin_unlock_bh(&bucket->lock);
+
+	for (i = 0; i < n_put; i++)
+		nf_ct_put(to_put[i]);
+
+	if (evicted)
+		atomic64_inc(&mnet->stats.eim_evictions);
+
+	if (*anchored && !READ_ONCE(mnet->reap_stop) &&
+	    !delayed_work_pending(&mnet->reaper))
+		schedule_delayed_work(&mnet->reaper, MAPE_CLAIM_REAP_INTERVAL);
+
+	return result;
+}
+
+static void mape_eim_detach_anchor(struct mape_net *mnet,
+				   const struct mape_eim_key *key,
+				   struct nf_conn *ct)
+{
+	struct mape_eim_table *eim = smp_load_acquire(&mnet->eim);
+	struct nf_conn *put_ct = NULL;
+	struct mape_eim_bucket *bucket;
+	unsigned int i, a;
+
+	if (!eim)
+		return;
+
+	bucket = &eim->buckets[mape_eim_hash(eim, key)];
+	spin_lock_bh(&bucket->lock);
+	for (i = 0; i < MAPE_EIM_WAYS; i++) {
+		struct mape_eim_slot *slot = &bucket->slots[i];
+
+		if (!slot->public_port || memcmp(&slot->key, key, sizeof(*key)))
+			continue;
+		for (a = 0; a < MAPE_EIM_ANCHORS; a++) {
+			if (slot->anchors[a] == ct) {
+				put_ct = ct;
+				slot->anchors[a] = NULL;
+				break;
+			}
+		}
+		if (put_ct)
+			break;
+	}
+	spin_unlock_bh(&bucket->lock);
+
+	if (put_ct)
+		nf_ct_put(put_ct);
+}
+
 static void mape_claim_reaper(struct work_struct *work)
 {
 	struct mape_net *mnet = container_of(work, struct mape_net, reaper.work);
 	struct mape_claim_table *claims = smp_load_acquire(&mnet->claims);
+	struct mape_eim_table *eim = smp_load_acquire(&mnet->eim);
 	unsigned int b, reaped = 0;
 
-	if (!claims)
-		return;
+	if (claims) {
+		for (b = 0; b < MAPE_CLAIM_BUCKETS; b++)
+			reaped += mape_claim_sweep_bucket(claims,
+							  &claims->buckets[b],
+							  false);
+		if (reaped)
+			atomic64_add(reaped, &mnet->stats.claims_reaped);
+	}
 
-	for (b = 0; b < MAPE_CLAIM_BUCKETS; b++)
-		reaped += mape_claim_sweep_bucket(claims, &claims->buckets[b],
-						  false);
+	if (eim) {
+		for (b = 0; b < MAPE_EIM_BUCKETS; b++)
+			mape_eim_sweep_bucket(eim, &eim->buckets[b], false);
+	}
 
-	if (reaped)
-		atomic64_add(reaped, &mnet->stats.claims_reaped);
-
-	if (!READ_ONCE(mnet->reap_stop) && atomic_read(&claims->active) > 0)
+	if (!READ_ONCE(mnet->reap_stop) &&
+	    ((claims && atomic_read(&claims->active) > 0) ||
+	     (eim && atomic_read(&eim->active) > 0)))
 		schedule_delayed_work(&mnet->reaper, MAPE_CLAIM_REAP_INTERVAL);
 }
 
@@ -317,11 +764,13 @@ struct mape_candidate_ctx {
 	struct mape_net *mnet;
 	const struct mape_policy *pol;
 	struct nf_conn *ct;
+	struct mape_eim_table *eim;
 	struct nf_conntrack_tuple reply;
 	struct mape_claim_key claimed_key;
 	u16 zone_id;
 	u8 proto;
 	bool is_icmp_echo;
+	bool prefer_eim_free;
 };
 
 /* Check confirmed conntrack first, then claim a pending slot, then recheck
@@ -331,6 +780,10 @@ static int mape_try_claim_port(unsigned short port, void *data)
 {
 	struct mape_candidate_ctx *c = data;
 	struct mape_claim_key key;
+
+	if (c->prefer_eim_free && c->eim &&
+	    atomic_read(&c->eim->port_use[port]) > 0)
+		return 1;
 
 	c->reply.dst.u3.ip = c->pol->public_ip;
 	if (c->is_icmp_echo)
@@ -435,9 +888,12 @@ static unsigned int mape_snat_hook(void *priv, struct sk_buff *skb,
 	enum ip_conntrack_info ctinfo;
 	struct nf_nat_range2 range = { 0 };
 	struct mape_candidate_ctx ctx;
-	enum mape_result rc;
+	struct mape_eim_key eim_key;
+	enum mape_result rc = MAPE_BUDGET;
 	unsigned short port = 0;
 	unsigned int start, ret, limit;
+	bool use_eim, eim_hit = false, eim_conflict = false;
+	bool eim_force_update = false, eim_anchored = false;
 	u8 proto;
 
 	if (!state->out || skb->protocol != htons(ETH_P_IP))
@@ -479,36 +935,112 @@ static unsigned int mape_snat_hook(void *priv, struct sk_buff *skb,
 		return NF_ACCEPT;
 	}
 
+	use_eim = (proto == IPPROTO_UDP && (pol->flags & MAPE_POLICY_F_EIM_UDP));
+
 	ctx.mnet = mnet;
 	ctx.pol = pol;
 	ctx.ct = ct;
+	ctx.eim = use_eim ? smp_load_acquire(&mnet->eim) : NULL;
 	ctx.reply = ct->tuplehash[IP_CT_DIR_REPLY].tuple;
 	ctx.zone_id = nf_ct_zone_id(nf_ct_zone(ct), IP_CT_DIR_REPLY);
 	ctx.proto = proto;
 	ctx.is_icmp_echo = (proto == IPPROTO_ICMP);
+	ctx.prefer_eim_free = false;
 
-	start = (unsigned int)atomic_fetch_add_relaxed(1, &pol->ticket) % pol->count;
-	limit = pol->auto_budget ? min_t(u32, pol->budget, MAPE_SNAT_FAST_PROBES)
-				 : pol->budget;
-	rc = mape_select_order(pol->data, pol->data + pol->count, pol->count,
-			       start, limit, mape_try_claim_port, &ctx, &port);
-	/* Bound extra conntrack lookups under sustained exhaustion. Explicit
-	 * nonzero budgets always take precedence, including values above 64.
-	 */
-	if (rc == MAPE_BUDGET && limit < pol->budget &&
-	    __ratelimit(&pol->extend_limit)) {
-		atomic64_inc(&mnet->stats.extended);
-		rc = mape_select_order_from(pol->data, pol->data + pol->count,
-					    pol->count, start, limit, pol->budget,
-					    mape_try_claim_port, &ctx, &port);
+	if (use_eim) {
+		u16 cached_port = 0;
+
+		memset(&eim_key, 0, sizeof(eim_key));
+		eim_key.src_ip = ct->tuplehash[IP_CT_DIR_ORIGINAL].tuple.src.u3.ip;
+		eim_key.public_ip = pol->public_ip;
+		eim_key.src_port = ct->tuplehash[IP_CT_DIR_ORIGINAL].tuple.src.u.udp.port;
+		eim_key.zone_id = nf_ct_zone_id(nf_ct_zone(ct), IP_CT_DIR_ORIGINAL);
+		eim_key.proto = proto;
+
+		if (mape_eim_lookup(mnet, &eim_key, &cached_port)) {
+			if (mape_port_test(pol->port_bits, cached_port)) {
+				if (!mape_try_claim_port(cached_port, &ctx)) {
+					port = cached_port;
+					rc = MAPE_FOUND;
+					eim_hit = true;
+				} else {
+					eim_conflict = true;
+					atomic64_inc(&mnet->stats.eim_conflicts);
+				}
+			} else {
+				eim_force_update = true;
+			}
+		}
 	}
+
+	if (rc != MAPE_FOUND) {
+		start = (unsigned int)atomic_fetch_add_relaxed(1, &pol->ticket) % pol->count;
+		limit = pol->auto_budget ? min_t(u32, pol->budget, MAPE_SNAT_FAST_PROBES)
+					 : pol->budget;
+
+		if (use_eim) {
+			u16 orig_port = ntohs(eim_key.src_port);
+
+			if (orig_port && mape_port_test(pol->port_bits, orig_port) &&
+			    (!ctx.eim || atomic_read(&ctx.eim->port_use[orig_port]) == 0) &&
+			    !mape_try_claim_port(orig_port, &ctx)) {
+				port = orig_port;
+				rc = MAPE_FOUND;
+			}
+			if (rc != MAPE_FOUND) {
+				ctx.prefer_eim_free = true;
+				rc = mape_select_order(pol->data, pol->data + pol->count,
+						       pol->count, start, limit,
+						       mape_try_claim_port, &ctx, &port);
+				ctx.prefer_eim_free = false;
+			}
+		}
+
+		if (rc != MAPE_FOUND) {
+			rc = mape_select_order(pol->data, pol->data + pol->count,
+					       pol->count, start, limit,
+					       mape_try_claim_port, &ctx, &port);
+			/* Bound extra conntrack lookups under sustained exhaustion.
+			 * Explicit nonzero budgets always take precedence, including
+			 * values above 64.
+			 */
+			if (rc == MAPE_BUDGET && limit < pol->budget &&
+			    __ratelimit(&pol->extend_limit)) {
+				atomic64_inc(&mnet->stats.extended);
+				rc = mape_select_order_from(pol->data, pol->data + pol->count,
+							    pol->count, start, limit, pol->budget,
+							    mape_try_claim_port, &ctx, &port);
+			}
+		}
+	}
+
 	if (rc != MAPE_FOUND) {
 		rcu_read_unlock();
+		if (use_eim && !eim_conflict)
+			atomic64_inc(&mnet->stats.eim_misses);
 		if (rc == MAPE_EXHAUSTED)
 			atomic64_inc(&mnet->stats.exhausted);
 		else
 			atomic64_inc(&mnet->stats.budget_miss);
 		return NF_DROP;
+	}
+
+	if (use_eim && !eim_hit && !eim_conflict) {
+		u16 winner = mape_eim_publish(mnet, &eim_key, port, ct,
+					      eim_force_update, pol->port_bits,
+					      &eim_anchored);
+		if (winner != port) {
+			struct mape_claim_key old_key = ctx.claimed_key;
+
+			if (!mape_try_claim_port(winner, &ctx)) {
+				mape_claim_release(mnet, &old_key, ct);
+				port = winner;
+				eim_hit = true;
+			} else {
+				eim_conflict = true;
+				atomic64_inc(&mnet->stats.eim_conflicts);
+			}
+		}
 	}
 
 	range.flags = NF_NAT_RANGE_MAP_IPS | NF_NAT_RANGE_PROTO_SPECIFIED;
@@ -527,6 +1059,8 @@ static unsigned int mape_snat_hook(void *priv, struct sk_buff *skb,
 
 	if (ret != NF_ACCEPT) {
 		mape_claim_release(mnet, &ctx.claimed_key, ct);
+		if (eim_anchored)
+			mape_eim_detach_anchor(mnet, &eim_key, ct);
 		atomic64_inc(&mnet->stats.nat_fail);
 		return NF_DROP;
 	}
@@ -534,6 +1068,14 @@ static unsigned int mape_snat_hook(void *priv, struct sk_buff *skb,
 	atomic64_inc(&mnet->stats.selected);
 	if (ctx.is_icmp_echo)
 		atomic64_inc(&mnet->stats.icmp_mapped);
+	if (eim_hit) {
+		atomic64_inc(&mnet->stats.eim_hits);
+		if (!eim_anchored)
+			mape_eim_publish(mnet, &eim_key, port, ct, false, NULL,
+					 &eim_anchored);
+	} else if (use_eim && !eim_conflict) {
+		atomic64_inc(&mnet->stats.eim_misses);
+	}
 	return NF_ACCEPT;
 }
 
@@ -560,6 +1102,12 @@ static const struct nla_policy mape_snat_policy[MAPE_ATTR_MAX + 1] = {
 	[MAPE_ATTR_IFNAME]		= { .type = NLA_NUL_STRING, .len = IFNAMSIZ - 1 },
 	[MAPE_ATTR_STAT_EXTENDED]	= { .type = NLA_U64 },
 	[MAPE_ATTR_STAT_HOOK_REGISTERED]	= { .type = NLA_U64 },
+	[MAPE_ATTR_FLAGS]		= { .type = NLA_U32 },
+	[MAPE_ATTR_STAT_EIM_HITS]	= { .type = NLA_U64 },
+	[MAPE_ATTR_STAT_EIM_MISSES]	= { .type = NLA_U64 },
+	[MAPE_ATTR_STAT_EIM_CONFLICTS]	= { .type = NLA_U64 },
+	[MAPE_ATTR_STAT_EIM_ACTIVE]	= { .type = NLA_U64 },
+	[MAPE_ATTR_STAT_EIM_EVICTIONS]	= { .type = NLA_U64 },
 };
 
 static int mape_ensure_hook_locked(struct net *net, struct mape_net *mnet)
@@ -610,6 +1158,7 @@ static void mape_unhook_work(struct work_struct *work)
 	/* Outside RTNL; recheck in case a new policy won the race. */
 	mutex_lock(&mnet->lock);
 	mape_maybe_unhook_locked(mnet->net, mnet);
+	mape_maybe_drain_eim_locked(mnet);
 	mutex_unlock(&mnet->lock);
 }
 
@@ -654,7 +1203,7 @@ static int mape_cmd_set_policy(struct sk_buff *skb, struct genl_info *info)
 	char ifname[IFNAMSIZ];
 	bool by_ifindex = false;
 	int ifindex = 0;
-	u32 count, budget, stride, i;
+	u32 count, budget, stride, flags = 0, i;
 	__be32 public_ip;
 	bool dev_exists;
 	int err;
@@ -665,6 +1214,12 @@ static int mape_cmd_set_policy(struct sk_buff *skb, struct genl_info *info)
 
 	if (!info->attrs[MAPE_ATTR_PUBLIC_IP] || !!list == !!bitmap)
 		return -EINVAL;
+
+	if (info->attrs[MAPE_ATTR_FLAGS]) {
+		flags = nla_get_u32(info->attrs[MAPE_ATTR_FLAGS]);
+		if (flags & ~MAPE_POLICY_F_EIM_UDP)
+			return -EINVAL;
+	}
 
 	public_ip = nla_get_be32(info->attrs[MAPE_ATTR_PUBLIC_IP]);
 	if (!public_ip)
@@ -700,6 +1255,7 @@ static int mape_cmd_set_policy(struct sk_buff *skb, struct genl_info *info)
 	pol->ifindex = ifindex;
 	strscpy(pol->ifname, ifname, IFNAMSIZ);
 	pol->public_ip = public_ip;
+	pol->flags = flags;
 	pol->count = count;
 	pol->auto_budget = !budget;
 	pol->budget = min_t(u32, count, budget ?: MAPE_SNAT_DEFAULT_BUDGET);
@@ -711,27 +1267,21 @@ static int mape_cmd_set_policy(struct sk_buff *skb, struct genl_info *info)
 	if (bits) {
 		u32 n = 0;
 
+		memcpy(pol->port_bits, bits, MAPE_SNAT_BITMAP_BYTES);
 		for (i = 1; i <= 65535; i++)
 			if (mape_port_test(bits, i))
 				pol->data[n++] = i;
 	} else {
-		unsigned long *seen = bitmap_zalloc(65536, GFP_KERNEL);
-
-		if (!seen) {
-			kvfree(pol);
-			return -ENOMEM;
-		}
 		memcpy(pol->data, nla_data(list), nla_len(list));
 		for (i = 0; i < count; i++) {
 			u16 port = pol->data[i];
 
-			if (!port || test_and_set_bit(port, seen)) {
-				bitmap_free(seen);
+			if (!port || mape_port_test(pol->port_bits, port)) {
 				kvfree(pol);
 				return -EINVAL;
 			}
+			mape_port_set(pol->port_bits, port);
 		}
-		bitmap_free(seen);
 	}
 	if (mape_build_hybrid_order(pol->data + count, count,
 				    MAPE_SNAT_HYBRID_NEAR) != count) {
@@ -753,6 +1303,16 @@ static int mape_cmd_set_policy(struct sk_buff *skb, struct genl_info *info)
 			return -ENODEV;
 		}
 	}
+	if ((pol->flags & MAPE_POLICY_F_EIM_UDP) && !mnet->eim) {
+		struct mape_eim_table *eim = mape_eim_table_alloc();
+
+		if (!eim) {
+			mutex_unlock(&mnet->lock);
+			kvfree(pol);
+			return -ENOMEM;
+		}
+		smp_store_release(&mnet->eim, eim);
+	}
 	err = mape_ensure_hook_locked(net, mnet);
 	if (err) {
 		mutex_unlock(&mnet->lock);
@@ -763,9 +1323,14 @@ static int mape_cmd_set_policy(struct sk_buff *skb, struct genl_info *info)
 	old = mape_policy_find_key_locked(mnet, pol->by_ifindex, pol->ifindex,
 					  pol->ifname);
 	if (old) {
+		bool disabled_eim = (old->flags & MAPE_POLICY_F_EIM_UDP) &&
+				    !(pol->flags & MAPE_POLICY_F_EIM_UDP);
+
 		atomic_set(&pol->ticket, atomic_read(&old->ticket));
 		list_replace_rcu(&old->list, &pol->list);
 		kvfree_rcu(old, rcu);
+		if (disabled_eim)
+			mape_maybe_drain_eim_locked(mnet);
 	} else {
 		list_add_rcu(&pol->list, &mnet->policies);
 		mnet->policy_count++;
@@ -796,11 +1361,15 @@ static int mape_cmd_del_policy(struct sk_buff *skb, struct genl_info *info)
 		return -ENOENT;
 	}
 
+	bool was_eim = (old->flags & MAPE_POLICY_F_EIM_UDP) != 0;
+
 	list_del_rcu(&old->list);
 	mnet->policy_count--;
 	mape_policy_gen_bump_locked(mnet);
 	kvfree_rcu(old, rcu);
 	mape_maybe_unhook_locked(net, mnet);
+	if (was_eim)
+		mape_maybe_drain_eim_locked(mnet);
 	mutex_unlock(&mnet->lock);
 	return 0;
 }
@@ -822,21 +1391,19 @@ static int mape_fill_policy(struct sk_buff *skb, u32 portid, u32 seq, int flags,
 	    nla_put_be32(skb, MAPE_ATTR_PUBLIC_IP, pol->public_ip) ||
 	    nla_put_u32(skb, MAPE_ATTR_PORT_COUNT, pol->count) ||
 	    nla_put_u32(skb, MAPE_ATTR_BUDGET, pol->budget) ||
-	    nla_put_u32(skb, MAPE_ATTR_STRIDE, pol->stride))
+	    nla_put_u32(skb, MAPE_ATTR_STRIDE, pol->stride) ||
+	    nla_put_u32(skb, MAPE_ATTR_FLAGS, pol->flags))
 		goto too_small;
 
 	if (cmd == MAPE_CMD_GET_POLICY_DETAIL) {
 		struct nlattr *attr;
 		u8 *bits;
-		u32 i;
 
 		attr = nla_reserve(skb, MAPE_ATTR_PORT_BITMAP, MAPE_SNAT_BITMAP_BYTES);
 		if (!attr)
 			goto too_small;
 		bits = nla_data(attr);
-		memset(bits, 0, MAPE_SNAT_BITMAP_BYTES);
-		for (i = 0; i < pol->count; i++)
-			mape_port_set(bits, pol->data[i]);
+		memcpy(bits, pol->port_bits, MAPE_SNAT_BITMAP_BYTES);
 	}
 	genlmsg_end(skb, hdr);
 	return 0;
@@ -921,9 +1488,10 @@ static int mape_cmd_get_stats(struct sk_buff *skb, struct genl_info *info)
 	struct net *net = genl_info_net(info);
 	struct mape_net *mnet = net_generic(net, mape_net_id);
 	struct mape_claim_table *claims = smp_load_acquire(&mnet->claims);
+	struct mape_eim_table *eim = smp_load_acquire(&mnet->eim);
 	struct sk_buff *msg;
 	void *hdr;
-	u64 active;
+	u64 active, eim_active;
 
 	msg = genlmsg_new(NLMSG_DEFAULT_SIZE, GFP_KERNEL);
 	if (!msg)
@@ -937,6 +1505,7 @@ static int mape_cmd_get_stats(struct sk_buff *skb, struct genl_info *info)
 	}
 
 	active = claims ? (u64)atomic_read(&claims->active) : 0;
+	eim_active = eim ? (u64)atomic_read(&eim->active) : 0;
 
 	if (nla_put_u64_64bit(msg, MAPE_ATTR_STAT_SELECTED,
 			      (u64)atomic64_read(&mnet->stats.selected),
@@ -971,7 +1540,21 @@ static int mape_cmd_get_stats(struct sk_buff *skb, struct genl_info *info)
 			      (u64)atomic64_read(&mnet->stats.extended),
 			      MAPE_ATTR_PAD) ||
 	    nla_put_u64_64bit(msg, MAPE_ATTR_STAT_HOOK_REGISTERED,
-			      READ_ONCE(mnet->hook_registered), MAPE_ATTR_PAD)) {
+			      READ_ONCE(mnet->hook_registered), MAPE_ATTR_PAD) ||
+	    nla_put_u64_64bit(msg, MAPE_ATTR_STAT_EIM_HITS,
+			      (u64)atomic64_read(&mnet->stats.eim_hits),
+			      MAPE_ATTR_PAD) ||
+	    nla_put_u64_64bit(msg, MAPE_ATTR_STAT_EIM_MISSES,
+			      (u64)atomic64_read(&mnet->stats.eim_misses),
+			      MAPE_ATTR_PAD) ||
+	    nla_put_u64_64bit(msg, MAPE_ATTR_STAT_EIM_CONFLICTS,
+			      (u64)atomic64_read(&mnet->stats.eim_conflicts),
+			      MAPE_ATTR_PAD) ||
+	    nla_put_u64_64bit(msg, MAPE_ATTR_STAT_EIM_ACTIVE,
+			      eim_active, MAPE_ATTR_PAD) ||
+	    nla_put_u64_64bit(msg, MAPE_ATTR_STAT_EIM_EVICTIONS,
+			      (u64)atomic64_read(&mnet->stats.eim_evictions),
+			      MAPE_ATTR_PAD)) {
 		genlmsg_cancel(msg, hdr);
 		nlmsg_free(msg);
 		return -EMSGSIZE;
@@ -1034,11 +1617,16 @@ static int mape_netdev_event(struct notifier_block *nb, unsigned long event,
 	mutex_lock(&mnet->lock);
 	old = mape_policy_find_key_locked(mnet, true, dev->ifindex, NULL);
 	if (old) {
+		bool was_eim = old->flags & MAPE_POLICY_F_EIM_UDP;
+
 		list_del_rcu(&old->list);
 		mnet->policy_count--;
 		mape_policy_gen_bump_locked(mnet);
 		kvfree_rcu(old, rcu);
-		if (!mnet->policy_count)
+		/* Recheck for the last EIM policy outside RTNL even if
+		 * other policies still need the hook.
+		 */
+		if (!mnet->policy_count || was_eim)
 			schedule_work(&mnet->unhook_work);
 	}
 	mutex_unlock(&mnet->lock);
@@ -1094,6 +1682,9 @@ static void __net_exit mape_net_exit(struct net *net)
 	mape_claim_table_drain(mnet);
 	kvfree(mnet->claims);
 	mnet->claims = NULL;
+	mape_eim_table_drain(mnet);
+	kvfree(mnet->eim);
+	mnet->eim = NULL;
 	if (had_hook)
 		nf_ct_netns_put(net, NFPROTO_IPV4);
 }

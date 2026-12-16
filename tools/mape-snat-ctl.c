@@ -64,6 +64,7 @@ struct policy_record {
 	uint32_t port_count;
 	uint32_t budget;
 	uint32_t stride;
+	uint32_t flags;
 	const uint8_t *bits; /* Single reply, valid until next recv(). */
 };
 
@@ -83,6 +84,11 @@ static const struct {
 	{ MAPE_ATTR_STAT_ACTIVE_CLAIMS, "active_claims" },
 	{ MAPE_ATTR_STAT_EXTENDED, "extended" },
 	{ MAPE_ATTR_STAT_HOOK_REGISTERED, "hook_registered" },
+	{ MAPE_ATTR_STAT_EIM_HITS, "eim_hits" },
+	{ MAPE_ATTR_STAT_EIM_MISSES, "eim_misses" },
+	{ MAPE_ATTR_STAT_EIM_CONFLICTS, "eim_conflicts" },
+	{ MAPE_ATTR_STAT_EIM_ACTIVE, "eim_active" },
+	{ MAPE_ATTR_STAT_EIM_EVICTIONS, "eim_evictions" },
 };
 
 static void print_json_string(const char *s)
@@ -590,6 +596,9 @@ static int on_get_policy(uint8_t cmd, const struct nla_view *attrs, void *arg)
 	rec.port_count = read_u32(&attrs[MAPE_ATTR_PORT_COUNT]);
 	rec.budget = read_u32(&attrs[MAPE_ATTR_BUDGET]);
 	rec.stride = read_u32(&attrs[MAPE_ATTR_STRIDE]);
+	if (attrs[MAPE_ATTR_FLAGS].present &&
+	    attrs[MAPE_ATTR_FLAGS].len >= sizeof(uint32_t))
+		rec.flags = read_u32(&attrs[MAPE_ATTR_FLAGS]);
 	if (cmd == MAPE_CMD_GET_POLICY_DETAIL)
 		rec.bits = attrs[MAPE_ATTR_PORT_BITMAP].data;
 
@@ -642,8 +651,9 @@ static void print_policy_json(const struct policy_record *rec)
 	}
 	printf(",\"public_ip\":");
 	print_json_string(ip_buf);
-	printf(",\"port_count\":%u,\"budget\":%u,\"stride\":%u",
-	       rec->port_count, rec->budget, rec->stride);
+	printf(",\"port_count\":%u,\"budget\":%u,\"stride\":%u,\"eim_udp\":%s",
+	       rec->port_count, rec->budget, rec->stride,
+	       (rec->flags & MAPE_POLICY_F_EIM_UDP) ? "true" : "false");
 	if (rec->bits) {
 		printf(",\"port_ranges\":\"");
 		print_ranges(rec->bits);
@@ -661,12 +671,14 @@ static void print_policy_text(const struct policy_record *rec)
 		snprintf(ip_buf, sizeof(ip_buf), "0.0.0.0");
 
 	if (rec->has_ifname) {
-		printf("%s (ifname): ip=%s ports=%u budget=%u stride=%u\n",
-		       rec->ifname, ip_buf, rec->port_count, rec->budget, rec->stride);
+		printf("%s (ifname): ip=%s ports=%u budget=%u stride=%u eim=%s\n",
+		       rec->ifname, ip_buf, rec->port_count, rec->budget, rec->stride,
+		       (rec->flags & MAPE_POLICY_F_EIM_UDP) ? "udp" : "off");
 	} else {
-		printf("%s (ifindex=%u): ip=%s ports=%u budget=%u stride=%u\n",
+		printf("%s (ifindex=%u): ip=%s ports=%u budget=%u stride=%u eim=%s\n",
 		       rec->ifname, rec->ifindex, ip_buf,
-		       rec->port_count, rec->budget, rec->stride);
+		       rec->port_count, rec->budget, rec->stride,
+		       (rec->flags & MAPE_POLICY_F_EIM_UDP) ? "udp" : "off");
 	}
 	if (rec->bits) {
 		printf("port_ranges=");
@@ -701,7 +713,8 @@ static int on_get_stats(uint8_t cmd, const struct nla_view *attrs, void *arg)
 
 static int cmd_set(struct genl_client *ctl, uint16_t fid, bool json,
 		   const char *iface, const char *ifname, const char *ip_str,
-		   const char *ports_spec, const char *reserve_spec, uint32_t budget)
+		   const char *ports_spec, const char *reserve_spec,
+		   uint32_t budget, uint32_t flags)
 {
 	struct in_addr addr;
 	uint8_t *allowed = NULL;
@@ -761,6 +774,8 @@ static int cmd_set(struct genl_client *ctl, uint16_t fid, bool json,
 	}
 	if (budget > 0 && nla_put_u32(&ab, MAPE_ATTR_BUDGET, budget) != 0)
 		goto out;
+	if (flags && nla_put_u32(&ab, MAPE_ATTR_FLAGS, flags) != 0)
+		goto out;
 
 	if (genl_request(ctl, fid, NLM_F_REQUEST | NLM_F_ACK, MAPE_CMD_SET_POLICY,
 			 MAPE_SNAT_GENL_VERSION, ab.data, ab.len, NULL, NULL, &nl_err) != 0) {
@@ -782,11 +797,15 @@ static int cmd_set(struct genl_client *ctl, uint16_t fid, bool json,
 		}
 		printf(",\"public_ip\":");
 		print_json_string(ip_str);
-		printf(",\"port_count\":%zu}\n", count);
+		printf(",\"port_count\":%zu,\"eim_udp\":%s}\n", count,
+		       (flags & MAPE_POLICY_F_EIM_UDP) ? "true" : "false");
 	} else if (ifname) {
-		printf("set %s (ifname) ip=%s ports=%zu\n", ifname, ip_str, count);
+		printf("set %s (ifname) ip=%s ports=%zu%s\n", ifname, ip_str, count,
+		       (flags & MAPE_POLICY_F_EIM_UDP) ? " eim=udp" : "");
 	} else {
-		printf("set %s (ifindex=%u) ip=%s ports=%zu\n", iface, ifindex, ip_str, count);
+		printf("set %s (ifindex=%u) ip=%s ports=%zu%s\n", iface, ifindex,
+		       ip_str, count,
+		       (flags & MAPE_POLICY_F_EIM_UDP) ? " eim=udp" : "");
 	}
 	rc = 0;
 
@@ -943,7 +962,7 @@ static void usage(FILE *fp)
 {
 	fprintf(fp,
 		"Usage:\n"
-		"  mape-snat-ctl [--json] set (--ifname NAME | --iface NAME) --ip IP --ports RANGES [--reserve RANGES] [--budget N]\n"
+		"  mape-snat-ctl [--json] set (--ifname NAME | --iface NAME) --ip IP --ports RANGES [--reserve RANGES] [--budget N] [--eim]\n"
 		"  mape-snat-ctl [--json] del (--ifname NAME | --iface NAME)\n"
 		"  mape-snat-ctl [--json] get [--ifname NAME | --iface NAME] [--show-ports]\n"
 		"  mape-snat-ctl [--json] stats\n");
@@ -961,7 +980,7 @@ static const char *next_arg(int argc, char **argv, int *i, const char *opt)
 
 int main(int argc, char **argv)
 {
-	bool json = false, show_ports = false;
+	bool json = false, show_ports = false, eim = false;
 	const char *cmd = NULL;
 	const char *iface = NULL;
 	const char *ifname = NULL;
@@ -996,6 +1015,8 @@ int main(int argc, char **argv)
 			json = true;
 		} else if (strcmp(a, "--show-ports") == 0) {
 			show_ports = true;
+		} else if (strcmp(a, "--eim") == 0) {
+			eim = true;
 		} else if (strcmp(a, "--iface") == 0) {
 			iface = next_arg(argc, argv, &i, a);
 			if (!iface)
@@ -1044,6 +1065,10 @@ int main(int argc, char **argv)
 		fprintf(stderr, "ERROR: --show-ports requires get with a single selector\n");
 		return 1;
 	}
+	if (eim && strcmp(cmd, "set") != 0) {
+		fprintf(stderr, "ERROR: --eim is only valid with set\n");
+		return 1;
+	}
 
 	struct genl_client ctl;
 	uint16_t fid = 0;
@@ -1059,7 +1084,8 @@ int main(int argc, char **argv)
 	}
 
 	if (strcmp(cmd, "set") == 0)
-		rc = cmd_set(&ctl, fid, json, iface, ifname, ip, ports, reserve, budget);
+		rc = cmd_set(&ctl, fid, json, iface, ifname, ip, ports, reserve,
+			     budget, eim ? MAPE_POLICY_F_EIM_UDP : 0);
 	else if (strcmp(cmd, "del") == 0)
 		rc = cmd_del(&ctl, fid, json, iface, ifname);
 	else if (strcmp(cmd, "get") == 0)
