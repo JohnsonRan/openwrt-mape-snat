@@ -759,6 +759,12 @@ static void mape_claim_release(struct mape_net *mnet,
 		nf_ct_put(to_put);
 }
 
+enum mape_eim_filter {
+	MAPE_EIM_ANY = 0,
+	MAPE_EIM_FREE_ONLY,
+	MAPE_EIM_USED_ONLY,
+};
+
 struct mape_candidate_ctx {
 	struct mape_net *mnet;
 	const struct mape_policy *pol;
@@ -767,9 +773,15 @@ struct mape_candidate_ctx {
 	struct nf_conntrack_tuple reply;
 	struct mape_claim_key claimed_key;
 	u16 zone_id;
+	u16 skip_port1;
+	u16 skip_port2;
 	u8 proto;
 	bool is_icmp_echo;
-	bool prefer_eim_free;
+	enum mape_eim_filter eim_filter;
+	u32 probes_used;
+	u32 probe_limit;
+	u32 eim_skipped;
+	bool budget_capped;
 };
 
 /* Check confirmed conntrack first, then claim a pending slot, then recheck
@@ -780,9 +792,25 @@ static int mape_try_claim_port(unsigned short port, void *data)
 	struct mape_candidate_ctx *c = data;
 	struct mape_claim_key key;
 
-	if (c->prefer_eim_free && c->eim &&
-	    atomic_read(&c->eim->port_use[port]) > 0)
+	if (port == c->skip_port1 || port == c->skip_port2)
 		return 1;
+
+	if (c->eim_filter != MAPE_EIM_ANY && c->eim) {
+		bool used = atomic_read(&c->eim->port_use[port]) > 0;
+
+		if (c->eim_filter == MAPE_EIM_FREE_ONLY && used) {
+			c->eim_skipped++;
+			return 1;
+		}
+		if (c->eim_filter == MAPE_EIM_USED_ONLY && !used)
+			return 1;
+	}
+
+	if (c->probe_limit && c->probes_used >= c->probe_limit) {
+		c->budget_capped = true;
+		return 1;
+	}
+	c->probes_used++;
 
 	c->reply.dst.u3.ip = c->pol->public_ip;
 	if (c->is_icmp_echo)
@@ -936,6 +964,7 @@ static unsigned int mape_snat_hook(void *priv, struct sk_buff *skb,
 
 	use_eim = (proto == IPPROTO_UDP && (pol->flags & MAPE_POLICY_F_EIM_UDP));
 
+	memset(&ctx, 0, sizeof(ctx));
 	ctx.mnet = mnet;
 	ctx.pol = pol;
 	ctx.ct = ct;
@@ -944,7 +973,7 @@ static unsigned int mape_snat_hook(void *priv, struct sk_buff *skb,
 	ctx.zone_id = nf_ct_zone_id(nf_ct_zone(ct), IP_CT_DIR_REPLY);
 	ctx.proto = proto;
 	ctx.is_icmp_echo = (proto == IPPROTO_ICMP);
-	ctx.prefer_eim_free = false;
+	ctx.probe_limit = pol->budget;
 
 	if (use_eim) {
 		u16 cached_port = 0;
@@ -963,6 +992,7 @@ static unsigned int mape_snat_hook(void *priv, struct sk_buff *skb,
 					rc = MAPE_FOUND;
 					eim_hit = true;
 				} else {
+					ctx.skip_port1 = cached_port;
 					eim_conflict = true;
 					atomic64_inc(&mnet->stats.eim_conflicts);
 				}
@@ -984,36 +1014,62 @@ static unsigned int mape_snat_hook(void *priv, struct sk_buff *skb,
 		if (use_eim) {
 			u16 orig_port = ntohs(eim_key.src_port);
 
-			if (orig_port && mape_port_test(pol->port_bits, orig_port) &&
-			    (!ctx.eim || atomic_read(&ctx.eim->port_use[orig_port]) == 0) &&
-			    !mape_try_claim_port(orig_port, &ctx)) {
-				port = orig_port;
-				rc = MAPE_FOUND;
+			if (orig_port && orig_port != ctx.skip_port1 &&
+			    ctx.probes_used < ctx.probe_limit &&
+			    mape_port_test(pol->port_bits, orig_port) &&
+			    (!ctx.eim || atomic_read(&ctx.eim->port_use[orig_port]) == 0)) {
+				if (!mape_try_claim_port(orig_port, &ctx)) {
+					port = orig_port;
+					rc = MAPE_FOUND;
+				} else {
+					ctx.skip_port2 = orig_port;
+				}
 			}
 			if (rc != MAPE_FOUND) {
-				ctx.prefer_eim_free = true;
+				ctx.eim_filter = MAPE_EIM_FREE_ONLY;
+				ctx.eim_skipped = 0;
 				rc = mape_select_order(pol->data, pol->data + pol->count,
 						       pol->count, start, limit,
 						       mape_try_claim_port, &ctx, &port);
-				ctx.prefer_eim_free = false;
+				/* Pass 2 probes only candidates skipped as EIM-used in Pass 1,
+				 * so both passes share pol->budget without duplicate lookups.
+				 */
+				if (rc != MAPE_FOUND && ctx.eim_skipped) {
+					if (ctx.probes_used >= ctx.probe_limit) {
+						ctx.budget_capped = true;
+					} else {
+						ctx.eim_filter = MAPE_EIM_USED_ONLY;
+						rc = mape_select_order(pol->data,
+								       pol->data + pol->count,
+								       pol->count, start, limit,
+								       mape_try_claim_port,
+								       &ctx, &port);
+					}
+				}
+				ctx.eim_filter = MAPE_EIM_ANY;
 			}
-		}
-
-		if (rc != MAPE_FOUND) {
+		} else {
 			rc = mape_select_order(pol->data, pol->data + pol->count,
 					       pol->count, start, limit,
 					       mape_try_claim_port, &ctx, &port);
-			/* Bound extra conntrack lookups under sustained exhaustion.
-			 * Explicit nonzero budgets always take precedence, including
-			 * values above 64.
-			 */
-			if (rc == MAPE_BUDGET && limit < pol->budget &&
-			    __ratelimit(&pol->extend_limit)) {
-				atomic64_inc(&mnet->stats.extended);
-				rc = mape_select_order_from(pol->data, pol->data + pol->count,
-							    pol->count, start, limit, pol->budget,
-							    mape_try_claim_port, &ctx, &port);
-			}
+		}
+
+		if (rc != MAPE_FOUND && ctx.budget_capped)
+			rc = MAPE_BUDGET;
+
+		/* Bound extra conntrack lookups under sustained exhaustion.
+		 * Explicit nonzero budgets always take precedence, including
+		 * values above 64.
+		 */
+		if (rc == MAPE_BUDGET && limit < pol->budget &&
+		    __ratelimit(&pol->extend_limit)) {
+			ctx.budget_capped = false;
+			atomic64_inc(&mnet->stats.extended);
+			rc = mape_select_order_from(pol->data, pol->data + pol->count,
+						    pol->count, start, limit, pol->budget,
+						    mape_try_claim_port, &ctx, &port);
+			if (rc != MAPE_FOUND && ctx.budget_capped)
+				rc = MAPE_BUDGET;
 		}
 	}
 
@@ -1035,6 +1091,10 @@ static unsigned int mape_snat_hook(void *priv, struct sk_buff *skb,
 		if (winner != port) {
 			struct mape_claim_key old_key = ctx.claimed_key;
 
+			ctx.eim_filter = MAPE_EIM_ANY;
+			ctx.probe_limit = 0;
+			ctx.skip_port1 = 0;
+			ctx.skip_port2 = 0;
 			if (!mape_try_claim_port(winner, &ctx)) {
 				mape_claim_release(mnet, &old_key, ct);
 				port = winner;

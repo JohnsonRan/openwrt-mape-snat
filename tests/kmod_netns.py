@@ -709,6 +709,34 @@ table ip fw4_sim {
         a_again = lan_call({"op": "udp_eim", "source": 31001, "targets": [["198.51.100.1", 9203]]})[0]
         check(a_again["ok"] and a_again["port"] == a["port"], (a, a_again))
 
+        # Explicit --budget stays a hard cap under --eim: occupy a["port"] on
+        # 9205 (keeping EIM enabled so 31001's cache survives), then restore
+        # {5000, 5002} with --budget 1. 31001's cached conflict spends the sole
+        # probe and must budget-miss instead of spilling into the other port.
+        other_port = 5002 if a["port"] == 5000 else 5000
+        rc, _, err = run_ctl("ns_router", "set", "--ifname", "veth-mape",
+                             "--ip", "192.0.2.1", "--ports", str(a["port"]), "--eim")
+        check(rc == 0, err)
+        occ = lan_call({"op": "udp_eim", "source": 31002, "targets": [["198.51.100.1", 9205]]})[0]
+        check(occ["ok"] and occ["port"] == a["port"], occ)
+        rc, _, err = run_ctl("ns_router", "set", "--ifname", "veth-mape",
+                             "--ip", "192.0.2.1", "--ports", "5000-5002",
+                             "--reserve", "5001", "--eim", "--budget", "1")
+        check(rc == 0, err)
+        bcap_before = read_stats()
+        bcap_drop = lan_call({"op": "udp_eim", "source": 31001, "targets": [["198.51.100.1", 9205]], "timeout": 0.25})[0]
+        check(not bcap_drop["ok"], f"expected --eim --budget 1 drop on cached conflict, got {bcap_drop}")
+        bcap_after = read_stats()
+        check(bcap_after["eim_conflicts"] == bcap_before["eim_conflicts"] + 1 and
+              bcap_after["budget_miss"] == bcap_before["budget_miss"] + 1 and
+              bcap_after["exhausted"] == bcap_before["exhausted"], (bcap_before, bcap_after))
+        rc, _, err = run_ctl("ns_router", "set", "--ifname", "veth-mape",
+                             "--ip", "192.0.2.1", "--ports", "5000-5002",
+                             "--reserve", "5001", "--eim", "--budget", "2")
+        check(rc == 0, err)
+        bcap_ok = lan_call({"op": "udp_eim", "source": 31001, "targets": [["198.51.100.1", 9205]]})[0]
+        check(bcap_ok["ok"] and bcap_ok["port"] == other_port, (other_port, bcap_ok))
+
         # TCP stays unaffected by UDP EIM counters.
         tcp_before = read_stats()
         tcp_eim = lan_call({"op": "tcp_open", "n": 1, "host": "198.51.100.1", "port": 9200})
