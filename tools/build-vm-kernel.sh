@@ -6,6 +6,14 @@ set -eu
 
 REPO_DIR="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
 VERSION="${VM_KERNEL_VERSION:-6.18.67}"
+if [ -n "${VM_KERNEL_SHA256:-}" ]; then
+	SHA256="$VM_KERNEL_SHA256"
+elif [ "$VERSION" = "6.18.67" ]; then
+	SHA256="5101aecb9198c8153f6915b5f5186333b8e5f01b7f19ae465f39c14dc3a0a54c"
+else
+	echo "ERROR: set VM_KERNEL_SHA256 for custom VM_KERNEL_VERSION=$VERSION" >&2
+	exit 1
+fi
 ROOT="${VM_ROOT:-/root/.cache/openwrt-mape-snat/vm-$VERSION}"
 KDIR="$ROOT/linux-$VERSION"
 TARBALL="$ROOT/linux-$VERSION.tar.xz"
@@ -16,7 +24,10 @@ if [ ! -d "$KDIR" ]; then
 	if [ ! -f "$TARBALL" ]; then
 		curl -fsSL -o "$TARBALL.tmp" \
 			"https://cdn.kernel.org/pub/linux/kernel/v${VERSION%%.*}.x/linux-$VERSION.tar.xz"
+		printf '%s  %s\n' "$SHA256" "$TARBALL.tmp" | sha256sum -c -
 		mv "$TARBALL.tmp" "$TARBALL"
+	else
+		printf '%s  %s\n' "$SHA256" "$TARBALL" | sha256sum -c -
 	fi
 	tar -C "$ROOT" -xf "$TARBALL"
 fi
