@@ -92,6 +92,13 @@ def main():
     assert c.sock.sends == 1 and decoded[0]["ifname"] == "wan" and decoded[0]["eim_udp"]
     print("PASS: clean dump with MAPE_ATTR_FLAGS reports eim_udp True")
 
+    complete = replies[0][1]
+    for missing in (m.MAPE_ATTR_IFNAME, m.MAPE_ATTR_PUBLIC_IP, m.MAPE_ATTR_STRIDE):
+        partial = {k: v for k, v in complete.items() if k != missing}
+        assert m.decode_policy(partial) is None, missing
+    assert m.decode_policy({**complete, m.MAPE_ATTR_BUDGET: b"\0\0"}) is None
+    print("PASS: incomplete or short policy attributes are rejected, not raised")
+
     c = client("done_eio")
     try:
         dump(c)

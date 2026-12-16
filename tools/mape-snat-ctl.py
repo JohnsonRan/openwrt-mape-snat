@@ -242,7 +242,13 @@ def port_ranges(bits: bytes) -> str:
     return ",".join(ranges)
 
 
-def decode_policy(attrs: dict[int, bytes]) -> dict[str, object]:
+def decode_policy(attrs: dict[int, bytes]) -> dict[str, object] | None:
+    """Decode one policy reply, or return None if it lacks a field (as the C client)."""
+    u32_fields = (MAPE_ATTR_PORT_COUNT, MAPE_ATTR_BUDGET, MAPE_ATTR_STRIDE)
+    if (len(attrs.get(MAPE_ATTR_PUBLIC_IP, b"")) != 4 or
+            any(len(attrs.get(a, b"")) != 4 for a in u32_fields) or
+            (MAPE_ATTR_IFNAME not in attrs and len(attrs.get(MAPE_ATTR_IFINDEX, b"")) != 4)):
+        return None
     out: dict[str, object] = {}
     if MAPE_ATTR_IFNAME in attrs:
         out["ifname"] = attrs[MAPE_ATTR_IFNAME].rstrip(b"\x00").decode("utf-8", errors="replace")
@@ -327,10 +333,13 @@ def main() -> int:
         try:
             fid = ctl.get_family_id()
         except OSError as exc:
-            if exc.errno == 2:
+            if exc.errno == errno.ENOENT:
                 print(f"ERROR: Generic Netlink family '{MAPE_SNAT_GENL_NAME}' not loaded ({exc})", file=sys.stderr)
                 return 2
             raise
+        except RuntimeError as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 2
 
         if args.cmd == "set":
             sel_attrs, sel_meta, sel_label = pack_selector(args)
@@ -382,7 +391,9 @@ def main() -> int:
                 sel_attrs, _, _ = pack_selector(args)
                 cmd = MAPE_CMD_GET_POLICY_DETAIL if args.show_ports else MAPE_CMD_GET_POLICY
                 replies = ctl.request(fid, NLM_F_REQUEST, cmd, MAPE_SNAT_GENL_VERSION, sel_attrs)
-                item = decode_policy(replies[0][1])
+                item = decode_policy(replies[0][1]) if replies else None
+                if item is None:
+                    raise RuntimeError("GET_POLICY returned incomplete data")
                 if args.show_ports:
                     item["port_ranges"] = port_ranges(replies[0][1].get(MAPE_ATTR_PORT_BITMAP, b""))
                 print(json.dumps(item) if args.json else format_policy_text(item))
@@ -390,7 +401,7 @@ def main() -> int:
                     print(f"port_ranges={item['port_ranges']}")
             else:
                 replies = ctl.dump(fid, MAPE_CMD_GET_POLICY, MAPE_SNAT_GENL_VERSION, [])
-                items = [decode_policy(a) for _, a in replies]
+                items = [item for _, a in replies if (item := decode_policy(a)) is not None]
                 if args.json:
                     print(json.dumps(items))
                 elif not items:
@@ -403,11 +414,13 @@ def main() -> int:
         if args.cmd == "stats":
             replies = ctl.request(fid, NLM_F_REQUEST, MAPE_CMD_GET_STATS,
                                   MAPE_SNAT_GENL_VERSION, [])
+            if not replies:
+                raise RuntimeError("GET_STATS returned no data")
             attrs = replies[0][1]
             stats = {
-                name: struct.unpack("=Q", attrs[attr])[0]
+                name: struct.unpack_from("=Q", attrs[attr])[0]
                 for attr, name in STAT_NAMES.items()
-                if attr in attrs
+                if len(attrs.get(attr, b"")) >= 8
             }
             if args.json:
                 print(json.dumps(stats))
@@ -422,6 +435,6 @@ def main() -> int:
 if __name__ == "__main__":
     try:
         raise SystemExit(main())
-    except (ValueError, OSError) as exc:
+    except (ValueError, OSError, RuntimeError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         raise SystemExit(1)
