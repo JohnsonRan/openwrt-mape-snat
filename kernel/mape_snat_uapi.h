@@ -5,8 +5,21 @@
 #define MAPE_SNAT_GENL_NAME "mape_snat"
 #define MAPE_SNAT_GENL_VERSION 1
 
-#define MAPE_SNAT_DEFAULT_BUDGET 64
+#define MAPE_SNAT_FAST_PROBES 64
+#define MAPE_SNAT_DEFAULT_BUDGET 1024
 #define MAPE_SNAT_HYBRID_NEAR 16
+#define MAPE_SNAT_BITMAP_BYTES 8192
+
+/* Byte-oriented wire format; independent of word size and endianness. */
+static inline void mape_port_set(unsigned char *bits, unsigned int port)
+{
+	bits[port >> 3] |= 1u << (port & 7);
+}
+
+static inline int mape_port_test(const unsigned char *bits, unsigned int port)
+{
+	return !!(bits[port >> 3] & (1u << (port & 7)));
+}
 
 enum mape_snat_cmd {
 	MAPE_CMD_UNSPEC,
@@ -14,6 +27,7 @@ enum mape_snat_cmd {
 	MAPE_CMD_DEL_POLICY,
 	MAPE_CMD_GET_POLICY,
 	MAPE_CMD_GET_STATS,
+	MAPE_CMD_GET_POLICY_DETAIL,
 	__MAPE_CMD_MAX,
 };
 
@@ -33,12 +47,15 @@ enum mape_snat_attr {
 	MAPE_ATTR_STAT_RECHECK_HITS,	/* u64: skipped post-claim races */
 	MAPE_ATTR_STAT_EXHAUSTED,	/* u64: full port set exhausted */
 	MAPE_ATTR_STAT_BUDGET_MISS,	/* u64: probe budget exhausted */
-	MAPE_ATTR_STAT_CLAIM_OVERFLOW,	/* u64: claim bucket full (unclaimed) */
+	MAPE_ATTR_STAT_CLAIM_OVERFLOW,	/* u64: candidate skipped: bucket full */
 	MAPE_ATTR_STAT_CLAIMS_REAPED,	/* u64: background/stale reaps */
 	MAPE_ATTR_STAT_NAT_FAIL,	/* u64: nf_nat_setup_info failures */
 	MAPE_ATTR_STAT_ICMP_MAPPED,	/* u64: mapped ICMP packets */
 	MAPE_ATTR_STAT_ACTIVE_CLAIMS,	/* u64: live entries in claim table */
 	MAPE_ATTR_IFNAME,		/* nul-terminated string: netdevice name */
+	MAPE_ATTR_STAT_EXTENDED,	/* u64: searches continued after fast probes */
+	MAPE_ATTR_STAT_HOOK_REGISTERED,	/* u64: NAT hook currently registered */
+	MAPE_ATTR_PORT_BITMAP,		/* 8192 bytes; bit 0 must be clear */
 	__MAPE_ATTR_MAX,
 };
 

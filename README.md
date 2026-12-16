@@ -14,11 +14,10 @@ passes back-to-back 3-namespace runs with both `mape-snat-ctl.py` and the C
 UDP, 16-way concurrent TCP across hot policy replacement, ICMP echo, cross-block
 exhaustion without leaking reserved ports, `NETDEV_UNREGISTER`, `--ifname`
 pre-creation & tunnel recreation survival, reaper drain, and clean
-`rmmod`/`insmod` reload with zero kernel/LOCKDEP diagnostics). Live TR3000 router
-runtime, flow offloading, and NTT encapsulation remain untested on physical
-hardware until flashed; keep weighted nftables as the default fallback until
-verified on target hardware. See [evidence and limits](docs/feasibility.md) and
-[OpenWrt packaging](openwrt/README.md).
+`rmmod`/`insmod` reload with zero kernel/LOCKDEP diagnostics). A field report
+for the previous build showed normal operation on a real router. The changes
+below have been tested in the VM, not on that router. See
+[evidence and limits](docs/feasibility.md) and [OpenWrt packaging](openwrt/README.md).
 
 ## Run on a Linux test host
 
@@ -37,6 +36,29 @@ a configured kernel output tree if needed. Build on a Linux filesystem.
 `mape_probe.ko` has no hooks and intentionally refuses to load. Do **not** install
 `mape_snat.ko` on a production router before running disposable VM/router tests.
 [OpenWrt prerequisites](openwrt/README.md).
+
+## Checking a running policy
+
+```sh
+mape-snat-ctl --json get
+mape-snat-ctl --json get --ifname map-wan --show-ports
+mape-snat-ctl stats
+```
+
+Use the selector that installed the policy (`--iface` for an ifindex key).
+The privileged single-policy query adds `port_ranges`, the actual set after
+reservations, in a format accepted by `--ports`. Dumps remain compact. Upgrade
+both the module and CLI for this query and for sets larger than 32,765 ports.
+
+Without a positive `--budget`, the module tries 64 candidates first, then
+continues up to 1,024 total when the per-policy rate limit permits. A positive
+budget is a hard limit, clamped to the port count. `get` reports the maximum.
+`extended` counts continuations, not necessarily successful mappings.
+`budget_miss` counts incomplete searches; `exhausted` counts complete walks
+without a usable candidate. `claim_overflow` counts individual candidates
+skipped because their bucket was full. `selected` is cumulative, not a count of
+open connections. `hook_registered` should settle to 0 after the last policy
+is removed.
 
 ## Scope
 

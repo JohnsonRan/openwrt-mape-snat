@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /* Userspace concurrency & lifecycle verification for the kernel pending-claim
- * state machine (128 x 8 bounded hash table, refcount/confirmed/dying/TTL
+ * state machine (128 x 8 bounded hash table, refcount/confirmed/dying
  * reclamation, Dekker-linearizable confirm-vs-retire recheck, and drain).
  */
 #define _POSIX_C_SOURCE 200809L
@@ -20,7 +20,6 @@ enum {
 	N_PORTS = 1004,
 	WORKERS = 16,
 	BUDGET = 64,
-	CLAIM_TTL_TICKS = 250,
 };
 
 struct mock_ct {
@@ -31,7 +30,6 @@ struct mock_ct {
 };
 
 static atomic_int live_ct_allocs = 0;
-static _Atomic uint64_t now_ticks = 0;
 
 static struct mock_ct *ct_alloc(void)
 {
@@ -78,7 +76,6 @@ struct claim_key {
 struct claim_slot {
 	struct claim_key key;
 	struct mock_ct *ct;
-	uint64_t expires;
 };
 
 struct claim_bucket {
@@ -108,12 +105,12 @@ static uint32_t claim_hash(const struct claim_table *t, const struct claim_key *
 	return h & (CLAIM_BUCKETS - 1);
 }
 
-static bool slot_stale(const struct claim_slot *slot, uint64_t now)
+static bool slot_stale(const struct claim_slot *slot)
 {
 	struct mock_ct *ct = slot->ct;
 
 	return atomic_load(&ct->confirmed) || atomic_load(&ct->dying) ||
-	       atomic_load(&ct->refcount) <= 1 || now > slot->expires;
+	       atomic_load(&ct->refcount) <= 1;
 }
 
 static void table_init(struct claim_table *t, uint32_t seed)
@@ -126,7 +123,7 @@ static void table_init(struct claim_table *t, uint32_t seed)
 }
 
 static unsigned int sweep_bucket(struct claim_table *t, struct claim_bucket *b,
-				 bool drain_all, uint64_t now)
+				 bool drain_all)
 {
 	struct mock_ct *to_put[CLAIM_WAYS];
 	unsigned int n_put = 0;
@@ -137,7 +134,7 @@ static unsigned int sweep_bucket(struct claim_table *t, struct claim_bucket *b,
 
 		if (!slot->ct)
 			continue;
-		if (drain_all || slot_stale(slot, now)) {
+		if (drain_all || slot_stale(slot)) {
 			to_put[n_put++] = slot->ct;
 			slot->ct = NULL;
 			atomic_fetch_sub(&t->active, 1);
@@ -154,32 +151,28 @@ static unsigned int sweep_bucket(struct claim_table *t, struct claim_bucket *b,
 
 static void table_reap(struct claim_table *t)
 {
-	uint64_t now = atomic_load(&now_ticks);
-
 	for (int b = 0; b < CLAIM_BUCKETS; b++)
-		sweep_bucket(t, &t->buckets[b], false, now);
+		sweep_bucket(t, &t->buckets[b], false);
 }
 
 static void table_drain_destroy(struct claim_table *t)
 {
 	for (int b = 0; b < CLAIM_BUCKETS; b++) {
-		sweep_bucket(t, &t->buckets[b], true, 0);
+		sweep_bucket(t, &t->buckets[b], true);
 		assert(pthread_mutex_destroy(&t->buckets[b].lock) == 0);
 	}
 	assert(atomic_load(&t->active) == 0);
 }
 
 static int claim_acquire(struct claim_table *t, const struct claim_key *key,
-			 struct mock_ct *ct, bool *claimed)
+			 struct mock_ct *ct)
 {
 	struct mock_ct *to_put[CLAIM_WAYS];
 	struct claim_bucket *b = &t->buckets[claim_hash(t, key)];
 	unsigned int n_put = 0;
 	int free_idx = -1;
 	bool conflict = false;
-	uint64_t now = atomic_load(&now_ticks);
 
-	*claimed = false;
 	pthread_mutex_lock(&b->lock);
 	for (int i = 0; i < CLAIM_WAYS; i++) {
 		struct claim_slot *slot = &b->slots[i];
@@ -189,7 +182,7 @@ static int claim_acquire(struct claim_table *t, const struct claim_key *key,
 				free_idx = i;
 			continue;
 		}
-		if (slot_stale(slot, now)) {
+		if (slot_stale(slot)) {
 			to_put[n_put++] = slot->ct;
 			slot->ct = NULL;
 			atomic_fetch_sub(&t->active, 1);
@@ -197,24 +190,18 @@ static int claim_acquire(struct claim_table *t, const struct claim_key *key,
 				free_idx = i;
 			continue;
 		}
-		if (slot->ct != ct && memcmp(&slot->key, key, sizeof(*key)) == 0) {
+		if (memcmp(&slot->key, key, sizeof(*key)) == 0) {
 			conflict = true;
 			break;
 		}
 	}
-	if (!conflict) {
-		if (free_idx >= 0) {
-			struct claim_slot *slot = &b->slots[free_idx];
+	if (!conflict && free_idx >= 0) {
+		struct claim_slot *slot = &b->slots[free_idx];
 
-			ct_get(ct);
-			slot->key = *key;
-			slot->ct = ct;
-			slot->expires = now + CLAIM_TTL_TICKS;
-			atomic_fetch_add(&t->active, 1);
-			*claimed = true;
-		} else {
-			atomic_fetch_add(&t->overflow, 1);
-		}
+		ct_get(ct);
+		slot->key = *key;
+		slot->ct = ct;
+		atomic_fetch_add(&t->active, 1);
 	}
 	pthread_mutex_unlock(&b->lock);
 
@@ -224,6 +211,10 @@ static int claim_acquire(struct claim_table *t, const struct claim_key *key,
 		atomic_fetch_add(&t->reaped, n_put);
 	if (conflict) {
 		atomic_fetch_add(&t->pending_hits, 1);
+		return -1;
+	}
+	if (free_idx < 0) {
+		atomic_fetch_add(&t->overflow, 1);
 		return -1;
 	}
 	return 0;
@@ -281,7 +272,6 @@ struct hook_ctx {
 	struct mock_conntrack_db *db;
 	struct mock_ct *ct;
 	struct claim_key key;
-	bool claimed;
 };
 
 static struct claim_key make_key(uint16_t port)
@@ -305,12 +295,11 @@ static int try_claim(unsigned short port, void *data)
 		return 1;
 	struct claim_key k = make_key(port);
 
-	if (claim_acquire(c->claims, &k, c->ct, &c->claimed))
+	if (claim_acquire(c->claims, &k, c->ct))
 		return 1;
 	if (tuple_taken(c->db, port)) {
 		atomic_fetch_add(&c->claims->recheck_hits, 1);
-		if (c->claimed)
-			claim_release(c->claims, &k, c->ct);
+		claim_release(c->claims, &k, c->ct);
 		return 1;
 	}
 	c->key = k;
@@ -421,16 +410,14 @@ static int race_busy_b(unsigned short port, void *data)
 	}
 
 	struct claim_key k = make_key(port);
-	bool claimed = false;
 
-	if (claim_acquire(r->claims, &k, r->ct_b, &claimed))
+	if (claim_acquire(r->claims, &k, r->ct_b))
 		return 1;
 
 	/* Step 3: post-claim recheck must catch A's newly confirmed port! */
 	if (tuple_taken(r->db, port)) {
 		atomic_fetch_add(&r->claims->recheck_hits, 1);
-		if (claimed)
-			claim_release(r->claims, &k, r->ct_b);
+		claim_release(r->claims, &k, r->ct_b);
 		return 1;
 	}
 	return 0;
@@ -460,11 +447,10 @@ static void test_confirm_vs_retire_race(void)
 		.cv = PTHREAD_COND_INITIALIZER,
 	};
 	pthread_t tb;
-	bool claimed = false;
 	struct claim_key ka = make_key(2000);
 
 	table_init(&claims, 0x99u);
-	assert(claim_acquire(&claims, &ka, r.ct_a, &claimed) == 0 && claimed);
+	assert(claim_acquire(&claims, &ka, r.ct_a) == 0);
 
 	assert(pthread_create(&tb, NULL, race_thread_b, &r) == 0);
 	pthread_mutex_lock(&r.mu);
@@ -490,24 +476,23 @@ static void test_confirm_vs_retire_race(void)
 	puts("PASS: confirm-vs-retire race retired stale slot and recheck prevented duplicate");
 }
 
-static void test_abort_dying_ttl_overflow_drain(void)
+static void test_claim_lifetime_and_overflow(void)
 {
 	struct claim_table claims;
 	struct mock_conntrack_db db = { .lock = PTHREAD_MUTEX_INITIALIZER };
 	struct claim_key k = make_key(3000);
-	bool claimed = false;
 
 	table_init(&claims, 0x42u);
 
 	/* 1. Aborted flow (skb dropped before confirm -> refcount == 1). */
 	struct mock_ct *ct_abort = ct_alloc();
 
-	assert(claim_acquire(&claims, &k, ct_abort, &claimed) == 0 && claimed);
+	assert(claim_acquire(&claims, &k, ct_abort) == 0);
 	ct_put(ct_abort); /* skb dropped; only claim table holds ref (== 1) */
 	assert(atomic_load(&live_ct_allocs) == 1);
 	struct mock_ct *ct_reuse = ct_alloc();
 
-	assert(claim_acquire(&claims, &k, ct_reuse, &claimed) == 0 && claimed);
+	assert(claim_acquire(&claims, &k, ct_reuse) == 0);
 	assert(atomic_load(&live_ct_allocs) == 1); /* ct_abort freed on sweep */
 	assert(atomic_load(&claims.reaped) == 1);
 
@@ -515,17 +500,19 @@ static void test_abort_dying_ttl_overflow_drain(void)
 	atomic_store(&ct_reuse->dying, true);
 	struct mock_ct *ct_dying_next = ct_alloc();
 
-	assert(claim_acquire(&claims, &k, ct_dying_next, &claimed) == 0 && claimed);
+	assert(claim_acquire(&claims, &k, ct_dying_next) == 0);
 	ct_put(ct_reuse);
 	assert(atomic_load(&live_ct_allocs) == 1);
 
-	/* 3. TTL expiry reclaim. */
-	atomic_fetch_add(&now_ticks, CLAIM_TTL_TICKS + 1);
-	struct mock_ct *ct_ttl_next = ct_alloc();
+	/* 3. Repeated sweeps must not evict a live, delayed skb. */
+	struct mock_ct *ct_waiter = ct_alloc();
 
-	assert(claim_acquire(&claims, &k, ct_ttl_next, &claimed) == 0 && claimed);
+	for (int i = 0; i < 3; i++)
+		table_reap(&claims);
+	assert(claim_acquire(&claims, &k, ct_waiter) != 0);
 	ct_put(ct_dying_next);
-	ct_put(ct_ttl_next);
+	assert(claim_acquire(&claims, &k, ct_waiter) == 0);
+	ct_put(ct_waiter);
 	table_reap(&claims);
 	assert(atomic_load(&claims.active) == 0);
 	assert(atomic_load(&live_ct_allocs) == 0);
@@ -541,13 +528,26 @@ static void test_abort_dying_ttl_overflow_drain(void)
 
 		if (claim_hash(&claims, &cand) == target_bucket) {
 			held[found] = ct_alloc();
-			assert(claim_acquire(&claims, &cand, held[found], &claimed) == 0);
-			assert(claimed == (found < CLAIM_WAYS));
+			int rc = claim_acquire(&claims, &cand, held[found]);
+
+			assert((rc == 0) == (found < CLAIM_WAYS));
+			assert(atomic_load(&held[found]->refcount) == (found < CLAIM_WAYS ? 2 : 1));
 			found++;
 		}
 	}
 	assert(atomic_load(&claims.overflow) == 2);
 	assert(atomic_load(&claims.active) == CLAIM_WAYS);
+
+	/* A full bucket must skip the candidate, not select it unclaimed. */
+	unsigned short ports[] = { port - 1, port }, order[] = { 0, 1 }, selected;
+	struct hook_ctx ctx = { .claims = &claims, .db = &db, .ct = held[CLAIM_WAYS] };
+
+	struct claim_key next = make_key(ports[1]);
+	while (claim_hash(&claims, &next) == target_bucket)
+		next = make_key(++ports[1]);
+	assert(mape_select_order(ports, order, 2, 0, 2, try_claim, &ctx, &selected) == MAPE_FOUND);
+	assert(selected == ports[1] && atomic_load(&claims.overflow) == 3);
+	claim_release(&claims, &ctx.key, ctx.ct);
 
 	for (int i = 0; i < found; i++)
 		ct_put(held[i]);
@@ -557,13 +557,13 @@ static void test_abort_dying_ttl_overflow_drain(void)
 	table_drain_destroy(&claims);
 	assert(atomic_load(&live_ct_allocs) == 0);
 	assert(!tuple_taken(&db, 3000));
-	puts("PASS: abort, dying, TTL expiry, bucket overflow and teardown drain");
+	puts("PASS: abort, dying, delayed confirmation, bucket overflow fallback and teardown drain");
 }
 
 int main(void)
 {
 	test_concurrent_storm();
 	test_confirm_vs_retire_race();
-	test_abort_dying_ttl_overflow_drain();
+	test_claim_lifetime_and_overflow();
 	return 0;
 }

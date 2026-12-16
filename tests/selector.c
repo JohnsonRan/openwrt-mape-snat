@@ -3,6 +3,7 @@
 #include <stdio.h>
 #include <string.h>
 #include "selector.h"
+#include "mape_snat_uapi.h"
 
 struct fixture {
 	unsigned char used[65536];
@@ -188,6 +189,25 @@ static void hybrid_order_tests(void)
 	/* Budget / exhaustion / invalid input boundaries on mape_select_order. */
 	for (unsigned int i = 0; i < 1004; i++)
 		f.used[ports[i]] = 1;
+	/* The slow path resumes at probe 65, never re-checking the prefix. */
+	f.used[ports[1003]] = 0;
+	unsigned int extended = 0;
+	for (unsigned int start = 0; start < 1004; start++) {
+		f.probes = 0;
+		enum mape_result rc = mape_select_order(ports, order, 1004, start,
+							MAPE_SNAT_FAST_PROBES, busy, &f, &port);
+		if (rc == MAPE_BUDGET) {
+			assert(f.probes == MAPE_SNAT_FAST_PROBES);
+			extended++;
+			rc = mape_select_order_from(ports, order, 1004, start,
+						    MAPE_SNAT_FAST_PROBES, MAPE_SNAT_DEFAULT_BUDGET,
+						    busy, &f, &port);
+		}
+		assert(rc == MAPE_FOUND && port == ports[1003] && f.probes <= 1004);
+	}
+	assert(extended == 1004 - MAPE_SNAT_FAST_PROBES);
+	f.used[ports[1003]] = 1;
+	puts("PASS: 1004 starts with one free port, 940 rescued by bounded continuation");
 	assert(mape_select_order(ports, order, 1004, 0, 32, busy, &f, &port) == MAPE_BUDGET);
 	assert(mape_select_order(ports, order, 1004, 0, 1004, busy, &f, &port) == MAPE_EXHAUSTED);
 	f.used[ports[order[1003]]] = 0;

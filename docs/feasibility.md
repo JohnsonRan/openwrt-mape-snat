@@ -70,8 +70,8 @@ The initial 32-candidate budget is a counterexample, not a recommendation.
 uses step 1. Dispersed uses a coprime step near 0.618 times the set size
 (619 for 1,004). Mixed chooses one of 16 coprime steps by start index.
 Hybrid interleaves offsets 0..15 with the dispersed order, omitting
-duplicates. Every order is checked to be a permutation. Hybrid and mixed
-are benchmark models, not kernel packet paths.
+duplicates. Every order is checked to be a permutation. The kernel now
+uses the precomputed hybrid order; these benchmark results are simulations.
 
 Misses after 32 probes with 904 occupied slots, out of 1,004 starts:
 
@@ -84,8 +84,9 @@ Misses after 32 probes with 904 occupied slots, out of 1,004 starts:
 Hybrid consumed 10.13, 7.49 and 11.21 mean probes respectively. With only
 10 slots free it **missed** 819, 708 and 837 starts. A fixed 32-probe
 budget cannot guarantee success. These are search misses, not packet drops.
-Prototype a small precomputed hybrid prefix next; do not allocate or sort
-port vectors per packet.
+With a single free slot and 1,004 starts, 940 need more than 64 probes.
+The selector regression verifies that all 940 succeed when allowed to resume
+at probe 65. This is not a guarantee under sustained overload.
 
 ### Simultaneous lookups
 
@@ -115,33 +116,44 @@ model as an atomic conntrack allocator.
 
 - **NAT hook integration:** Registers via `nf_nat_ipv4_register_fn` on
   `NF_INET_POST_ROUTING` at priority `NF_IP_PRI_NAT_SRC - 10` (ahead of `fw4`
-  `srcnat`). Policies match by egress `ifindex`; unmatched interfaces return
+  `srcnat`). Policies match by `ifindex` first, then by name. Unmatched interfaces return
   `NF_ACCEPT` untouched so `pppoe-wan` / other interfaces fall through to `fw4`.
   TCP, UDP and ICMP echo requests select an available assigned port via
-  `mape_build_hybrid_order()` / `mape_select_order()` (default budget 64) and
-  call `nf_nat_setup_info()` once with an exact single-port `nf_nat_range2`.
+  `mape_build_hybrid_order()` / `mape_select_order()` and call
+  `nf_nat_setup_info()` once with an exact single-port `nf_nat_range2`.
+  With no explicit positive budget, searches still busy after 64 probes
+  may resume up to 1,024 total probes, limited to 16 extensions per policy
+  per `HZ / 8` ticks. A throttled search fails closed with `budget_miss`.
+  Positive budgets bypass this extension logic and apply as supplied, capped
+  at the number of ports.
 - **Bounded pending-claim lifecycle:** A per-netns 128-bucket × 8-way table
   (`kvzalloc`, per-bucket spinlock) keyed by `(netns/table, zone_id, proto,
   remote_ip, remote_port, public_ip, public_port)` prevents concurrent flows
   from selecting the same unconfirmed port for the same endpoint. Each active
   slot holds a `nf_conn` reference (`nf_conntrack_get`) and retires lazily on
   bucket access or via a bounded `delayed_work` reaper whenever
-  `nf_ct_is_confirmed(ct)`, `nf_ct_is_dying(ct)`, `ct->ct_general.use <= 1`
-  (dropped before confirm), or the 250 ms TTL expires. Held `ct` references are
-  always dropped with `nf_ct_put()` **outside** the bucket spinlock.
-- **Dekker-linearizable confirm-vs-retire barrier:** `mape_try_claim_port()`
+  `nf_ct_is_confirmed(ct)`, `nf_ct_is_dying(ct)` or `ct->ct_general.use <= 1`
+  (dropped before confirm). Time alone cannot prove a queued flow is dead.
+  Live claims can therefore occupy slots until their owner releases the packet.
+  A full bucket skips that candidate instead of proceeding without a claim.
+  References are dropped with `nf_ct_put()` **outside** the bucket spinlock.
+- **Confirm-vs-retire recheck:** `mape_try_claim_port()`
   checks `nf_conntrack_tuple_taken()`, acquires a pending claim, and immediately
   rechecks `nf_conntrack_tuple_taken()` before accepting the candidate. If a
   racing CPU confirmed the tuple after the initial lookup and its stale claim
   was retired, the post-claim recheck catches the confirmed entry, releases the
   new claim and advances to the next port.
-- **Control plane & teardown:** `tools/mape-snat-ctl.py` drives the `mape_snat`
-  Generic Netlink family (`GENL_ADMIN_PERM` for `SET_POLICY` / `DEL_POLICY`,
-  supporting atomic RCU policy replacement, `GET_POLICY` dump and `GET_STATS`).
-  `NETDEV_UNREGISTER` unlinks stale `ifindex` policies via `kvfree_rcu` without
-  blocking rtnl; `mape_net_exit` unregisters the NAT hook, runs
-  `synchronize_rcu()`, cancels the reaper and drains every remaining claim ref
-  before `nf_ct_netns_put()`.
+- **Control plane & teardown:** Both clients support compact dumps and an
+  admin-only `GET_POLICY_DETAIL` query. The latter returns metadata and an
+  8,192-byte bitmap from one RCU snapshot. Bit `p % 8` of byte `p / 8`
+  represents port `p`; bit zero is forbidden. SET accepts either the original
+  host-order u16 list or this bitmap. Clients use the bitmap only when the
+  list exceeds one Netlink attribute. Bitmap input expands in ascending order.
+  The device lookup and publication share a mutex with `NETDEV_UNREGISTER`.
+  When the last ifindex policy disappears, a worker rechecks the policy count
+  before removing the hook outside RTNL. The reaper retains live pending claims
+  across policy reinstalls. Namespace teardown cancels the unhook worker,
+  unregisters the hook, waits for RCU, cancels the reaper and drains all claims.
 
 ### Userspace lifecycle verification (`claim-lifecycle`)
 
@@ -153,9 +165,9 @@ pthreads (`-std=c11 -Wall -Wextra -Werror -UNDEBUG`):
 - Deterministic confirm-vs-retire race test forces a racing thread past Step 1
   before confirmation and verifies the Step 3 recheck catches the newly
   confirmed tuple and selects an alternate port.
-- Immediate reclamation on `refcount <= 1` (aborted unconfirmed flow),
-  `dying == 1`, 250 ms TTL expiry, graceful bucket-overflow degradation, and
-  100% reference cleanup on teardown drain.
+- Immediate reclamation on `refcount <= 1` (aborted unconfirmed flow) or
+  `dying == 1`, no expiry for delayed live flows, fallback
+  to a different bucket on overflow, and complete cleanup on teardown.
 
 ### Live disposable KVM VM verification (`make vm-test`)
 
@@ -179,10 +191,14 @@ network namespaces (`ns_lan` → `ns_router` → `ns_wan`):
   filling `{1250, 1252}` to one destination, a 3rd flow drops cleanly without
   leaking `1251` or falling through to nftables, while a 4th flow to another
   destination reuses `{1250, 1252}`.
-- **Cleanup & reload:** `ip link del veth-mape` triggers `NETDEV_UNREGISTER`
-  policy cleanup, the background reaper drains `active_claims` to `0`
-  (`selected: 55, icmp_mapped: 4, exhausted: 1, claims_reaped: 55`), two
-  back-to-back multi-netns runs and `rmmod` → `insmod` → `rmmod` complete with
+- **Control and search boundaries:** Both clients round-trip 32,765, 32,766
+  and 65,535 ports plus a sparse large set. With 64 of 65 ports occupied, a
+  replacement preserves the ticket and rescues the last slot on probe 65.
+  An explicit budget of 64 then causes the expected budget drop.
+- **Cleanup & reload:** Racing a replacement with link deletion leaves no
+  policy or hook. The reaper drains `active_claims` to `0`
+  (`selected: 122, extended: 1, exhausted: 1, budget_miss: 1, claims_reaped: 122`).
+  Two back-to-back multi-netns runs and `rmmod` → `insmod` → `rmmod` complete with
   **zero** `dmesg` warnings, LOCKDEP splats, RCU stalls or refcount errors.
 
 ### Target status
@@ -193,7 +209,8 @@ network namespaces (`ns_lan` → `ns_router` → `ns_wan`):
   `nf_nat_setup_info`, `nf_nat_ipv4_register_fn`, `nf_nat_ipv4_unregister_fn`,
   `nf_ct_netns_get`, `nf_ct_netns_put`, `genl_register_family`,
   `register_pernet_subsys`).
-- **Remaining gap:** The live KVM VM exercises x86_64 virtual interfaces without
-  hardware flow offloading, `map-e` ipip6 encapsulation, or an OpenWrt router
-  target. Measure real throughput, CPU and flow-offload interaction on a
-  disposable ARM64 target kernel before OpenWrt packaging.
+- **Field report (prior build):** One router snapshot showed `selected=53486`,
+  `claims_reaped=53486`, `active_claims=0`, and zero budget misses, overflow,
+  exhaustion and NAT failures. This is not a load test or verification of
+  the revised module. Measure throughput, CPU, flow offloading and MAP-E
+  encapsulation on the target with the updated build.

@@ -34,8 +34,12 @@ make ARCH=arm64 CROSS_COMPILE=aarch64-openwrt-linux- KDIR="$KDIR" probe
 file build/probe/mape_probe.ko build/probe/mape_snat.ko
 ```
 
+The Filogic SDK sets `CONFIG_MODULE_STRIPPED=y`, which disables
+`MODULE_DESCRIPTION` via `MODULE_INFO_STRIP`. Its modpost can warn about
+missing descriptions even though both source files declare them.
+
 ## Architecture notes
 
 - Hook priority: `nf_nat_ipv4_register_fn` runs at `NF_IP_PRI_NAT_SRC - 10` (`90`), ahead of OpenWrt `fw4` masquerade/SNAT (`100`) and behind `luci-app-jp-ipoe`'s nftables backend (`0`), enabling gap-free backend switching without flushing conntrack or dropping flows to `fw4`.
 - Policy selectors: `MAPE_ATTR_IFNAME` (`--ifname map-<cfg>`) matches by netdevice name so policies can be installed before `netifd` brings up the `ip6_tnl` device and survive tunnel recreation; `MAPE_ATTR_IFINDEX` (`--iface <dev>`) tracks an existing interface index and auto-cleans on `NETDEV_UNREGISTER`.
-- Runtime status: `mape_snat.ko` and `mape-snat-ctl` have passed x86_64 4-vCPU KVM Linux 6.18.67 (`LOCKDEP`) data-plane verification (`make vm-test`) and ARM64 Filogic 6.18.67 SDK `.apk` packaging. Live target-router verification on TR3000 with hardware/software flow offloading and NTT MAP-E traffic remains pending target deployment; keep `nft` as the default fallback backend in `luci-app-jp-ipoe`.
+- Runtime status: `mape_snat.ko` and `mape-snat-ctl` have passed x86_64 4-vCPU KVM Linux 6.18.67 (`LOCKDEP`) data-plane verification (`make vm-test`) and ARM64 Filogic 6.18.67 SDK `.apk` packaging. A prior build has positive router field feedback. Revalidate this build on the target with hardware/software flow offloading and NTT MAP-E traffic; keep `nft` available as a fallback.

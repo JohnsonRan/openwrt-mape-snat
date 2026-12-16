@@ -56,7 +56,8 @@ mape_build_hybrid_order(unsigned short *order, unsigned int count,
 	near_limit = near_count < count ? near_count : count;
 
 	for (i = 0; i < count; i++) {
-		unsigned int offset = (unsigned int)(((unsigned long long)i * step) % count);
+		/* Both factors fit in 16 bits. Avoid 64-bit division on 32-bit targets. */
+		unsigned int offset = (i * step) % count;
 
 		if (offset < near_limit)
 			continue;
@@ -72,21 +73,23 @@ mape_build_hybrid_order(unsigned short *order, unsigned int count,
 
 /* Caller supplies immutable, unique, allowed host-order ports, excluding
  * reservations, and a precomputed permutation order of 0..count-1. An
- * availability check alone does NOT reserve a tuple.
+ * availability check alone does NOT reserve a tuple. For continuation,
+ * first is the prefix already visited and budget is the total limit.
  */
 static inline enum mape_result
-mape_select_order(const unsigned short *ports, const unsigned short *order,
-		  unsigned int count, unsigned int start, unsigned int budget,
-		  int (*busy)(unsigned short, void *), void *ctx,
-		  unsigned short *selected)
+mape_select_order_from(const unsigned short *ports, const unsigned short *order,
+		       unsigned int count, unsigned int start,
+		       unsigned int first, unsigned int budget,
+		       int (*busy)(unsigned short, void *), void *ctx,
+		       unsigned short *selected)
 {
 	unsigned int i;
 
 	if (!ports || !order || !count || count > 65535 || start >= count ||
-	    !busy || !selected)
+	    first > count || first > budget || !busy || !selected)
 		return MAPE_INVALID;
 
-	for (i = 0; i < count && i < budget; i++) {
+	for (i = first; i < count && i < budget; i++) {
 		unsigned int off = order[i];
 		unsigned int idx;
 		unsigned short port;
@@ -106,6 +109,16 @@ mape_select_order(const unsigned short *ports, const unsigned short *order,
 	}
 
 	return i == count ? MAPE_EXHAUSTED : MAPE_BUDGET;
+}
+
+static inline enum mape_result
+mape_select_order(const unsigned short *ports, const unsigned short *order,
+		  unsigned int count, unsigned int start, unsigned int budget,
+		  int (*busy)(unsigned short, void *), void *ctx,
+		  unsigned short *selected)
+{
+	return mape_select_order_from(ports, order, count, start, 0, budget,
+				      busy, ctx, selected);
 }
 
 /* Caller supplies immutable, unique, allowed host-order ports, excluding

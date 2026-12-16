@@ -19,6 +19,7 @@
 #include <linux/netfilter_ipv4.h>
 #include <linux/notifier.h>
 #include <linux/random.h>
+#include <linux/ratelimit.h>
 #include <linux/rcupdate.h>
 #include <linux/slab.h>
 #include <linux/spinlock.h>
@@ -38,7 +39,7 @@
 
 #define MAPE_CLAIM_BUCKETS		128
 #define MAPE_CLAIM_WAYS			8
-#define MAPE_CLAIM_TTL			msecs_to_jiffies(250)
+#define MAPE_EXTEND_BURST		16
 #define MAPE_CLAIM_REAP_INTERVAL	(HZ / 2)
 
 struct mape_policy {
@@ -46,6 +47,8 @@ struct mape_policy {
 	struct rcu_head rcu;
 	bool by_ifindex;
 	int ifindex;
+	bool auto_budget;
+	struct ratelimit_state extend_limit;
 	char ifname[IFNAMSIZ];
 	__be32 public_ip;
 	u32 count;
@@ -69,7 +72,6 @@ struct mape_claim_key {
 struct mape_claim_slot {
 	struct mape_claim_key key;
 	struct nf_conn *ct;
-	unsigned long expires;
 };
 
 struct mape_claim_bucket {
@@ -88,6 +90,7 @@ struct mape_stats {
 	atomic64_t pending_hits;
 	atomic64_t recheck_hits;
 	atomic64_t exhausted;
+	atomic64_t extended;
 	atomic64_t budget_miss;
 	atomic64_t claim_overflow;
 	atomic64_t claims_reaped;
@@ -98,6 +101,8 @@ struct mape_stats {
 struct mape_net {
 	struct mutex lock;
 	struct list_head policies;
+	struct net *net;
+	struct work_struct unhook_work;
 	unsigned int policy_count;
 	bool hook_registered;
 	bool reap_stop;
@@ -117,14 +122,13 @@ static inline u32 mape_claim_hash(const struct mape_claim_table *claims,
 	       (MAPE_CLAIM_BUCKETS - 1);
 }
 
-static inline bool mape_claim_slot_stale(const struct mape_claim_slot *slot,
-					 unsigned long now)
+static inline bool mape_claim_slot_stale(const struct mape_claim_slot *slot)
 {
 	struct nf_conn *ct = slot->ct;
 
+	/* A queued packet may still confirm after an arbitrary delay. */
 	return nf_ct_is_confirmed(ct) || nf_ct_is_dying(ct) ||
-	       refcount_read(&ct->ct_general.use) <= 1 ||
-	       time_after(now, slot->expires);
+	       refcount_read(&ct->ct_general.use) <= 1;
 }
 
 static struct mape_claim_table *mape_claim_table_alloc(void)
@@ -146,7 +150,7 @@ static struct mape_claim_table *mape_claim_table_alloc(void)
 
 static unsigned int mape_claim_sweep_bucket(struct mape_claim_table *claims,
 					    struct mape_claim_bucket *bucket,
-					    bool drain_all, unsigned long now)
+					    bool drain_all)
 {
 	struct nf_conn *to_put[MAPE_CLAIM_WAYS];
 	unsigned int n_put = 0, i;
@@ -157,7 +161,7 @@ static unsigned int mape_claim_sweep_bucket(struct mape_claim_table *claims,
 
 		if (!slot->ct)
 			continue;
-		if (drain_all || mape_claim_slot_stale(slot, now)) {
+		if (drain_all || mape_claim_slot_stale(slot)) {
 			to_put[n_put++] = slot->ct;
 			slot->ct = NULL;
 			atomic_dec(&claims->active);
@@ -181,7 +185,7 @@ static void mape_claim_table_drain(struct mape_net *mnet)
 
 	for (b = 0; b < MAPE_CLAIM_BUCKETS; b++)
 		reaped += mape_claim_sweep_bucket(claims, &claims->buckets[b],
-						  true, jiffies);
+						  true);
 
 	if (reaped)
 		atomic64_add(reaped, &mnet->stats.claims_reaped);
@@ -191,7 +195,6 @@ static void mape_claim_reaper(struct work_struct *work)
 {
 	struct mape_net *mnet = container_of(work, struct mape_net, reaper.work);
 	struct mape_claim_table *claims = smp_load_acquire(&mnet->claims);
-	unsigned long now = jiffies;
 	unsigned int b, reaped = 0;
 
 	if (!claims)
@@ -199,7 +202,7 @@ static void mape_claim_reaper(struct work_struct *work)
 
 	for (b = 0; b < MAPE_CLAIM_BUCKETS; b++)
 		reaped += mape_claim_sweep_bucket(claims, &claims->buckets[b],
-						  false, now);
+						  false);
 
 	if (reaped)
 		atomic64_add(reaped, &mnet->stats.claims_reaped);
@@ -210,7 +213,7 @@ static void mape_claim_reaper(struct work_struct *work)
 
 static int mape_claim_acquire(struct mape_net *mnet,
 			      const struct mape_claim_key *key,
-			      struct nf_conn *ct, bool *claimed)
+			      struct nf_conn *ct)
 {
 	struct mape_claim_table *claims = smp_load_acquire(&mnet->claims);
 	struct nf_conn *to_put[MAPE_CLAIM_WAYS];
@@ -218,11 +221,9 @@ static int mape_claim_acquire(struct mape_net *mnet,
 	unsigned int n_put = 0, i;
 	int free_idx = -1;
 	bool conflict = false;
-	unsigned long now = jiffies;
 
-	*claimed = false;
 	if (unlikely(!claims))
-		return 0;
+		return -ENOSPC;
 
 	bucket = &claims->buckets[mape_claim_hash(claims, key)];
 	spin_lock_bh(&bucket->lock);
@@ -234,7 +235,7 @@ static int mape_claim_acquire(struct mape_net *mnet,
 				free_idx = (int)i;
 			continue;
 		}
-		if (mape_claim_slot_stale(slot, now)) {
+		if (mape_claim_slot_stale(slot)) {
 			to_put[n_put++] = slot->ct;
 			slot->ct = NULL;
 			atomic_dec(&claims->active);
@@ -242,26 +243,19 @@ static int mape_claim_acquire(struct mape_net *mnet,
 				free_idx = (int)i;
 			continue;
 		}
-		if (slot->ct != ct &&
-		    !memcmp(&slot->key, key, sizeof(*key))) {
+		if (!memcmp(&slot->key, key, sizeof(*key))) {
 			conflict = true;
 			break;
 		}
 	}
 
-	if (!conflict) {
-		if (free_idx >= 0) {
-			struct mape_claim_slot *slot = &bucket->slots[free_idx];
+	if (!conflict && free_idx >= 0) {
+		struct mape_claim_slot *slot = &bucket->slots[free_idx];
 
-			nf_conntrack_get(&ct->ct_general);
-			slot->key = *key;
-			slot->ct = ct;
-			slot->expires = now + MAPE_CLAIM_TTL;
-			atomic_inc(&claims->active);
-			*claimed = true;
-		} else {
-			atomic64_inc(&mnet->stats.claim_overflow);
-		}
+		nf_conntrack_get(&ct->ct_general);
+		slot->key = *key;
+		slot->ct = ct;
+		atomic_inc(&claims->active);
 	}
 	spin_unlock_bh(&bucket->lock);
 
@@ -275,8 +269,13 @@ static int mape_claim_acquire(struct mape_net *mnet,
 		return -EEXIST;
 	}
 
-	if (*claimed && !READ_ONCE(mnet->reap_stop) &&
-	    !delayed_work_pending(&mnet->reaper))
+	/* Never select an unprotected tuple. Try the next candidate instead. */
+	if (free_idx < 0) {
+		atomic64_inc(&mnet->stats.claim_overflow);
+		return -ENOSPC;
+	}
+
+	if (!READ_ONCE(mnet->reap_stop) && !delayed_work_pending(&mnet->reaper))
 		schedule_delayed_work(&mnet->reaper, MAPE_CLAIM_REAP_INTERVAL);
 
 	return 0;
@@ -321,7 +320,6 @@ struct mape_candidate_ctx {
 	u16 zone_id;
 	u8 proto;
 	bool is_icmp_echo;
-	bool claimed;
 };
 
 /* Check confirmed conntrack first, then claim a pending slot, then recheck
@@ -331,7 +329,6 @@ static int mape_try_claim_port(unsigned short port, void *data)
 {
 	struct mape_candidate_ctx *c = data;
 	struct mape_claim_key key;
-	bool claimed = false;
 
 	c->reply.dst.u3.ip = c->pol->public_ip;
 	if (c->is_icmp_echo)
@@ -350,17 +347,15 @@ static int mape_try_claim_port(unsigned short port, void *data)
 	key.zone_id = c->zone_id;
 	key.proto = c->proto;
 
-	if (mape_claim_acquire(c->mnet, &key, c->ct, &claimed))
+	if (mape_claim_acquire(c->mnet, &key, c->ct))
 		return 1;
 
 	if (nf_conntrack_tuple_taken(&c->reply, c->ct)) {
 		atomic64_inc(&c->mnet->stats.recheck_hits);
-		if (claimed)
-			mape_claim_release(c->mnet, &key, c->ct);
+		mape_claim_release(c->mnet, &key, c->ct);
 		return 1;
 	}
 
-	c->claimed = claimed;
 	c->claimed_key = key;
 	return 0;
 }
@@ -429,7 +424,7 @@ static unsigned int mape_snat_hook(void *priv, struct sk_buff *skb,
 	struct mape_candidate_ctx ctx;
 	enum mape_result rc;
 	unsigned short port = 0;
-	unsigned int start, ret;
+	unsigned int start, ret, limit;
 	u8 proto;
 
 	if (!state->out || skb->protocol != htons(ETH_P_IP))
@@ -478,12 +473,22 @@ static unsigned int mape_snat_hook(void *priv, struct sk_buff *skb,
 	ctx.zone_id = nf_ct_zone_id(nf_ct_zone(ct), IP_CT_DIR_REPLY);
 	ctx.proto = proto;
 	ctx.is_icmp_echo = (proto == IPPROTO_ICMP);
-	ctx.claimed = false;
 
 	start = (unsigned int)atomic_fetch_add_relaxed(1, &pol->ticket) % pol->count;
+	limit = pol->auto_budget ? min_t(u32, pol->budget, MAPE_SNAT_FAST_PROBES)
+				 : pol->budget;
 	rc = mape_select_order(pol->data, pol->data + pol->count, pol->count,
-			       start, pol->budget, mape_try_claim_port, &ctx,
-			       &port);
+			       start, limit, mape_try_claim_port, &ctx, &port);
+	/* Bound extra conntrack lookups under sustained exhaustion. Explicit
+	 * nonzero budgets always take precedence, including values above 64.
+	 */
+	if (rc == MAPE_BUDGET && limit < pol->budget &&
+	    __ratelimit(&pol->extend_limit)) {
+		atomic64_inc(&mnet->stats.extended);
+		rc = mape_select_order_from(pol->data, pol->data + pol->count,
+					    pol->count, start, limit, pol->budget,
+					    mape_try_claim_port, &ctx, &port);
+	}
 	if (rc != MAPE_FOUND) {
 		rcu_read_unlock();
 		if (rc == MAPE_EXHAUSTED)
@@ -508,8 +513,7 @@ static unsigned int mape_snat_hook(void *priv, struct sk_buff *skb,
 	rcu_read_unlock();
 
 	if (ret != NF_ACCEPT) {
-		if (ctx.claimed)
-			mape_claim_release(mnet, &ctx.claimed_key, ct);
+		mape_claim_release(mnet, &ctx.claimed_key, ct);
 		atomic64_inc(&mnet->stats.nat_fail);
 		return NF_DROP;
 	}
@@ -526,6 +530,7 @@ static const struct nla_policy mape_snat_policy[MAPE_ATTR_MAX + 1] = {
 	[MAPE_ATTR_IFINDEX]		= { .type = NLA_U32 },
 	[MAPE_ATTR_PUBLIC_IP]		= { .type = NLA_U32 },
 	[MAPE_ATTR_PORTS]		= NLA_POLICY_MIN_LEN(sizeof(u16)),
+	[MAPE_ATTR_PORT_BITMAP]		= NLA_POLICY_EXACT_LEN(MAPE_SNAT_BITMAP_BYTES),
 	[MAPE_ATTR_BUDGET]		= { .type = NLA_U32 },
 	[MAPE_ATTR_PORT_COUNT]		= { .type = NLA_U32 },
 	[MAPE_ATTR_STRIDE]		= { .type = NLA_U32 },
@@ -540,6 +545,8 @@ static const struct nla_policy mape_snat_policy[MAPE_ATTR_MAX + 1] = {
 	[MAPE_ATTR_STAT_ICMP_MAPPED]	= { .type = NLA_U64 },
 	[MAPE_ATTR_STAT_ACTIVE_CLAIMS]	= { .type = NLA_U64 },
 	[MAPE_ATTR_IFNAME]		= { .type = NLA_NUL_STRING, .len = IFNAMSIZ - 1 },
+	[MAPE_ATTR_STAT_EXTENDED]	= { .type = NLA_U64 },
+	[MAPE_ATTR_STAT_HOOK_REGISTERED]	= { .type = NLA_U64 },
 };
 
 static int mape_ensure_hook_locked(struct net *net, struct mape_net *mnet)
@@ -567,7 +574,7 @@ static int mape_ensure_hook_locked(struct net *net, struct mape_net *mnet)
 		return err;
 	}
 
-	mnet->hook_registered = true;
+	WRITE_ONCE(mnet->hook_registered, true);
 	return 0;
 }
 
@@ -577,10 +584,20 @@ static void mape_maybe_unhook_locked(struct net *net, struct mape_net *mnet)
 		return;
 
 	nf_nat_ipv4_unregister_fn(net, &mnet->nat_hook);
-	mnet->hook_registered = false;
+	WRITE_ONCE(mnet->hook_registered, false);
 	synchronize_rcu();
-	mape_claim_table_drain(mnet);
+	/* Keep live claims across a rapid policy reinstall until reaped. */
 	nf_ct_netns_put(net, NFPROTO_IPV4);
+}
+
+static void mape_unhook_work(struct work_struct *work)
+{
+	struct mape_net *mnet = container_of(work, struct mape_net, unhook_work);
+
+	/* Outside RTNL; recheck in case a new policy won the race. */
+	mutex_lock(&mnet->lock);
+	mape_maybe_unhook_locked(mnet->net, mnet);
+	mutex_unlock(&mnet->lock);
 }
 
 static int mape_parse_selector(struct genl_info *info, bool *by_ifindex,
@@ -605,7 +622,7 @@ static int mape_parse_selector(struct genl_info *info, bool *by_ifindex,
 	}
 
 	len = nla_strscpy(ifname, info->attrs[MAPE_ATTR_IFNAME], IFNAMSIZ);
-	if (len < 1 || strchr(ifname, '/'))
+	if (len < 1 || !dev_valid_name(ifname))
 		return -EINVAL;
 
 	*by_ifindex = false;
@@ -618,14 +635,14 @@ static int mape_cmd_set_policy(struct sk_buff *skb, struct genl_info *info)
 	struct net *net = genl_info_net(info);
 	struct mape_net *mnet = net_generic(net, mape_net_id);
 	struct mape_policy *pol, *old;
-	unsigned long *seen;
-	const u16 *ports;
+	const struct nlattr *list = info->attrs[MAPE_ATTR_PORTS];
+	const struct nlattr *bitmap = info->attrs[MAPE_ATTR_PORT_BITMAP];
+	const u8 *bits = NULL;
 	char ifname[IFNAMSIZ];
 	bool by_ifindex = false;
 	int ifindex = 0;
 	u32 count, budget, stride, i;
 	__be32 public_ip;
-	size_t ports_bytes;
 	bool dev_exists;
 	int err;
 
@@ -633,53 +650,30 @@ static int mape_cmd_set_policy(struct sk_buff *skb, struct genl_info *info)
 	if (err)
 		return err;
 
-	if (!info->attrs[MAPE_ATTR_PUBLIC_IP] ||
-	    !info->attrs[MAPE_ATTR_PORTS])
+	if (!info->attrs[MAPE_ATTR_PUBLIC_IP] || !!list == !!bitmap)
 		return -EINVAL;
 
 	public_ip = nla_get_be32(info->attrs[MAPE_ATTR_PUBLIC_IP]);
 	if (!public_ip)
 		return -EINVAL;
 
-	ports_bytes = nla_len(info->attrs[MAPE_ATTR_PORTS]);
-	if (ports_bytes < sizeof(u16) || (ports_bytes % sizeof(u16)) != 0)
-		return -EINVAL;
-
-	count = (u32)(ports_bytes / sizeof(u16));
-	if (!count || count > 65535)
-		return -EINVAL;
-
-	if (by_ifindex) {
-		rcu_read_lock();
-		dev_exists = dev_get_by_index_rcu(net, ifindex) != NULL;
-		rcu_read_unlock();
-		if (!dev_exists)
-			return -ENODEV;
-	}
-
-	ports = nla_data(info->attrs[MAPE_ATTR_PORTS]);
-	seen = bitmap_zalloc(65536, GFP_KERNEL);
-	if (!seen)
-		return -ENOMEM;
-
-	for (i = 0; i < count; i++) {
-		u16 p = ports[i];
-
-		if (!p || test_and_set_bit(p, seen)) {
-			bitmap_free(seen);
+	if (bitmap) {
+		bits = nla_data(bitmap);
+		if (mape_port_test(bits, 0))
 			return -EINVAL;
-		}
+		count = 0;
+		for (i = 0; i < MAPE_SNAT_BITMAP_BYTES; i++)
+			count += hweight8(bits[i]);
+	} else {
+		if (nla_len(list) % sizeof(u16))
+			return -EINVAL;
+		count = nla_len(list) / sizeof(u16);
 	}
-	bitmap_free(seen);
+	if (!count)
+		return -EINVAL;
 
-	budget = MAPE_SNAT_DEFAULT_BUDGET;
-	if (info->attrs[MAPE_ATTR_BUDGET]) {
-		budget = nla_get_u32(info->attrs[MAPE_ATTR_BUDGET]);
-		if (!budget)
-			budget = MAPE_SNAT_DEFAULT_BUDGET;
-	}
-	if (budget > count)
-		budget = count;
+	budget = info->attrs[MAPE_ATTR_BUDGET] ?
+		 nla_get_u32(info->attrs[MAPE_ATTR_BUDGET]) : 0;
 
 	stride = mape_stride(count);
 	if (!stride)
@@ -694,10 +688,38 @@ static int mape_cmd_set_policy(struct sk_buff *skb, struct genl_info *info)
 	strscpy(pol->ifname, ifname, IFNAMSIZ);
 	pol->public_ip = public_ip;
 	pol->count = count;
-	pol->budget = budget;
+	pol->auto_budget = !budget;
+	pol->budget = min_t(u32, count, budget ?: MAPE_SNAT_DEFAULT_BUDGET);
+	ratelimit_state_init(&pol->extend_limit, HZ / 8, MAPE_EXTEND_BURST);
+	/* Count throttling via budget_miss instead of logging in the packet path. */
+	ratelimit_set_flags(&pol->extend_limit, RATELIMIT_MSG_ON_RELEASE);
 	pol->stride = stride;
 	atomic_set(&pol->ticket, 0);
-	memcpy(pol->data, ports, ports_bytes);
+	if (bits) {
+		u32 n = 0;
+
+		for (i = 1; i <= 65535; i++)
+			if (mape_port_test(bits, i))
+				pol->data[n++] = i;
+	} else {
+		unsigned long *seen = bitmap_zalloc(65536, GFP_KERNEL);
+
+		if (!seen) {
+			kvfree(pol);
+			return -ENOMEM;
+		}
+		memcpy(pol->data, nla_data(list), nla_len(list));
+		for (i = 0; i < count; i++) {
+			u16 port = pol->data[i];
+
+			if (!port || test_and_set_bit(port, seen)) {
+				bitmap_free(seen);
+				kvfree(pol);
+				return -EINVAL;
+			}
+		}
+		bitmap_free(seen);
+	}
 	if (mape_build_hybrid_order(pol->data + count, count,
 				    MAPE_SNAT_HYBRID_NEAR) != count) {
 		kvfree(pol);
@@ -705,6 +727,19 @@ static int mape_cmd_set_policy(struct sk_buff *skb, struct genl_info *info)
 	}
 
 	mutex_lock(&mnet->lock);
+	/* Unlisting precedes NETDEV_UNREGISTER. The notifier takes this same
+	 * mutex, so it cannot miss a policy published after the lookup.
+	 */
+	if (by_ifindex) {
+		rcu_read_lock();
+		dev_exists = dev_get_by_index_rcu(net, ifindex) != NULL;
+		rcu_read_unlock();
+		if (!dev_exists) {
+			mutex_unlock(&mnet->lock);
+			kvfree(pol);
+			return -ENODEV;
+		}
+	}
 	err = mape_ensure_hook_locked(net, mnet);
 	if (err) {
 		mutex_unlock(&mnet->lock);
@@ -715,6 +750,7 @@ static int mape_cmd_set_policy(struct sk_buff *skb, struct genl_info *info)
 	old = mape_policy_find_key_locked(mnet, pol->by_ifindex, pol->ifindex,
 					  pol->ifname);
 	if (old) {
+		atomic_set(&pol->ticket, atomic_read(&old->ticket));
 		list_replace_rcu(&old->list, &pol->list);
 		kvfree_rcu(old, rcu);
 	} else {
@@ -755,28 +791,41 @@ static int mape_cmd_del_policy(struct sk_buff *skb, struct genl_info *info)
 }
 
 static int mape_fill_policy(struct sk_buff *skb, u32 portid, u32 seq, int flags,
-			    bool by_ifindex, int ifindex, const char *ifname,
-			    __be32 public_ip, u32 count, u32 budget, u32 stride)
+			    const struct mape_policy *pol, u8 cmd)
 {
 	void *hdr;
 
-	hdr = genlmsg_put(skb, portid, seq, &mape_snat_family, flags,
-			  MAPE_CMD_GET_POLICY);
+	hdr = genlmsg_put(skb, portid, seq, &mape_snat_family, flags, cmd);
 	if (!hdr)
 		return -EMSGSIZE;
 
-	if ((by_ifindex ? nla_put_u32(skb, MAPE_ATTR_IFINDEX, (u32)ifindex)
-			: nla_put_string(skb, MAPE_ATTR_IFNAME, ifname)) ||
-	    nla_put_be32(skb, MAPE_ATTR_PUBLIC_IP, public_ip) ||
-	    nla_put_u32(skb, MAPE_ATTR_PORT_COUNT, count) ||
-	    nla_put_u32(skb, MAPE_ATTR_BUDGET, budget) ||
-	    nla_put_u32(skb, MAPE_ATTR_STRIDE, stride)) {
-		genlmsg_cancel(skb, hdr);
-		return -EMSGSIZE;
-	}
+	if ((pol->by_ifindex ? nla_put_u32(skb, MAPE_ATTR_IFINDEX, pol->ifindex)
+			     : nla_put_string(skb, MAPE_ATTR_IFNAME, pol->ifname)) ||
+	    nla_put_be32(skb, MAPE_ATTR_PUBLIC_IP, pol->public_ip) ||
+	    nla_put_u32(skb, MAPE_ATTR_PORT_COUNT, pol->count) ||
+	    nla_put_u32(skb, MAPE_ATTR_BUDGET, pol->budget) ||
+	    nla_put_u32(skb, MAPE_ATTR_STRIDE, pol->stride))
+		goto too_small;
 
+	if (cmd == MAPE_CMD_GET_POLICY_DETAIL) {
+		struct nlattr *attr;
+		u8 *bits;
+		u32 i;
+
+		attr = nla_reserve(skb, MAPE_ATTR_PORT_BITMAP, MAPE_SNAT_BITMAP_BYTES);
+		if (!attr)
+			goto too_small;
+		bits = nla_data(attr);
+		memset(bits, 0, MAPE_SNAT_BITMAP_BYTES);
+		for (i = 0; i < pol->count; i++)
+			mape_port_set(bits, pol->data[i]);
+	}
 	genlmsg_end(skb, hdr);
 	return 0;
+
+too_small:
+	genlmsg_cancel(skb, hdr);
+	return -EMSGSIZE;
 }
 
 static int mape_cmd_get_policy(struct sk_buff *skb, struct genl_info *info)
@@ -788,36 +837,26 @@ static int mape_cmd_get_policy(struct sk_buff *skb, struct genl_info *info)
 	char ifname[IFNAMSIZ];
 	bool by_ifindex = false;
 	int ifindex = 0;
-	u32 count = 0, budget = 0, stride = 0;
-	__be32 public_ip = 0;
-	bool found = false;
+	u8 cmd = info->genlhdr->cmd;
+	size_t size = NLMSG_DEFAULT_SIZE;
 	int err;
 
 	err = mape_parse_selector(info, &by_ifindex, &ifindex, ifname);
 	if (err)
 		return err;
 
-	rcu_read_lock();
-	pol = mape_policy_find_key_rcu(mnet, by_ifindex, ifindex, ifname);
-	if (pol) {
-		found = true;
-		public_ip = pol->public_ip;
-		count = pol->count;
-		budget = pol->budget;
-		stride = pol->stride;
-	}
-	rcu_read_unlock();
-
-	if (!found)
-		return -ENOENT;
-
-	msg = genlmsg_new(NLMSG_DEFAULT_SIZE, GFP_KERNEL);
+	if (cmd == MAPE_CMD_GET_POLICY_DETAIL)
+		size += nla_total_size(MAPE_SNAT_BITMAP_BYTES);
+	msg = genlmsg_new(size, GFP_KERNEL);
 	if (!msg)
 		return -ENOMEM;
 
-	err = mape_fill_policy(msg, info->snd_portid, info->snd_seq, 0,
-			       by_ifindex, ifindex, ifname, public_ip, count,
-			       budget, stride);
+	/* Metadata and ports must come from the same RCU snapshot. */
+	rcu_read_lock();
+	pol = mape_policy_find_key_rcu(mnet, by_ifindex, ifindex, ifname);
+	err = pol ? mape_fill_policy(msg, info->snd_portid, info->snd_seq, 0,
+				     pol, cmd) : -ENOENT;
+	rcu_read_unlock();
 	if (err) {
 		nlmsg_free(msg);
 		return err;
@@ -842,9 +881,7 @@ static int mape_cmd_dump_policy(struct sk_buff *skb, struct netlink_callback *cb
 		}
 		if (mape_fill_policy(skb, NETLINK_CB(cb->skb).portid,
 				     cb->nlh->nlmsg_seq, NLM_F_MULTI,
-				     pol->by_ifindex, pol->ifindex, pol->ifname,
-				     pol->public_ip, pol->count,
-				     pol->budget, pol->stride))
+				     pol, MAPE_CMD_GET_POLICY))
 			break;
 		idx++;
 	}
@@ -904,7 +941,12 @@ static int mape_cmd_get_stats(struct sk_buff *skb, struct genl_info *info)
 			      (u64)atomic64_read(&mnet->stats.icmp_mapped),
 			      MAPE_ATTR_PAD) ||
 	    nla_put_u64_64bit(msg, MAPE_ATTR_STAT_ACTIVE_CLAIMS,
-			      active, MAPE_ATTR_PAD)) {
+			      active, MAPE_ATTR_PAD) ||
+	    nla_put_u64_64bit(msg, MAPE_ATTR_STAT_EXTENDED,
+			      (u64)atomic64_read(&mnet->stats.extended),
+			      MAPE_ATTR_PAD) ||
+	    nla_put_u64_64bit(msg, MAPE_ATTR_STAT_HOOK_REGISTERED,
+			      READ_ONCE(mnet->hook_registered), MAPE_ATTR_PAD)) {
 		genlmsg_cancel(msg, hdr);
 		nlmsg_free(msg);
 		return -EMSGSIZE;
@@ -929,6 +971,11 @@ static const struct genl_small_ops mape_snat_ops[] = {
 		.cmd	= MAPE_CMD_GET_POLICY,
 		.doit	= mape_cmd_get_policy,
 		.dumpit	= mape_cmd_dump_policy,
+	},
+	{
+		.cmd	= MAPE_CMD_GET_POLICY_DETAIL,
+		.doit	= mape_cmd_get_policy,
+		.flags	= GENL_ADMIN_PERM,
 	},
 	{
 		.cmd	= MAPE_CMD_GET_STATS,
@@ -965,6 +1012,8 @@ static int mape_netdev_event(struct notifier_block *nb, unsigned long event,
 		list_del_rcu(&old->list);
 		mnet->policy_count--;
 		kvfree_rcu(old, rcu);
+		if (!mnet->policy_count)
+			schedule_work(&mnet->unhook_work);
 	}
 	mutex_unlock(&mnet->lock);
 
@@ -981,6 +1030,8 @@ static int __net_init mape_net_init(struct net *net)
 
 	mutex_init(&mnet->lock);
 	INIT_LIST_HEAD(&mnet->policies);
+	mnet->net = net;
+	INIT_WORK(&mnet->unhook_work, mape_unhook_work);
 	INIT_DELAYED_WORK(&mnet->reaper, mape_claim_reaper);
 	mnet->nat_hook.hook = mape_snat_hook;
 	mnet->nat_hook.pf = NFPROTO_IPV4;
@@ -996,11 +1047,12 @@ static void __net_exit mape_net_exit(struct net *net)
 	struct mape_policy *pol, *tmp;
 	bool had_hook;
 
+	cancel_work_sync(&mnet->unhook_work);
 	mutex_lock(&mnet->lock);
 	had_hook = mnet->hook_registered;
 	if (had_hook) {
 		nf_nat_ipv4_unregister_fn(net, &mnet->nat_hook);
-		mnet->hook_registered = false;
+		WRITE_ONCE(mnet->hook_registered, false);
 	}
 	list_for_each_entry_safe(pol, tmp, &mnet->policies, list) {
 		list_del_rcu(&pol->list);

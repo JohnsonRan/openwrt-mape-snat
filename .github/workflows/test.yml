@@ -1,0 +1,19 @@
+name: Userspace tests
+
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        cc: [gcc, clang]
+    steps:
+      - uses: actions/checkout@v7
+      - name: Build control client and run selector and claim tests
+        run: make CC=${{ matrix.cc }} test
+      - name: Check Python clients and test scripts
+        run: python3 -m py_compile tools/mape-snat-ctl.py tests/*.py

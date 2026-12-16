@@ -59,6 +59,7 @@ struct policy_record {
 	uint32_t port_count;
 	uint32_t budget;
 	uint32_t stride;
+	const uint8_t *bits; /* Single reply, valid until next recv(). */
 };
 
 static const struct {
@@ -75,6 +76,8 @@ static const struct {
 	{ MAPE_ATTR_STAT_NAT_FAIL, "nat_fail" },
 	{ MAPE_ATTR_STAT_ICMP_MAPPED, "icmp_mapped" },
 	{ MAPE_ATTR_STAT_ACTIVE_CLAIMS, "active_claims" },
+	{ MAPE_ATTR_STAT_EXTENDED, "extended" },
+	{ MAPE_ATTR_STAT_HOOK_REGISTERED, "hook_registered" },
 };
 
 static void print_json_string(const char *s)
@@ -481,7 +484,8 @@ static int validate_ifname(const char *name)
 	if (!name)
 		return -1;
 	len = strlen(name);
-	if (len == 0 || len >= IFNAMSIZ || strchr(name, '/') != NULL) {
+	if (len == 0 || len >= IFNAMSIZ || !strcmp(name, ".") || !strcmp(name, "..") ||
+	    strpbrk(name, "/: \t\r\n\v\f")) {
 		fprintf(stderr, "ERROR: invalid interface name '%s'\n", name);
 		return -1;
 	}
@@ -533,7 +537,9 @@ static int on_get_policy(uint8_t cmd, const struct nla_view *attrs, void *arg)
 	struct policy_list *list = arg;
 	struct policy_record rec;
 
-	(void)cmd;
+	if (cmd == MAPE_CMD_GET_POLICY_DETAIL &&
+	    attrs[MAPE_ATTR_PORT_BITMAP].len != MAPE_SNAT_BITMAP_BYTES)
+		return -1;
 	if (!attrs[MAPE_ATTR_PUBLIC_IP].present ||
 	    !attrs[MAPE_ATTR_PORT_COUNT].present ||
 	    !attrs[MAPE_ATTR_BUDGET].present ||
@@ -558,6 +564,8 @@ static int on_get_policy(uint8_t cmd, const struct nla_view *attrs, void *arg)
 	rec.port_count = read_u32(&attrs[MAPE_ATTR_PORT_COUNT]);
 	rec.budget = read_u32(&attrs[MAPE_ATTR_BUDGET]);
 	rec.stride = read_u32(&attrs[MAPE_ATTR_STRIDE]);
+	if (cmd == MAPE_CMD_GET_POLICY_DETAIL)
+		rec.bits = attrs[MAPE_ATTR_PORT_BITMAP].data;
 
 	if (list->count == list->cap) {
 		size_t next_cap = list->cap ? list->cap * 2 : 8;
@@ -570,6 +578,24 @@ static int on_get_policy(uint8_t cmd, const struct nla_view *attrs, void *arg)
 	}
 	list->items[list->count++] = rec;
 	return 0;
+}
+
+static void print_ranges(const uint8_t *bits)
+{
+	bool first = true;
+
+	for (unsigned int p = 1; p <= 65535; p++) {
+		if (!mape_port_test(bits, p))
+			continue;
+		unsigned int lo = p;
+
+		while (p < 65535 && mape_port_test(bits, p + 1))
+			p++;
+		printf("%s%u", first ? "" : ",", lo);
+		if (p > lo)
+			printf("-%u", p);
+		first = false;
+	}
 }
 
 static void print_policy_json(const struct policy_record *rec)
@@ -590,8 +616,14 @@ static void print_policy_json(const struct policy_record *rec)
 	}
 	printf(",\"public_ip\":");
 	print_json_string(ip_buf);
-	printf(",\"port_count\":%u,\"budget\":%u,\"stride\":%u}",
+	printf(",\"port_count\":%u,\"budget\":%u,\"stride\":%u",
 	       rec->port_count, rec->budget, rec->stride);
+	if (rec->bits) {
+		printf(",\"port_ranges\":\"");
+		print_ranges(rec->bits);
+		putchar('"');
+	}
+	putchar('}');
 }
 
 static void print_policy_text(const struct policy_record *rec)
@@ -609,6 +641,11 @@ static void print_policy_text(const struct policy_record *rec)
 		printf("%s (ifindex=%u): ip=%s ports=%u budget=%u stride=%u\n",
 		       rec->ifname, rec->ifindex, ip_buf,
 		       rec->port_count, rec->budget, rec->stride);
+	}
+	if (rec->bits) {
+		printf("port_ranges=");
+		print_ranges(rec->bits);
+		putchar('\n');
 	}
 }
 
@@ -681,17 +718,21 @@ static int cmd_set(struct genl_client *ctl, uint16_t fid, bool json,
 		fprintf(stderr, "ERROR: no usable ports left after reservations\n");
 		goto out;
 	}
-	if (sizeof(struct nlattr) + count * sizeof(uint16_t) > 0xffffU) {
-		fprintf(stderr, "ERROR: too many ports (%zu) for single netlink attribute\n", count);
+	struct nla_buf ab = { .data = ab_buf, .cap = CTL_BUF_CAP - 128, .len = 0 };
+	if (pack_selector(&ab, iface, ifname, &ifindex) != 0 ||
+	    nla_put(&ab, MAPE_ATTR_PUBLIC_IP, &addr.s_addr, sizeof(addr.s_addr)) != 0)
+		goto out;
+
+	if (sizeof(struct nlattr) + count * sizeof(uint16_t) > UINT16_MAX) {
+		/* Reservations are already applied; reuse the scratch array. */
+		memset(blocked, 0, MAPE_SNAT_BITMAP_BYTES);
+		for (size_t i = 0; i < count; i++)
+			mape_port_set(blocked, ports[i]);
+		if (nla_put(&ab, MAPE_ATTR_PORT_BITMAP, blocked, MAPE_SNAT_BITMAP_BYTES) != 0)
+			goto out;
+	} else if (nla_put(&ab, MAPE_ATTR_PORTS, ports, count * sizeof(uint16_t)) != 0) {
 		goto out;
 	}
-
-	struct nla_buf ab = { .data = ab_buf, .cap = CTL_BUF_CAP - 128, .len = 0 };
-	if (pack_selector(&ab, iface, ifname, &ifindex) != 0)
-		goto out;
-	if (nla_put(&ab, MAPE_ATTR_PUBLIC_IP, &addr.s_addr, sizeof(addr.s_addr)) != 0 ||
-	    nla_put(&ab, MAPE_ATTR_PORTS, ports, count * sizeof(uint16_t)) != 0)
-		goto out;
 	if (budget > 0 && nla_put_u32(&ab, MAPE_ATTR_BUDGET, budget) != 0)
 		goto out;
 
@@ -770,7 +811,7 @@ static int cmd_del(struct genl_client *ctl, uint16_t fid, bool json,
 }
 
 static int cmd_get(struct genl_client *ctl, uint16_t fid, bool json,
-		   const char *iface, const char *ifname)
+		   const char *iface, const char *ifname, bool show_ports)
 {
 	uint8_t scratch[128];
 	struct nla_buf ab = { .data = scratch, .cap = sizeof(scratch), .len = 0 };
@@ -786,7 +827,9 @@ static int cmd_get(struct genl_client *ctl, uint16_t fid, bool json,
 		flags |= NLM_F_DUMP;
 	}
 
-	if (genl_request(ctl, fid, flags, MAPE_CMD_GET_POLICY,
+	uint8_t cmd = show_ports ? MAPE_CMD_GET_POLICY_DETAIL : MAPE_CMD_GET_POLICY;
+
+	if (genl_request(ctl, fid, flags, cmd,
 			 MAPE_SNAT_GENL_VERSION, ab.data, ab.len,
 			 on_get_policy, &list, &nl_err) != 0) {
 		fprintf(stderr, "ERROR: GET_POLICY failed: %s\n",
@@ -796,8 +839,8 @@ static int cmd_get(struct genl_client *ctl, uint16_t fid, bool json,
 	}
 
 	if (single) {
-		if (list.count == 0) {
-			fprintf(stderr, "ERROR: GET_POLICY returned no data\n");
+		if (list.count == 0 || (show_ports && !list.items[0].bits)) {
+			fprintf(stderr, "ERROR: GET_POLICY returned incomplete data\n");
 			free(list.items);
 			return 1;
 		}
@@ -866,7 +909,7 @@ static void usage(FILE *fp)
 		"Usage:\n"
 		"  mape-snat-ctl [--json] set (--ifname NAME | --iface NAME) --ip IP --ports RANGES [--reserve RANGES] [--budget N]\n"
 		"  mape-snat-ctl [--json] del (--ifname NAME | --iface NAME)\n"
-		"  mape-snat-ctl [--json] get [--ifname NAME | --iface NAME]\n"
+		"  mape-snat-ctl [--json] get [--ifname NAME | --iface NAME] [--show-ports]\n"
 		"  mape-snat-ctl [--json] stats\n");
 }
 
@@ -882,7 +925,7 @@ static const char *next_arg(int argc, char **argv, int *i, const char *opt)
 
 int main(int argc, char **argv)
 {
-	bool json = false;
+	bool json = false, show_ports = false;
 	const char *cmd = NULL;
 	const char *iface = NULL;
 	const char *ifname = NULL;
@@ -915,6 +958,8 @@ int main(int argc, char **argv)
 
 		if (strcmp(a, "--json") == 0) {
 			json = true;
+		} else if (strcmp(a, "--show-ports") == 0) {
+			show_ports = true;
 		} else if (strcmp(a, "--iface") == 0) {
 			iface = next_arg(argc, argv, &i, a);
 			if (!iface)
@@ -944,7 +989,8 @@ int main(int argc, char **argv)
 				return 1;
 			errno = 0;
 			parsed = strtoul(val, &end, 10);
-			if (errno || !*val || (end && *end) || parsed > UINT32_MAX) {
+			if (errno || !*val || strspn(val, "0123456789") != strlen(val) ||
+			    *end || parsed > UINT32_MAX) {
 				fprintf(stderr, "ERROR: invalid --budget '%s'\n", val);
 				return 1;
 			}
@@ -956,6 +1002,11 @@ int main(int argc, char **argv)
 			fprintf(stderr, "ERROR: unknown argument '%s'\n", a);
 			return 1;
 		}
+	}
+
+	if (show_ports && (strcmp(cmd, "get") != 0 || (!iface && !ifname))) {
+		fprintf(stderr, "ERROR: --show-ports requires get with a single selector\n");
+		return 1;
 	}
 
 	struct genl_client ctl;
@@ -976,7 +1027,7 @@ int main(int argc, char **argv)
 	else if (strcmp(cmd, "del") == 0)
 		rc = cmd_del(&ctl, fid, json, iface, ifname);
 	else if (strcmp(cmd, "get") == 0)
-		rc = cmd_get(&ctl, fid, json, iface, ifname);
+		rc = cmd_get(&ctl, fid, json, iface, ifname, show_ports);
 	else if (strcmp(cmd, "stats") == 0)
 		rc = cmd_stats(&ctl, fid, json);
 	else {

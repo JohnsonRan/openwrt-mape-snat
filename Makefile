@@ -23,7 +23,7 @@ $(OUT)/concurrent: tests/concurrent.c kernel/selector.h
 	mkdir -p $(OUT)
 	$(CC) $(CFLAGS) -std=c11 -O2 -Wall -Wextra -Werror -UNDEBUG -pthread -Ikernel $< -o $@
 
-$(OUT)/selector-test: tests/selector.c kernel/selector.h
+$(OUT)/selector-test: tests/selector.c kernel/selector.h kernel/mape_snat_uapi.h
 	mkdir -p $(OUT)
 	$(CC) $(CFLAGS) -std=c11 -O2 -Wall -Wextra -Werror -UNDEBUG -Ikernel $< -o $@
 

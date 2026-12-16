@@ -67,6 +67,7 @@ for ip, port in [
     ("198.51.100.1", 9201),
     ("198.51.100.1", 9202),
     ("198.51.100.1", 9203),
+    ("198.51.100.1", 9204),
     ("203.0.113.1", 9201),
 ]:
     u = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -179,6 +180,8 @@ for line in sys.stdin:
             u = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
             u.settimeout(timeout)
             try:
+                if "source" in req:
+                    u.bind(("", req["source"] + i))
                 bar.wait()
                 u.sendto(f"u{i}".encode(), (host, port))
                 data, _ = u.recvfrom(512)
@@ -306,6 +309,43 @@ table ip fw4_sim {
             lan_proc.stdin.flush()
             return json.loads(lan_proc.stdout.readline())
 
+        def read_stats():
+            rc, out, err = run_ctl("ns_router", "stats")
+            check(rc == 0, err)
+            return json.loads(out)
+
+        def wait_unhook():
+            deadline = time.monotonic() + 3
+            while read_stats()["hook_registered"]:
+                check(time.monotonic() < deadline, "idle NAT hook still registered")
+                time.sleep(0.02)
+
+        # Both Netlink encodings must round-trip the effective port set.
+        for spec, reserve, expected, count in (
+                ("1-32765", "", "1-32765", 32765),
+                ("1-32766", "", "1-32766", 32766),
+                ("1-65535", "2-7,32768", "1,8-32767,32769-65535", 65528),
+                ("1-65535", "", "1-65535", 65535)):
+            key = ("--ifname", "test-wide")
+            rc, _, err = run_ctl("ns_router", "set", *key, "--ip", "192.0.2.1",
+                                 "--ports", spec, "--reserve", reserve)
+            check(rc == 0, err)
+            rc, out, err = run_ctl("ns_router", "get", *key, "--show-ports")
+            check(rc == 0, err)
+            detail = json.loads(out)
+            check(detail["port_ranges"] == expected and detail["port_count"] == count, detail)
+            check(detail["budget"] == 1024, detail)
+        rc, out, err = run_ctl("ns_router", "get")
+        check(rc == 0 and "port_ranges" not in json.loads(out)[0], (out, err))
+        rc, _, err = run_ctl("ns_router", "del", "--ifname", "test-wide")
+        check(rc == 0, err)
+
+        for bad in (["--ifname", "bad:name"], ["--ifname", ".", "--budget", "1"],
+                    ["--ifname", "valid", "--budget", "-1"],
+                    ["--ifname", "valid", "--budget", "4294967296"]):
+            rc, _, err = run_ctl("ns_router", "set", "--ip", "192.0.2.1", "--ports", "1234", *bad)
+            check(rc != 0 and "Traceback" not in err, (bad, err))
+
         rc, out, err = run_ctl("ns_router", "set", "--iface", "veth-mape",
                                "--ip", "192.0.2.1", "--ports", "1250,1252,2000-2031",
                                "--reserve", "1251")
@@ -360,10 +400,11 @@ table ip fw4_sim {
         check(f4["ok"] and f4["ip"] == "192.0.2.1" and f4["port"] in {1250, 1252}, f4)
 
         # 7. GET single & dump + NETDEV_UNREGISTER cleanup + reaper drain.
-        rc, out, err = run_ctl("ns_router", "get", "--iface", "veth-mape")
+        rc, out, err = run_ctl("ns_router", "get", "--iface", "veth-mape", "--show-ports")
         check(rc == 0, err)
         pol = json.loads(out)
         check(pol["public_ip"] == "192.0.2.1" and pol["port_count"] == 2 and pol["budget"] == 2, pol)
+        check(pol["port_ranges"] == "1250,1252", pol)
 
         rc, out, err = run_ctl("ns_router", "get")
         check(rc == 0 and len(json.loads(out)) == 1, (rc, out, err))
@@ -371,6 +412,7 @@ table ip fw4_sim {
         netns_exec("ns_router", ["ip", "link", "del", "veth-mape"])
         rc, out, err = run_ctl("ns_router", "get")
         check(rc == 0 and json.loads(out) == [], (rc, out, err))
+        wait_unhook()
 
         # 8. --ifname policy: install BEFORE netdev exists & survive recreation.
         rc, out, err = run_ctl("ns_router", "set", "--ifname", "veth-mape",
@@ -410,10 +452,41 @@ table ip fw4_sim {
         rc, out, err = run_ctl("ns_router", "get")
         check(rc == 0 and json.loads(out) == [], (rc, out, err))
 
-        time.sleep(0.8)
-        rc, out, err = run_ctl("ns_router", "stats")
+        # 9. Fill 64 ports. On replacement the ticket is 64; the final hybrid
+        # offset for 65 entries is 27 (stride 38), so slot 26 is probed last.
+        wait_unhook()
+        policy = ("set", "--iface", "veth-mape", "--ip", "192.0.2.1", "--ports", "4000-4064")
+        rc, _, err = run_ctl("ns_router", *policy, "--reserve", "4026")
         check(rc == 0, err)
-        stats = json.loads(out)
+        udp = {"op": "udp_burst", "host": "198.51.100.1", "port": 9204, "timeout": 2}
+        filled = lan_call(dict(udp, n=64, source=15000))
+        check({r["port"] for r in filled if r["ok"]} == set(range(4000, 4065)) - {4026}, filled)
+        before = read_stats()
+        rc, _, err = run_ctl("ns_router", *policy)
+        check(rc == 0, err)
+        rescued = lan_call(dict(udp, n=1, source=15100))[0]
+        check(rescued["ok"] and rescued["port"] == 4026, rescued)
+        resumed = read_stats()
+        check(resumed["extended"] == before["extended"] + 1, resumed)
+
+        rc, _, err = run_ctl("ns_router", *policy, "--budget", "64")
+        check(rc == 0, err)
+        check(not lan_call(dict(udp, n=1, source=15101, timeout=0.25))[0]["ok"], "expected budget drop")
+        after = read_stats()
+        check(after["extended"] == before["extended"] + 1 and
+              after["budget_miss"] == before["budget_miss"] + 1, after)
+
+        # Compete with an ifindex replacement. Either SET result is valid;
+        # the removed device must never leave a policy or hook behind.
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            setter = pool.submit(run_ctl, "ns_router", *policy)
+            netns_exec("ns_router", ["ip", "link", "del", "veth-mape"])
+            setter.result()
+        rc, out, err = run_ctl("ns_router", "get")
+        check(rc == 0 and json.loads(out) == [], (rc, out, err))
+        wait_unhook()
+        time.sleep(0.8)
+        stats = read_stats()
         check(stats["selected"] >= 57 and stats["icmp_mapped"] >= 4, stats)
         check(stats["exhausted"] >= 1, stats)
         check(stats["active_claims"] == 0 and stats["claims_reaped"] >= 1, stats)

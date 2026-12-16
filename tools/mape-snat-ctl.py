@@ -4,6 +4,7 @@
 import argparse
 import json
 import os
+import re
 import socket
 import struct
 import sys
@@ -29,6 +30,7 @@ MAPE_CMD_SET_POLICY = 1
 MAPE_CMD_DEL_POLICY = 2
 MAPE_CMD_GET_POLICY = 3
 MAPE_CMD_GET_STATS = 4
+MAPE_CMD_GET_POLICY_DETAIL = 5
 
 MAPE_ATTR_PAD = 1
 MAPE_ATTR_IFINDEX = 2
@@ -48,6 +50,10 @@ MAPE_ATTR_STAT_NAT_FAIL = 15
 MAPE_ATTR_STAT_ICMP_MAPPED = 16
 MAPE_ATTR_STAT_ACTIVE_CLAIMS = 17
 MAPE_ATTR_IFNAME = 18
+MAPE_ATTR_STAT_EXTENDED = 19
+MAPE_ATTR_STAT_HOOK_REGISTERED = 20
+MAPE_ATTR_PORT_BITMAP = 21
+MAPE_SNAT_BITMAP_BYTES = 8192
 
 STAT_NAMES = {
     MAPE_ATTR_STAT_SELECTED: "selected",
@@ -60,6 +66,8 @@ STAT_NAMES = {
     MAPE_ATTR_STAT_NAT_FAIL: "nat_fail",
     MAPE_ATTR_STAT_ICMP_MAPPED: "icmp_mapped",
     MAPE_ATTR_STAT_ACTIVE_CLAIMS: "active_claims",
+    MAPE_ATTR_STAT_EXTENDED: "extended",
+    MAPE_ATTR_STAT_HOOK_REGISTERED: "hook_registered",
 }
 
 
@@ -158,18 +166,30 @@ class GenlClient:
 def expand_port_tokens(spec: str) -> list[int]:
     ports: set[int] = set()
     for raw in spec.replace(",", " ").split():
-        if "-" in raw:
-            parts = raw.split("-", 1)
-            lo, hi = int(parts[0], 10), int(parts[1], 10)
-        elif ":" in raw:
-            parts = raw.split(":", 1)
-            lo, hi = int(parts[0], 10), int(parts[1], 10)
-        else:
-            lo = hi = int(raw, 10)
+        match = re.fullmatch(r"([0-9]{1,5})(?:[-:]([0-9]{1,5}))?", raw)
+        if not match:
+            raise ValueError(f"invalid port range: {raw}")
+        lo = int(match[1])
+        hi = int(match[2] or match[1])
         if lo < 1 or hi > 65535 or lo > hi:
             raise ValueError(f"invalid port range: {raw}")
         ports.update(range(lo, hi + 1))
     return sorted(ports)
+
+
+def port_ranges(bits: bytes) -> str:
+    if len(bits) != MAPE_SNAT_BITMAP_BYTES or bits[0] & 1:
+        raise ValueError("invalid port bitmap")
+    ranges = []
+    start = None
+    for p in range(1, 65537):
+        if p < 65536 and bits[p >> 3] & (1 << (p & 7)):
+            if start is None:
+                start = p
+        elif start is not None:
+            ranges.append(str(start) if start == p - 1 else f"{start}-{p - 1}")
+            start = None
+    return ",".join(ranges)
 
 
 def decode_policy(attrs: dict[int, bytes]) -> dict[str, object]:
@@ -207,7 +227,8 @@ def add_selector_args(parser: argparse.ArgumentParser, required: bool) -> None:
 
 def pack_selector(args: argparse.Namespace) -> tuple[list[tuple[int, bytes]], dict[str, object], str]:
     if args.ifname is not None:
-        if not args.ifname or "/" in args.ifname or len(args.ifname.encode("utf-8")) >= 16:
+        if (not args.ifname or args.ifname in (".", "..") or
+                re.search(r"[/: \t\r\n\v\f]", args.ifname) or len(args.ifname.encode()) >= 16):
             raise ValueError(f"invalid interface name: {args.ifname}")
         return (
             [(MAPE_ATTR_IFNAME, args.ifname.encode("utf-8") + b"\x00")],
@@ -232,17 +253,20 @@ def main() -> int:
     p_set.add_argument("--ip", required=True)
     p_set.add_argument("--ports", required=True, help="Comma/space separated ports or lo-hi ranges")
     p_set.add_argument("--reserve", default="", help="Reserved ports/ranges to exclude")
-    p_set.add_argument("--budget", type=int, default=0, help="Max probe budget (0 = module default)")
+    p_set.add_argument("--budget", default="0", help="Max probe budget (0 = module default)")
 
     p_del = sub.add_parser("del", help="Delete policy for interface")
     add_selector_args(p_del, required=True)
 
     p_get = sub.add_parser("get", help="Query policy for interface or dump all")
     add_selector_args(p_get, required=False)
+    p_get.add_argument("--show-ports", action="store_true", help="Read the effective port ranges (admin only)")
 
     sub.add_parser("stats", help="Show netns diagnostic statistics")
 
     args = parser.parse_args()
+    if args.cmd == "get" and args.show_ports and args.iface is None and args.ifname is None:
+        parser.error("--show-ports requires a single selector")
 
     with GenlClient() as ctl:
         try:
@@ -255,18 +279,26 @@ def main() -> int:
 
         if args.cmd == "set":
             sel_attrs, sel_meta, sel_label = pack_selector(args)
-            public_ip = socket.inet_aton(args.ip)
+            if not re.fullmatch(r"[0-9]+", args.budget) or int(args.budget) > 0xffffffff:
+                raise ValueError(f"invalid --budget '{args.budget}'")
+            args.budget = int(args.budget)
+            public_ip = socket.inet_pton(socket.AF_INET, args.ip)
+            if not any(public_ip):
+                raise ValueError(f"invalid public IPv4 address '{args.ip}'")
             allowed = expand_port_tokens(args.ports)
             blocked = set(expand_port_tokens(args.reserve)) if args.reserve.strip() else set()
             ports = [p for p in allowed if p not in blocked]
             if not ports:
                 print("ERROR: no usable ports left after reservations", file=sys.stderr)
                 return 1
-            attrs = [
-                *sel_attrs,
-                (MAPE_ATTR_PUBLIC_IP, public_ip),
-                (MAPE_ATTR_PORTS, struct.pack(f"={len(ports)}H", *ports)),
-            ]
+            attrs = [*sel_attrs, (MAPE_ATTR_PUBLIC_IP, public_ip)]
+            if 4 + 2 * len(ports) > 0xffff:
+                bits = bytearray(MAPE_SNAT_BITMAP_BYTES)
+                for port in ports:
+                    bits[port >> 3] |= 1 << (port & 7)
+                attrs.append((MAPE_ATTR_PORT_BITMAP, bytes(bits)))
+            else:
+                attrs.append((MAPE_ATTR_PORTS, struct.pack(f"={len(ports)}H", *ports)))
             if args.budget > 0:
                 attrs.append((MAPE_ATTR_BUDGET, struct.pack("=I", args.budget)))
             ctl.request(fid, NLM_F_REQUEST | NLM_F_ACK, MAPE_CMD_SET_POLICY,
@@ -288,10 +320,14 @@ def main() -> int:
         if args.cmd == "get":
             if args.iface is not None or args.ifname is not None:
                 sel_attrs, _, _ = pack_selector(args)
-                replies = ctl.request(fid, NLM_F_REQUEST, MAPE_CMD_GET_POLICY,
-                                      MAPE_SNAT_GENL_VERSION, sel_attrs)
+                cmd = MAPE_CMD_GET_POLICY_DETAIL if args.show_ports else MAPE_CMD_GET_POLICY
+                replies = ctl.request(fid, NLM_F_REQUEST, cmd, MAPE_SNAT_GENL_VERSION, sel_attrs)
                 item = decode_policy(replies[0][1])
+                if args.show_ports:
+                    item["port_ranges"] = port_ranges(replies[0][1].get(MAPE_ATTR_PORT_BITMAP, b""))
                 print(json.dumps(item) if args.json else format_policy_text(item))
+                if args.show_ports and not args.json:
+                    print(f"port_ranges={item['port_ranges']}")
             else:
                 replies = ctl.request(fid, NLM_F_REQUEST | NLM_F_DUMP,
                                       MAPE_CMD_GET_POLICY, MAPE_SNAT_GENL_VERSION, [])
@@ -325,4 +361,8 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    try:
+        raise SystemExit(main())
+    except (ValueError, OSError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        raise SystemExit(1)
