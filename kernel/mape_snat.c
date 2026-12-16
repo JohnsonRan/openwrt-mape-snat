@@ -554,8 +554,10 @@ static u16 mape_eim_publish(struct mape_net *mnet,
 			mape_eim_slot_add_anchor_locked(slot, ct, now, to_put,
 							&n_put);
 			*anchored = true;
-		} else {
-			/* Another CPU published a valid mapping first; follow it. */
+		} else if (allowed_bits && mape_port_test(allowed_bits, slot->public_port)) {
+			/* A concurrent publisher may use a different policy or
+			 * generation. Keep our claim unless its port is legal here.
+			 */
 			slot->last_used = now;
 			result = slot->public_port;
 		}
@@ -1615,11 +1617,16 @@ static int mape_netdev_event(struct notifier_block *nb, unsigned long event,
 	mutex_lock(&mnet->lock);
 	old = mape_policy_find_key_locked(mnet, true, dev->ifindex, NULL);
 	if (old) {
+		bool was_eim = old->flags & MAPE_POLICY_F_EIM_UDP;
+
 		list_del_rcu(&old->list);
 		mnet->policy_count--;
 		mape_policy_gen_bump_locked(mnet);
 		kvfree_rcu(old, rcu);
-		if (!mnet->policy_count)
+		/* Recheck for the last EIM policy outside RTNL even if
+		 * other policies still need the hook.
+		 */
+		if (!mnet->policy_count || was_eim)
 			schedule_work(&mnet->unhook_work);
 	}
 	mutex_unlock(&mnet->lock);

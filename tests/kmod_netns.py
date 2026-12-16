@@ -726,6 +726,25 @@ table ip fw4_sim {
         stats = read_stats()
         check(stats["active_claims"] == 0 and stats["eim_active"] == 0, stats)
 
+        # Unregister the only EIM device while a non-EIM policy keeps the hook.
+        rc, _, err = run_ctl("ns_router", "set", "--ifname", "keep-hook",
+                             "--ip", "192.0.2.1", "--ports", "6000")
+        check(rc == 0, err)
+        rc, _, err = run_ctl("ns_router", "set", "--iface", "veth-mape",
+                             "--ip", "192.0.2.1", "--ports", "6001-6010", "--eim")
+        check(rc == 0, err)
+        repop = lan_call({"op": "udp_eim", "source": 31005, "targets": [["198.51.100.1", 9204]]})[0]
+        check(repop["ok"] and read_stats()["eim_active"] >= 1, repop)
+        netns_exec("ns_router", ["ip", "link", "del", "veth-mape"])
+        deadline = time.monotonic() + 3
+        while read_stats()["eim_active"]:
+            check(time.monotonic() < deadline, "EIM cache survived device unregister")
+            time.sleep(0.02)
+        check(read_stats()["hook_registered"], "non-EIM policy lost its hook")
+        rc, _, err = run_ctl("ns_router", "del", "--ifname", "keep-hook")
+        check(rc == 0, err)
+        wait_unhook()
+
         lan_call({"op": "quit"})
         print(f"PASS: 3-netns live data-plane suite ({stats})")
         return 0

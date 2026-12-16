@@ -498,7 +498,7 @@ static uint16_t eim_publish(struct eim_table *eim, const struct eim_key *key,
 			atomic_fetch_add(&eim->active, 1);
 			eim_slot_add_anchor(slot, ct, now, to_put, &n_put);
 			*anchored = true;
-		} else {
+		} else if (allowed_bits && mape_port_test(allowed_bits, slot->public_port)) {
 			slot->last_used = now;
 			result = slot->public_port;
 		}
@@ -704,9 +704,16 @@ static void test_pass1_pass2_migration_and_conflict(void)
 
 	assert_eim_invariants(&eim);
 
-	/* Reservation migration: remove p1 from port_bits -> client 1 migrates cleanly to p2. */
+	/* Replay the losing publish after two initial misses. The winner
+	 * installed p1 under a different policy; this caller only allows p2.
+	 * It must keep its claim without replacing or anchoring the winner.
+	 */
 	memset(bits, 0, sizeof(bits));
 	mape_port_set(bits, p2);
+	assert(eim_publish(&eim, &k1, p2, c3, 13, false, bits, &dummy_anc) == p2);
+	assert(!dummy_anc && eim_lookup(&eim, &k1, 13, &chk) && chk == p1);
+
+	/* An explicit migration after observing stale p1 can now replace it. */
 	ports[0] = p2;
 	order[0] = 0;
 	uint16_t p1_mig = simulate_flow(&claims, &eim, &db, ports, order, 1, bits, &ticket, 0x0a000002u, 30001, 2, 14, &c5, &hit);
