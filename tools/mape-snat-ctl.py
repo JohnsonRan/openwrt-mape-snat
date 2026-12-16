@@ -56,7 +56,14 @@ MAPE_ATTR_IFNAME = 18
 MAPE_ATTR_STAT_EXTENDED = 19
 MAPE_ATTR_STAT_HOOK_REGISTERED = 20
 MAPE_ATTR_PORT_BITMAP = 21
+MAPE_ATTR_FLAGS = 22
+MAPE_ATTR_STAT_EIM_HITS = 23
+MAPE_ATTR_STAT_EIM_MISSES = 24
+MAPE_ATTR_STAT_EIM_CONFLICTS = 25
+MAPE_ATTR_STAT_EIM_ACTIVE = 26
+MAPE_ATTR_STAT_EIM_EVICTIONS = 27
 MAPE_SNAT_BITMAP_BYTES = 8192
+MAPE_POLICY_F_EIM_UDP = 1 << 0
 
 STAT_NAMES = {
     MAPE_ATTR_STAT_SELECTED: "selected",
@@ -71,6 +78,11 @@ STAT_NAMES = {
     MAPE_ATTR_STAT_ACTIVE_CLAIMS: "active_claims",
     MAPE_ATTR_STAT_EXTENDED: "extended",
     MAPE_ATTR_STAT_HOOK_REGISTERED: "hook_registered",
+    MAPE_ATTR_STAT_EIM_HITS: "eim_hits",
+    MAPE_ATTR_STAT_EIM_MISSES: "eim_misses",
+    MAPE_ATTR_STAT_EIM_CONFLICTS: "eim_conflicts",
+    MAPE_ATTR_STAT_EIM_ACTIVE: "eim_active",
+    MAPE_ATTR_STAT_EIM_EVICTIONS: "eim_evictions",
 }
 
 
@@ -232,15 +244,19 @@ def decode_policy(attrs: dict[int, bytes]) -> dict[str, object]:
     out["port_count"] = struct.unpack("=I", attrs[MAPE_ATTR_PORT_COUNT])[0]
     out["budget"] = struct.unpack("=I", attrs[MAPE_ATTR_BUDGET])[0]
     out["stride"] = struct.unpack("=I", attrs[MAPE_ATTR_STRIDE])[0]
+    raw_flags = attrs.get(MAPE_ATTR_FLAGS)
+    flags = struct.unpack_from("=I", raw_flags, 0)[0] if raw_flags and len(raw_flags) >= 4 else 0
+    out["eim_udp"] = bool(flags & MAPE_POLICY_F_EIM_UDP)
     return out
 
 
 def format_policy_text(item: dict[str, object]) -> str:
+    eim_str = "udp" if item.get("eim_udp") else "off"
     if "ifname" in item:
         return (f"{item['ifname']} (ifname): ip={item['public_ip']} "
-                f"ports={item['port_count']} budget={item['budget']} stride={item['stride']}")
+                f"ports={item['port_count']} budget={item['budget']} stride={item['stride']} eim={eim_str}")
     return (f"{item['iface']} (ifindex={item['ifindex']}): ip={item['public_ip']} "
-            f"ports={item['port_count']} budget={item['budget']} stride={item['stride']}")
+            f"ports={item['port_count']} budget={item['budget']} stride={item['stride']} eim={eim_str}")
 
 
 def add_selector_args(parser: argparse.ArgumentParser, required: bool) -> None:
@@ -278,6 +294,7 @@ def main() -> int:
     p_set.add_argument("--ports", required=True, help="Comma/space separated ports or lo-hi ranges")
     p_set.add_argument("--reserve", default="", help="Reserved ports/ranges to exclude")
     p_set.add_argument("--budget", default="0", help="Max probe budget (0 = module default)")
+    p_set.add_argument("--eim", action="store_true", help="Enable UDP endpoint-independent mapping")
 
     p_del = sub.add_parser("del", help="Delete policy for interface")
     add_selector_args(p_del, required=True)
@@ -325,12 +342,17 @@ def main() -> int:
                 attrs.append((MAPE_ATTR_PORTS, struct.pack(f"={len(ports)}H", *ports)))
             if args.budget > 0:
                 attrs.append((MAPE_ATTR_BUDGET, struct.pack("=I", args.budget)))
+            flags = MAPE_POLICY_F_EIM_UDP if args.eim else 0
+            if flags:
+                attrs.append((MAPE_ATTR_FLAGS, struct.pack("=I", flags)))
             ctl.request(fid, NLM_F_REQUEST | NLM_F_ACK, MAPE_CMD_SET_POLICY,
                         MAPE_SNAT_GENL_VERSION, attrs)
             res = {"ok": True, **sel_meta,
-                   "public_ip": args.ip, "port_count": len(ports)}
+                   "public_ip": args.ip, "port_count": len(ports),
+                   "eim_udp": bool(flags)}
             print(json.dumps(res) if args.json else
-                  f"set {sel_label} ip={args.ip} ports={len(ports)}")
+                  f"set {sel_label} ip={args.ip} ports={len(ports)}" +
+                  (" eim=udp" if flags else ""))
             return 0
 
         if args.cmd == "del":
