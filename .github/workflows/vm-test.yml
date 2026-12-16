@@ -1,0 +1,92 @@
+name: KVM module tests
+
+# Loads mape_snat.ko in a disposable LOCKDEP/PROVE_RCU VM kernel (make vm-test)
+# and runs luci-app-jp-ipoe's live nft <-> kmod backend switch with
+# REQUIRE_EIM=1. luci-app-jp-ipoe calls this workflow for its own changes.
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      jp_ipoe_ref:
+        description: luci-app-jp-ipoe ref to test against
+        default: main
+  workflow_call:
+    inputs:
+      jp_ipoe_repository:
+        type: string
+        default: JohnsonRan/luci-app-jp-ipoe
+      jp_ipoe_ref:
+        type: string
+        default: main
+      mape_snat_ref:
+        type: string
+        default: main
+
+permissions:
+  contents: read
+
+env:
+  VM_KERNEL_VERSION: 6.18.67
+
+jobs:
+  vm-test:
+    name: KVM VM (mape_snat.ko + jp-ipoe backend switch)
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      # Under workflow_call, github.* describes the caller, so name this repo.
+      - name: Check out openwrt-mape-snat
+        uses: actions/checkout@v7
+        with:
+          repository: JohnsonRan/openwrt-mape-snat
+          ref: ${{ github.repository == 'JohnsonRan/openwrt-mape-snat' && github.sha || inputs.mape_snat_ref }}
+
+      - name: Check out luci-app-jp-ipoe
+        uses: actions/checkout@v7
+        with:
+          repository: ${{ inputs.jp_ipoe_repository || 'JohnsonRan/luci-app-jp-ipoe' }}
+          ref: ${{ inputs.jp_ipoe_ref || 'main' }}
+          path: jp-ipoe
+
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' |
+            sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          test -w /dev/kvm
+
+      - name: Install host tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bc bison flex libelf-dev libssl-dev \
+            qemu-system-x86 nftables iproute2 python3-pip
+          sudo pip3 install --break-system-packages virtme-ng
+          vng --version
+
+      - name: Restore VM kernel
+        id: kernel
+        uses: actions/cache@v6
+        with:
+          path: ${{ runner.temp }}/vm-kernel
+          key: vm-kernel-${{ env.VM_KERNEL_VERSION }}-${{ hashFiles('tools/vm-kernel.config', 'tools/build-vm-kernel.sh') }}
+
+      - name: Build VM kernel
+        if: steps.kernel.outputs.cache-hit != 'true'
+        env:
+          VM_ROOT: ${{ runner.temp }}/vm-kernel
+          VM_KERNEL_PRUNE: '1'
+        run: sh tools/build-vm-kernel.sh
+
+      # The guest runs as root to insmod; vng shares the host root filesystem.
+      - name: Run VM tests
+        run: |
+          sudo env \
+            VM_KDIR="$RUNNER_TEMP/vm-kernel/linux-$VM_KERNEL_VERSION" \
+            VM_STAGE="$RUNNER_TEMP/vm-stage" \
+            JP_IPOE_DIR="$GITHUB_WORKSPACE/jp-ipoe" \
+            sh tools/run-vm-test.sh

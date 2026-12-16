@@ -27,7 +27,8 @@ below have been tested in the VM, not on that router. See
 | `make coverage` | same | Compare linear, dispersed, mixed and hybrid orders at all 1,004 starts |
 | `sudo make netns` | Python 3, util-linux, iproute2, nftables, namespace privileges | Stock Linux SNAT conflict, control and destination reuse, entirely on loopback in a fresh namespace |
 | `sudo make kmod-netns` | Same + loaded `mape_snat.ko` (skips cleanly if absent) | 3-netns live data-plane suite (`tools/mape-snat-ctl.py`), TCP/UDP/ICMP, hot update and teardown |
-| `make vm-test` | `virtme-ng`, QEMU/KVM and built Linux 6.18.67 VM kernel | Disposable 4-vCPU KVM run loading `mape_probe.ko` / `mape_snat.ko`, running `kmod_netns.py` twice + `dmesg` check |
+| `sh tools/build-vm-kernel.sh` | `virtme-ng`, curl, kernel build dependencies | Build the Linux 6.18.67 VM kernel (`virtme-ng` defaults + `tools/vm-kernel.config`) that `make vm-test` boots |
+| `make vm-test` | `virtme-ng`, QEMU/KVM and built Linux 6.18.67 VM kernel | Disposable 4-vCPU KVM run loading `mape_probe.ko` / `mape_snat.ko`, running `kmod_netns.py` twice + `dmesg` check; with `JP_IPOE_DIR=<luci-app-jp-ipoe checkout>`, also its live nft ↔ kmod backend switch with `REQUIRE_EIM=1`. CI runs this in `.github/workflows/vm-test.yml` |
 | `make probe` | Matching kernel build tree, toolchain, nm | Compile and modpost-verify `mape_probe.ko` and `mape_snat.ko`; no insertion |
 | `make clean` | make | Remove local build outputs |
 
