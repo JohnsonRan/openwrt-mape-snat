@@ -23,6 +23,16 @@ cp "$REPO_DIR/kernel/Kbuild" "$REPO_DIR/kernel/mape_probe.c" \
    "$REPO_DIR/kernel/selector.h" "$STAGE/kernel/"
 cp "$REPO_DIR/tests/kmod_netns.py" "$STAGE/tests/"
 cp "$REPO_DIR/tools/mape-snat-ctl.py" "$REPO_DIR/tools/mape-snat-ctl.c" "$STAGE/tools/"
+# Optional: a luci-app-jp-ipoe checkout whose live backend-switch test also runs.
+if [ -n "${JP_IPOE_DIR:-}" ]; then
+	if ! grep -q '^CONFIG_NFT_NUMGEN=y' "$VM_KDIR/.config"; then
+		echo "ERROR: jp-ipoe's weighted nft rules need CONFIG_NFT_NUMGEN=y in $VM_KDIR" >&2
+		exit 1
+	fi
+	mkdir -p "$STAGE/jp-ipoe/tests" "$STAGE/jp-ipoe/root/usr/libexec"
+	cp "$JP_IPOE_DIR/tests/snat-backend-switch.py" "$STAGE/jp-ipoe/tests/"
+	cp "$JP_IPOE_DIR/root/usr/libexec/jp-ipoe-map-nft" "$STAGE/jp-ipoe/root/usr/libexec/"
+fi
 
 make -C "$STAGE" KDIR="$VM_KDIR" probe ctl
 
@@ -49,6 +59,10 @@ echo "=== RUN 1: kmod_netns (Python CTL) ==="
 python3 tests/kmod_netns.py
 echo "=== RUN 2: kmod_netns (C mape-snat-ctl, netns exit/reinit) ==="
 MAPE_SNAT_CTL="./build/mape-snat-ctl" python3 tests/kmod_netns.py
+if [ -d jp-ipoe ]; then
+	echo "=== RUN 3: jp-ipoe nft <-> kmod backend switch ==="
+	python3 jp-ipoe/tests/snat-backend-switch.py --ctl ./build/mape-snat-ctl
+fi
 
 rmmod mape_snat
 insmod build/probe/mape_snat.ko
