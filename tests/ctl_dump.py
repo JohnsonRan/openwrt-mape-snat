@@ -58,9 +58,9 @@ class FakeSock:
             m.pack_nla(m.MAPE_ATTR_PORT_COUNT, struct.pack("=I", 2)),
             m.pack_nla(m.MAPE_ATTR_BUDGET, struct.pack("=I", 2)),
             m.pack_nla(m.MAPE_ATTR_STRIDE, struct.pack("=I", 1)),
+            m.pack_nla(m.MAPE_ATTR_FLAGS, struct.pack(
+                "=I", m.MAPE_POLICY_F_EIM_UDP if self.scenario == "clean_eim" else 0)),
         ]
-        if self.scenario == "clean_eim":
-            attrs.append(m.pack_nla(m.MAPE_ATTR_FLAGS, struct.pack("=I", m.MAPE_POLICY_F_EIM_UDP)))
         genl = struct.pack("=BBH", m.MAPE_CMD_GET_POLICY, m.MAPE_SNAT_GENL_VERSION, 0)
         return (nlmsg(FID, m.NLM_F_MULTI | intr, self.seq, genl + b"".join(attrs))
                 + nlmsg(m.NLMSG_DONE, m.NLM_F_MULTI | intr, self.seq,
@@ -84,20 +84,26 @@ def main():
     replies = dump(c)
     decoded = [m.decode_policy(a) for _, a in replies]
     assert c.sock.sends == 1 and [p["ifname"] for p in decoded] == ["wan"] and not decoded[0]["eim_udp"]
-    print("PASS: clean dump without MAPE_ATTR_FLAGS defaults eim_udp to False")
+    print("PASS: clean dump with zero MAPE_ATTR_FLAGS reports eim_udp False")
 
     c = client("clean_eim")
     replies = dump(c)
     decoded = [m.decode_policy(a) for _, a in replies]
     assert c.sock.sends == 1 and decoded[0]["ifname"] == "wan" and decoded[0]["eim_udp"]
-    print("PASS: clean dump with MAPE_ATTR_FLAGS reports eim_udp True")
+    print("PASS: clean dump with MAPE_POLICY_F_EIM_UDP reports eim_udp True")
 
     complete = replies[0][1]
-    for missing in (m.MAPE_ATTR_IFNAME, m.MAPE_ATTR_PUBLIC_IP, m.MAPE_ATTR_STRIDE):
-        partial = {k: v for k, v in complete.items() if k != missing}
-        assert m.decode_policy(partial) is None, missing
-    assert m.decode_policy({**complete, m.MAPE_ATTR_BUDGET: b"\0\0"}) is None
-    print("PASS: incomplete or short policy attributes are rejected, not raised")
+    broken = [{k: v for k, v in complete.items() if k != missing}
+              for missing in (m.MAPE_ATTR_IFNAME, m.MAPE_ATTR_PUBLIC_IP,
+                              m.MAPE_ATTR_STRIDE, m.MAPE_ATTR_FLAGS)]
+    broken.append({**complete, m.MAPE_ATTR_BUDGET: b"\0\0"})
+    for attrs in broken:
+        try:
+            m.decode_policy(attrs)
+        except ValueError:
+            continue
+        raise AssertionError(f"accepted malformed policy {attrs}")
+    print("PASS: a missing or short policy attribute raises ValueError, not skipped")
 
     c = client("done_eio")
     try:

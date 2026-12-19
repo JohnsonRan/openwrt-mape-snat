@@ -57,7 +57,6 @@ struct genl_client {
 
 struct policy_record {
 	bool has_ifname;
-	bool has_ifindex;
 	char ifname[IFNAMSIZ];
 	uint32_t ifindex;
 	uint32_t public_ip;
@@ -90,6 +89,8 @@ static const struct {
 	{ MAPE_ATTR_STAT_EIM_ACTIVE, "eim_active" },
 	{ MAPE_ATTR_STAT_EIM_EVICTIONS, "eim_evictions" },
 };
+
+#define STAT_COUNT (sizeof(stat_defs) / sizeof(stat_defs[0]))
 
 static void print_json_string(const char *s)
 {
@@ -189,6 +190,11 @@ static uint64_t read_u64(const struct nla_view *v)
 	return out;
 }
 
+static bool attr_has_len(const struct nla_view *v, size_t len)
+{
+	return v->present && v->len == len;
+}
+
 static void read_str(const struct nla_view *v, char *dst, size_t cap)
 {
 	size_t n = v->len < cap - 1 ? v->len : cap - 1;
@@ -245,6 +251,7 @@ static void genl_close(struct genl_client *c)
 	free(c->rx);
 }
 
+/* Returns 0, or a positive errno that fails the request. */
 typedef int (*genl_reply_cb)(uint8_t cmd, const struct nla_view *attrs, void *arg);
 
 static int genl_request(struct genl_client *c, uint16_t nl_type, uint16_t flags,
@@ -369,15 +376,20 @@ static int genl_request(struct genl_client *c, uint16_t nl_type, uint16_t flags,
 				break;
 			}
 
-			if (mlen >= NLMSG_HDRLEN + GENL_HDRLEN) {
+			if (mlen >= NLMSG_HDRLEN + GENL_HDRLEN && cb) {
 				struct genlmsghdr rgh;
+				int err;
 
 				memcpy(&rgh, c->rx + pos + NLMSG_HDRLEN, sizeof(rgh));
 				nla_parse(c->rx + pos + NLMSG_HDRLEN + GENL_HDRLEN,
 					  mlen - NLMSG_HDRLEN - GENL_HDRLEN,
 					  parsed, MAX_POLICY_ATTRS);
-				if (cb && cb(rgh.cmd, parsed, cb_arg) != 0)
+				err = cb(rgh.cmd, parsed, cb_arg);
+				if (err) {
+					if (nl_errno_out)
+						*nl_errno_out = err;
 					return -1;
+				}
 			}
 
 			if (!(msg.nlmsg_flags & NLM_F_MULTI))
@@ -408,8 +420,7 @@ static int on_get_family(uint8_t cmd, const struct nla_view *attrs, void *arg)
 	struct family_ctx *ctx = arg;
 
 	(void)cmd;
-	if (attrs[CTRL_ATTR_FAMILY_ID].present &&
-	    attrs[CTRL_ATTR_FAMILY_ID].len >= sizeof(uint16_t)) {
+	if (attr_has_len(&attrs[CTRL_ATTR_FAMILY_ID], sizeof(uint16_t))) {
 		ctx->id = read_u16(&attrs[CTRL_ATTR_FAMILY_ID]);
 		ctx->found = true;
 	}
@@ -577,39 +588,35 @@ struct policy_list {
 static int on_get_policy(uint8_t cmd, const struct nla_view *attrs, void *arg)
 {
 	struct policy_list *list = arg;
-	struct policy_record rec;
+	struct policy_record rec = { 0 };
+	bool detail = cmd == MAPE_CMD_GET_POLICY_DETAIL;
 
-	if (cmd == MAPE_CMD_GET_POLICY_DETAIL &&
-	    attrs[MAPE_ATTR_PORT_BITMAP].len != MAPE_SNAT_BITMAP_BYTES)
-		return -1;
-	if (!attrs[MAPE_ATTR_PUBLIC_IP].present ||
-	    !attrs[MAPE_ATTR_PORT_COUNT].present ||
-	    !attrs[MAPE_ATTR_BUDGET].present ||
-	    !attrs[MAPE_ATTR_STRIDE].present)
-		return 0;
+	/* Module and client ship together: a missing field is a bad reply. */
+	if (!attr_has_len(&attrs[MAPE_ATTR_PUBLIC_IP], sizeof(uint32_t)) ||
+	    !attr_has_len(&attrs[MAPE_ATTR_PORT_COUNT], sizeof(uint32_t)) ||
+	    !attr_has_len(&attrs[MAPE_ATTR_BUDGET], sizeof(uint32_t)) ||
+	    !attr_has_len(&attrs[MAPE_ATTR_STRIDE], sizeof(uint32_t)) ||
+	    !attr_has_len(&attrs[MAPE_ATTR_FLAGS], sizeof(uint32_t)) ||
+	    (detail && !attr_has_len(&attrs[MAPE_ATTR_PORT_BITMAP], MAPE_SNAT_BITMAP_BYTES)))
+		return EBADMSG;
 
-	memset(&rec, 0, sizeof(rec));
 	if (attrs[MAPE_ATTR_IFNAME].present) {
 		rec.has_ifname = true;
 		read_str(&attrs[MAPE_ATTR_IFNAME], rec.ifname, sizeof(rec.ifname));
-	} else if (attrs[MAPE_ATTR_IFINDEX].present &&
-		   attrs[MAPE_ATTR_IFINDEX].len >= sizeof(uint32_t)) {
-		rec.has_ifindex = true;
+	} else if (attr_has_len(&attrs[MAPE_ATTR_IFINDEX], sizeof(uint32_t))) {
 		rec.ifindex = read_u32(&attrs[MAPE_ATTR_IFINDEX]);
 		if (!if_indextoname(rec.ifindex, rec.ifname))
 			snprintf(rec.ifname, sizeof(rec.ifname), "ifindex:%u", rec.ifindex);
 	} else {
-		return 0;
+		return EBADMSG;
 	}
 
 	rec.public_ip = read_u32(&attrs[MAPE_ATTR_PUBLIC_IP]);
 	rec.port_count = read_u32(&attrs[MAPE_ATTR_PORT_COUNT]);
 	rec.budget = read_u32(&attrs[MAPE_ATTR_BUDGET]);
 	rec.stride = read_u32(&attrs[MAPE_ATTR_STRIDE]);
-	if (attrs[MAPE_ATTR_FLAGS].present &&
-	    attrs[MAPE_ATTR_FLAGS].len >= sizeof(uint32_t))
-		rec.flags = read_u32(&attrs[MAPE_ATTR_FLAGS]);
-	if (cmd == MAPE_CMD_GET_POLICY_DETAIL)
+	rec.flags = read_u32(&attrs[MAPE_ATTR_FLAGS]);
+	if (detail)
 		rec.bits = attrs[MAPE_ATTR_PORT_BITMAP].data;
 
 	if (list->count == list->cap) {
@@ -617,7 +624,7 @@ static int on_get_policy(uint8_t cmd, const struct nla_view *attrs, void *arg)
 		struct policy_record *tmp = realloc(list->items, next_cap * sizeof(*tmp));
 
 		if (!tmp)
-			return -1;
+			return ENOMEM;
 		list->items = tmp;
 		list->cap = next_cap;
 	}
@@ -698,26 +705,23 @@ static void print_policy_text(const struct policy_record *rec)
 }
 
 struct stats_ctx {
-	uint64_t values[sizeof(stat_defs) / sizeof(stat_defs[0])];
-	bool present[sizeof(stat_defs) / sizeof(stat_defs[0])];
+	uint64_t values[STAT_COUNT];
 	bool received;
 };
 
 static int on_get_stats(uint8_t cmd, const struct nla_view *attrs, void *arg)
 {
 	struct stats_ctx *ctx = arg;
-	size_t i;
 
 	(void)cmd;
-	ctx->received = true;
-	for (i = 0; i < sizeof(stat_defs) / sizeof(stat_defs[0]); i++) {
-		int a = stat_defs[i].attr;
+	for (size_t i = 0; i < STAT_COUNT; i++) {
+		const struct nla_view *v = &attrs[stat_defs[i].attr];
 
-		if (attrs[a].present && attrs[a].len >= sizeof(uint64_t)) {
-			ctx->values[i] = read_u64(&attrs[a]);
-			ctx->present[i] = true;
-		}
+		if (!attr_has_len(v, sizeof(uint64_t)))
+			return EBADMSG;
+		ctx->values[i] = read_u64(v);
 	}
+	ctx->received = true;
 	return 0;
 }
 
@@ -874,8 +878,8 @@ static int cmd_get(struct genl_client *ctl, uint16_t fid, bool json,
 	}
 
 	if (single) {
-		if (list.count == 0 || (show_ports && !list.items[0].bits)) {
-			fprintf(stderr, "ERROR: GET_POLICY returned incomplete data\n");
+		if (list.count != 1) {
+			fprintf(stderr, "ERROR: GET_POLICY returned %zu policies\n", list.count);
 			free(list.items);
 			return 1;
 		}
@@ -908,7 +912,6 @@ static int cmd_stats(struct genl_client *ctl, uint16_t fid, bool json)
 {
 	struct stats_ctx ctx = { 0 };
 	int nl_err = 0;
-	bool first = true;
 
 	if (genl_request(ctl, fid, NLM_F_REQUEST, MAPE_CMD_GET_STATS,
 			 MAPE_SNAT_GENL_VERSION, NULL, 0,
@@ -918,23 +921,14 @@ static int cmd_stats(struct genl_client *ctl, uint16_t fid, bool json)
 		return 1;
 	}
 
-	if (json) {
-		putchar('{');
-		for (size_t i = 0; i < sizeof(stat_defs) / sizeof(stat_defs[0]); i++) {
-			if (!ctx.present[i])
-				continue;
-			if (!first)
-				putchar(',');
-			first = false;
-			printf("\"%s\":%" PRIu64, stat_defs[i].name, ctx.values[i]);
-		}
-		printf("}\n");
-	} else {
-		for (size_t i = 0; i < sizeof(stat_defs) / sizeof(stat_defs[0]); i++) {
-			if (ctx.present[i])
-				printf("%s=%" PRIu64 "\n", stat_defs[i].name, ctx.values[i]);
-		}
+	for (size_t i = 0; i < STAT_COUNT; i++) {
+		if (json)
+			printf("%s\"%s\":%" PRIu64, i ? "," : "{", stat_defs[i].name, ctx.values[i]);
+		else
+			printf("%s=%" PRIu64 "\n", stat_defs[i].name, ctx.values[i]);
 	}
+	if (json)
+		printf("}\n");
 	return 0;
 }
 

@@ -35,7 +35,10 @@ static ssize_t mock_recv(int fd, void *buf, size_t len, int flags);
 #undef recv
 #undef sendto
 
-enum scenario { CLEAN, CLEAN_EIM, DONE_EIO, INTR_ONCE, INTR_ALWAYS, TRUNCATED, MALFORMED };
+enum scenario {
+	CLEAN, CLEAN_EIM, NO_FLAGS, SHORT_BUDGET, DONE_EIO, INTR_ONCE, INTR_ALWAYS,
+	TRUNCATED, MALFORMED,
+};
 
 static enum scenario scenario;
 static uint32_t last_seq;
@@ -101,10 +104,17 @@ static ssize_t mock_recv(int fd, void *buf, size_t len, int flags)
 	assert(nla_put_string(&ab, MAPE_ATTR_IFNAME, "wan") == 0);
 	assert(nla_put_u32(&ab, MAPE_ATTR_PUBLIC_IP, htonl(0xc0000201)) == 0);
 	assert(nla_put_u32(&ab, MAPE_ATTR_PORT_COUNT, 2) == 0);
-	assert(nla_put_u32(&ab, MAPE_ATTR_BUDGET, 2) == 0);
+	if (scenario == SHORT_BUDGET) {
+		uint16_t budget = 2;
+
+		assert(nla_put(&ab, MAPE_ATTR_BUDGET, &budget, sizeof(budget)) == 0);
+	} else {
+		assert(nla_put_u32(&ab, MAPE_ATTR_BUDGET, 2) == 0);
+	}
 	assert(nla_put_u32(&ab, MAPE_ATTR_STRIDE, 1) == 0);
-	if (scenario == CLEAN_EIM)
-		assert(nla_put_u32(&ab, MAPE_ATTR_FLAGS, MAPE_POLICY_F_EIM_UDP) == 0);
+	if (scenario != NO_FLAGS)
+		assert(nla_put_u32(&ab, MAPE_ATTR_FLAGS,
+				   scenario == CLEAN_EIM ? MAPE_POLICY_F_EIM_UDP : 0) == 0);
 
 	n += put_msg((uint8_t *)buf + n, 0x20, NLM_F_MULTI | intr, pol, GENL_HDRLEN + ab.len);
 	n += put_msg((uint8_t *)buf + n, NLMSG_DONE, NLM_F_MULTI | intr,
@@ -174,11 +184,15 @@ int main(void)
 
 	assert(run_get(CLEAN, &printed, &eim_true, &eim_false) == 0 &&
 	       sends == 1 && printed == 1 && !eim_true && eim_false);
-	puts("PASS: clean dump without MAPE_ATTR_FLAGS defaults eim_udp to false");
+	puts("PASS: clean dump with zero MAPE_ATTR_FLAGS reports eim_udp false");
 
 	assert(run_get(CLEAN_EIM, &printed, &eim_true, &eim_false) == 0 &&
 	       sends == 1 && printed == 1 && eim_true && !eim_false);
-	puts("PASS: clean dump with MAPE_ATTR_FLAGS reports eim_udp true");
+	puts("PASS: clean dump with MAPE_POLICY_F_EIM_UDP reports eim_udp true");
+
+	assert(run_get(NO_FLAGS, &printed, NULL, NULL) != 0 && sends == 1 && printed == 0);
+	assert(run_get(SHORT_BUDGET, &printed, NULL, NULL) != 0 && sends == 1 && printed == 0);
+	puts("PASS: a policy with a missing or short attribute fails the dump, not skipped");
 
 	assert(run_get(DONE_EIO, &printed, NULL, NULL) != 0 && sends == 1 && printed == 0);
 	puts("PASS: NLMSG_DONE carrying -EIO fails the dump instead of printing it");
