@@ -153,16 +153,14 @@ model as an atomic conntrack allocator.
   (Linux 6.18 and patched 6.6/6.12 stable releases; earlier 6.6/6.12 point
   releases set `IPS_CONFIRMED` first and leave a narrow window whose worst case
   is a confirm-time clash drop). The module itself requires **Linux 6.2+** to
-  compile (`resv_start_op` needs 6.1+, `get_random_u32_below()` needs 6.2+).
-- **Control plane & teardown:** Both clients support compact dumps and an
-  admin-only `GET_POLICY_DETAIL` query. A dump resumes by list position, so a
-  policy change between batches sets `NLM_F_DUMP_INTR`; both clients then
-  discard the listing and retry up to five times. The latter returns metadata and an
-  8,192-byte bitmap from one RCU snapshot. Bit `p % 8` of byte `p / 8`
-  represents port `p`; bit zero is forbidden. SET accepts either the original
-  host-order u16 list or this bitmap. Clients use the bitmap only when the
-  list exceeds one Netlink attribute. Bitmap input expands in ascending order.
-  The device lookup and publication share a mutex with `NETDEV_UNREGISTER`.
+  compile (`get_random_u32_below()`).
+- **Control plane & teardown:** Port sets cross Generic Netlink only as an
+  8,192-byte bitmap: bit `p % 8` of byte `p / 8` represents port `p`, and bit
+  zero is forbidden. SET expands the bitmap in ascending order. Both clients
+  support compact dumps and an admin-only `GET_POLICY_DETAIL` query, which
+  returns metadata and the bitmap from one RCU snapshot. A dump resumes by list
+  position, so a policy change between batches sets `NLM_F_DUMP_INTR`; both
+  clients then discard the listing and retry up to five times. The device lookup and publication share a mutex with `NETDEV_UNREGISTER`.
   When the last ifindex policy disappears, a worker rechecks the policy count
   before removing the hook outside RTNL. The reaper retains live pending claims
   across policy reinstalls. Namespace teardown cancels the unhook worker,
@@ -224,8 +222,8 @@ network namespaces (`ns_lan` → `ns_router` → `ns_wan`):
   filling `{1250, 1252}` to one destination, a 3rd flow drops cleanly without
   leaking `1251` or falling through to nftables, while a 4th flow to another
   destination reuses `{1250, 1252}`.
-- **Control and search boundaries:** Both clients round-trip 32,765, 32,766
-  and 65,535 ports plus a sparse large set. With all 65 ports towards one
+- **Control and search boundaries:** Both clients round-trip a two-port set
+  left by a reservation, a sparse large set and all 65,535 ports. With all 65 ports towards one
   endpoint occupied, a search without a positive budget continues past
   probe 64 and reports exhaustion, whatever its random start. An explicit
   budget of 64 then causes the expected budget drop.

@@ -11,8 +11,6 @@ import struct
 import sys
 
 NETLINK_GENERIC = 16
-SOL_NETLINK = 270
-NETLINK_CAP_ACK = 10
 RECV_BUF = 131072
 NLM_F_REQUEST = 0x01
 NLM_F_MULTI = 0x02
@@ -35,36 +33,35 @@ MAPE_SNAT_GENL_VERSION = 1
 MAPE_CMD_SET_POLICY = 1
 MAPE_CMD_DEL_POLICY = 2
 MAPE_CMD_GET_POLICY = 3
-MAPE_CMD_GET_STATS = 4
-MAPE_CMD_GET_POLICY_DETAIL = 5
+MAPE_CMD_GET_POLICY_DETAIL = 4
+MAPE_CMD_GET_STATS = 5
 
 MAPE_ATTR_PAD = 1
 MAPE_ATTR_IFINDEX = 2
-MAPE_ATTR_PUBLIC_IP = 3
-MAPE_ATTR_PORTS = 4
-MAPE_ATTR_BUDGET = 5
-MAPE_ATTR_PORT_COUNT = 6
-MAPE_ATTR_STRIDE = 7
-MAPE_ATTR_STAT_SELECTED = 8
-MAPE_ATTR_STAT_PENDING_HITS = 9
-MAPE_ATTR_STAT_RECHECK_HITS = 10
-MAPE_ATTR_STAT_EXHAUSTED = 11
-MAPE_ATTR_STAT_BUDGET_MISS = 12
-MAPE_ATTR_STAT_CLAIM_OVERFLOW = 13
-MAPE_ATTR_STAT_CLAIMS_REAPED = 14
-MAPE_ATTR_STAT_NAT_FAIL = 15
-MAPE_ATTR_STAT_ICMP_MAPPED = 16
-MAPE_ATTR_STAT_ACTIVE_CLAIMS = 17
-MAPE_ATTR_IFNAME = 18
-MAPE_ATTR_STAT_EXTENDED = 19
-MAPE_ATTR_STAT_HOOK_REGISTERED = 20
-MAPE_ATTR_PORT_BITMAP = 21
-MAPE_ATTR_FLAGS = 22
-MAPE_ATTR_STAT_EIM_HITS = 23
-MAPE_ATTR_STAT_EIM_MISSES = 24
-MAPE_ATTR_STAT_EIM_CONFLICTS = 25
-MAPE_ATTR_STAT_EIM_ACTIVE = 26
-MAPE_ATTR_STAT_EIM_EVICTIONS = 27
+MAPE_ATTR_IFNAME = 3
+MAPE_ATTR_PUBLIC_IP = 4
+MAPE_ATTR_PORT_BITMAP = 5
+MAPE_ATTR_BUDGET = 6
+MAPE_ATTR_FLAGS = 7
+MAPE_ATTR_PORT_COUNT = 8
+MAPE_ATTR_STRIDE = 9
+MAPE_ATTR_STAT_SELECTED = 10
+MAPE_ATTR_STAT_PENDING_HITS = 11
+MAPE_ATTR_STAT_RECHECK_HITS = 12
+MAPE_ATTR_STAT_EXHAUSTED = 13
+MAPE_ATTR_STAT_BUDGET_MISS = 14
+MAPE_ATTR_STAT_CLAIM_OVERFLOW = 15
+MAPE_ATTR_STAT_CLAIMS_REAPED = 16
+MAPE_ATTR_STAT_NAT_FAIL = 17
+MAPE_ATTR_STAT_ICMP_MAPPED = 18
+MAPE_ATTR_STAT_ACTIVE_CLAIMS = 19
+MAPE_ATTR_STAT_EXTENDED = 20
+MAPE_ATTR_STAT_HOOK_REGISTERED = 21
+MAPE_ATTR_STAT_EIM_HITS = 22
+MAPE_ATTR_STAT_EIM_MISSES = 23
+MAPE_ATTR_STAT_EIM_CONFLICTS = 24
+MAPE_ATTR_STAT_EIM_ACTIVE = 25
+MAPE_ATTR_STAT_EIM_EVICTIONS = 26
 MAPE_SNAT_BITMAP_BYTES = 8192
 MAPE_POLICY_F_EIM_UDP = 1 << 0
 
@@ -117,12 +114,6 @@ class GenlClient:
         self.sock.bind((0, 0))
         self.pid = self.sock.getsockname()[0]
         self.seq = 0
-        # Without this an error ACK echoes the whole request, which can exceed
-        # the receive buffer for a large port list. request() still detects that.
-        try:
-            self.sock.setsockopt(SOL_NETLINK, NETLINK_CAP_ACK, 1)
-        except OSError:
-            pass
 
     def close(self) -> None:
         self.sock.close()
@@ -213,7 +204,7 @@ class GenlClient:
         return struct.unpack("=H", replies[0][1][CTRL_ATTR_FAMILY_ID])[0]
 
 
-def expand_port_tokens(spec: str) -> list[int]:
+def expand_port_tokens(spec: str) -> set[int]:
     ports: set[int] = set()
     for raw in spec.replace(",", " ").split():
         match = re.fullmatch(r"([0-9]{1,5})(?:[-:]([0-9]{1,5}))?", raw)
@@ -224,7 +215,7 @@ def expand_port_tokens(spec: str) -> list[int]:
         if lo < 1 or hi > 65535 or lo > hi:
             raise ValueError(f"invalid port range: {raw}")
         ports.update(range(lo, hi + 1))
-    return sorted(ports)
+    return ports
 
 
 def port_ranges(bits: bytes) -> str:
@@ -242,13 +233,13 @@ def port_ranges(bits: bytes) -> str:
     return ",".join(ranges)
 
 
-def decode_policy(attrs: dict[int, bytes]) -> dict[str, object] | None:
-    """Decode one policy reply, or return None if it lacks a field (as the C client)."""
-    u32_fields = (MAPE_ATTR_PORT_COUNT, MAPE_ATTR_BUDGET, MAPE_ATTR_STRIDE)
-    if (len(attrs.get(MAPE_ATTR_PUBLIC_IP, b"")) != 4 or
-            any(len(attrs.get(a, b"")) != 4 for a in u32_fields) or
+def decode_policy(attrs: dict[int, bytes]) -> dict[str, object]:
+    """Decode one policy reply. Module and client ship together: a missing field is an error."""
+    u32_fields = (MAPE_ATTR_PUBLIC_IP, MAPE_ATTR_PORT_COUNT, MAPE_ATTR_BUDGET,
+                  MAPE_ATTR_STRIDE, MAPE_ATTR_FLAGS)
+    if (any(len(attrs.get(a, b"")) != 4 for a in u32_fields) or
             (MAPE_ATTR_IFNAME not in attrs and len(attrs.get(MAPE_ATTR_IFINDEX, b"")) != 4)):
-        return None
+        raise ValueError("malformed policy reply")
     out: dict[str, object] = {}
     if MAPE_ATTR_IFNAME in attrs:
         out["ifname"] = attrs[MAPE_ATTR_IFNAME].rstrip(b"\x00").decode("utf-8", errors="replace")
@@ -264,10 +255,14 @@ def decode_policy(attrs: dict[int, bytes]) -> dict[str, object] | None:
     out["port_count"] = struct.unpack("=I", attrs[MAPE_ATTR_PORT_COUNT])[0]
     out["budget"] = struct.unpack("=I", attrs[MAPE_ATTR_BUDGET])[0]
     out["stride"] = struct.unpack("=I", attrs[MAPE_ATTR_STRIDE])[0]
-    raw_flags = attrs.get(MAPE_ATTR_FLAGS)
-    flags = struct.unpack_from("=I", raw_flags, 0)[0] if raw_flags and len(raw_flags) >= 4 else 0
+    flags = struct.unpack("=I", attrs[MAPE_ATTR_FLAGS])[0]
     out["eim_udp"] = bool(flags & MAPE_POLICY_F_EIM_UDP)
     return out
+
+
+def to_json(value: object) -> str:
+    """Compact JSON with the C client's layout (no spaces after separators)."""
+    return json.dumps(value, separators=(",", ":"))
 
 
 def format_policy_text(item: dict[str, object]) -> str:
@@ -349,20 +344,15 @@ def main() -> int:
             public_ip = socket.inet_pton(socket.AF_INET, args.ip)
             if not any(public_ip):
                 raise ValueError(f"invalid public IPv4 address '{args.ip}'")
-            allowed = expand_port_tokens(args.ports)
-            blocked = set(expand_port_tokens(args.reserve)) if args.reserve.strip() else set()
-            ports = [p for p in allowed if p not in blocked]
+            ports = expand_port_tokens(args.ports) - expand_port_tokens(args.reserve)
             if not ports:
                 print("ERROR: no usable ports left after reservations", file=sys.stderr)
                 return 1
-            attrs = [*sel_attrs, (MAPE_ATTR_PUBLIC_IP, public_ip)]
-            if 4 + 2 * len(ports) > 0xffff:
-                bits = bytearray(MAPE_SNAT_BITMAP_BYTES)
-                for port in ports:
-                    bits[port >> 3] |= 1 << (port & 7)
-                attrs.append((MAPE_ATTR_PORT_BITMAP, bytes(bits)))
-            else:
-                attrs.append((MAPE_ATTR_PORTS, struct.pack(f"={len(ports)}H", *ports)))
+            bits = bytearray(MAPE_SNAT_BITMAP_BYTES)
+            for port in ports:
+                bits[port >> 3] |= 1 << (port & 7)
+            attrs = [*sel_attrs, (MAPE_ATTR_PUBLIC_IP, public_ip),
+                     (MAPE_ATTR_PORT_BITMAP, bytes(bits))]
             if args.budget > 0:
                 attrs.append((MAPE_ATTR_BUDGET, struct.pack("=I", args.budget)))
             flags = MAPE_POLICY_F_EIM_UDP if args.eim else 0
@@ -373,7 +363,7 @@ def main() -> int:
             res = {"ok": True, **sel_meta,
                    "public_ip": args.ip, "port_count": len(ports),
                    "eim_udp": bool(flags)}
-            print(json.dumps(res) if args.json else
+            print(to_json(res) if args.json else
                   f"set {sel_label} ip={args.ip} ports={len(ports)}" +
                   (" eim=udp" if flags else ""))
             return 0
@@ -383,7 +373,7 @@ def main() -> int:
             ctl.request(fid, NLM_F_REQUEST | NLM_F_ACK, MAPE_CMD_DEL_POLICY,
                         MAPE_SNAT_GENL_VERSION, sel_attrs)
             res = {"ok": True, **sel_meta}
-            print(json.dumps(res) if args.json else f"deleted {sel_label}")
+            print(to_json(res) if args.json else f"deleted {sel_label}")
             return 0
 
         if args.cmd == "get":
@@ -391,19 +381,19 @@ def main() -> int:
                 sel_attrs, _, _ = pack_selector(args)
                 cmd = MAPE_CMD_GET_POLICY_DETAIL if args.show_ports else MAPE_CMD_GET_POLICY
                 replies = ctl.request(fid, NLM_F_REQUEST, cmd, MAPE_SNAT_GENL_VERSION, sel_attrs)
-                item = decode_policy(replies[0][1]) if replies else None
-                if item is None:
-                    raise RuntimeError("GET_POLICY returned incomplete data")
+                if len(replies) != 1:
+                    raise RuntimeError(f"GET_POLICY returned {len(replies)} policies")
+                item = decode_policy(replies[0][1])
                 if args.show_ports:
                     item["port_ranges"] = port_ranges(replies[0][1].get(MAPE_ATTR_PORT_BITMAP, b""))
-                print(json.dumps(item) if args.json else format_policy_text(item))
+                print(to_json(item) if args.json else format_policy_text(item))
                 if args.show_ports and not args.json:
                     print(f"port_ranges={item['port_ranges']}")
             else:
                 replies = ctl.dump(fid, MAPE_CMD_GET_POLICY, MAPE_SNAT_GENL_VERSION, [])
-                items = [item for _, a in replies if (item := decode_policy(a)) is not None]
+                items = [decode_policy(a) for _, a in replies]
                 if args.json:
-                    print(json.dumps(items))
+                    print(to_json(items))
                 elif not items:
                     print("(no policies)")
                 else:
@@ -414,16 +404,14 @@ def main() -> int:
         if args.cmd == "stats":
             replies = ctl.request(fid, NLM_F_REQUEST, MAPE_CMD_GET_STATS,
                                   MAPE_SNAT_GENL_VERSION, [])
-            if not replies:
+            if len(replies) != 1:
                 raise RuntimeError("GET_STATS returned no data")
             attrs = replies[0][1]
-            stats = {
-                name: struct.unpack_from("=Q", attrs[attr])[0]
-                for attr, name in STAT_NAMES.items()
-                if len(attrs.get(attr, b"")) >= 8
-            }
+            if any(len(attrs.get(attr, b"")) != 8 for attr in STAT_NAMES):
+                raise ValueError("malformed stats reply")
+            stats = {name: struct.unpack("=Q", attrs[attr])[0] for attr, name in STAT_NAMES.items()}
             if args.json:
-                print(json.dumps(stats))
+                print(to_json(stats))
             else:
                 for k, v in stats.items():
                     print(f"{k}={v}")

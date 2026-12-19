@@ -1,8 +1,8 @@
 name: KVM module tests
 
 # Loads mape_snat.ko in a disposable LOCKDEP/PROVE_RCU VM kernel (make vm-test)
-# and runs luci-app-jp-ipoe's live nft <-> kmod backend switch with
-# REQUIRE_EIM=1. luci-app-jp-ipoe calls this workflow for its own changes.
+# and runs luci-app-jp-ipoe's live nft <-> kmod backend switch, including the
+# UDP EIM toggle. luci-app-jp-ipoe calls this workflow for its own changes.
 
 on:
   push:

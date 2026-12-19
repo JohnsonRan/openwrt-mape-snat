@@ -27,8 +27,8 @@ enum mape_snat_cmd {
 	MAPE_CMD_SET_POLICY,
 	MAPE_CMD_DEL_POLICY,
 	MAPE_CMD_GET_POLICY,
-	MAPE_CMD_GET_STATS,
 	MAPE_CMD_GET_POLICY_DETAIL,
+	MAPE_CMD_GET_STATS,
 	__MAPE_CMD_MAX,
 };
 
@@ -37,32 +37,34 @@ enum mape_snat_cmd {
 enum mape_snat_attr {
 	MAPE_ATTR_UNSPEC,
 	MAPE_ATTR_PAD,
+	/* Policy selector: exactly one of these. */
 	MAPE_ATTR_IFINDEX,		/* u32: netdevice ifindex */
-	MAPE_ATTR_PUBLIC_IP,		/* u32 (__be32): public IPv4 address */
-	MAPE_ATTR_PORTS,		/* binary: host-order u16 array */
-	MAPE_ATTR_BUDGET,		/* u32: max candidate probes per flow */
-	MAPE_ATTR_PORT_COUNT,		/* u32: number of active ports */
-	MAPE_ATTR_STRIDE,		/* u32: coprime dispersed stride */
-	MAPE_ATTR_STAT_SELECTED,	/* u64: successful NAT mappings */
-	MAPE_ATTR_STAT_PENDING_HITS,	/* u64: skipped pending claims */
-	MAPE_ATTR_STAT_RECHECK_HITS,	/* u64: skipped post-claim races */
-	MAPE_ATTR_STAT_EXHAUSTED,	/* u64: full port set exhausted */
-	MAPE_ATTR_STAT_BUDGET_MISS,	/* u64: probe budget exhausted */
-	MAPE_ATTR_STAT_CLAIM_OVERFLOW,	/* u64: candidate skipped: bucket full */
-	MAPE_ATTR_STAT_CLAIMS_REAPED,	/* u64: background/stale reaps */
-	MAPE_ATTR_STAT_NAT_FAIL,	/* u64: nf_nat_setup_info failures */
-	MAPE_ATTR_STAT_ICMP_MAPPED,	/* u64: mapped ICMP packets */
-	MAPE_ATTR_STAT_ACTIVE_CLAIMS,	/* u64: live entries in claim table */
 	MAPE_ATTR_IFNAME,		/* nul-terminated string: netdevice name */
-	MAPE_ATTR_STAT_EXTENDED,	/* u64: searches continued after fast probes */
-	MAPE_ATTR_STAT_HOOK_REGISTERED,	/* u64: NAT hook currently registered */
+	/* Policy. */
+	MAPE_ATTR_PUBLIC_IP,		/* u32 (__be32): public IPv4 address */
 	MAPE_ATTR_PORT_BITMAP,		/* 8192 bytes; bit 0 must be clear */
+	MAPE_ATTR_BUDGET,		/* u32: max candidate probes per flow */
 	MAPE_ATTR_FLAGS,		/* u32: policy feature bitmask (MAPE_POLICY_F_*) */
-	MAPE_ATTR_STAT_EIM_HITS,	/* u64: UDP flows mapped via cached EIM port */
-	MAPE_ATTR_STAT_EIM_MISSES,	/* u64: UDP flows without a reusable EIM port */
-	MAPE_ATTR_STAT_EIM_CONFLICTS,	/* u64: cached EIM port busy for this 5-tuple */
-	MAPE_ATTR_STAT_EIM_ACTIVE,	/* u64: live entries in EIM table */
-	MAPE_ATTR_STAT_EIM_EVICTIONS,	/* u64: EIM slots evicted on bucket full */
+	MAPE_ATTR_PORT_COUNT,		/* u32, reply: number of active ports */
+	MAPE_ATTR_STRIDE,		/* u32, reply: coprime dispersed stride */
+	/* Statistics (u64, reply). */
+	MAPE_ATTR_STAT_SELECTED,	/* successful NAT mappings */
+	MAPE_ATTR_STAT_PENDING_HITS,	/* skipped pending claims */
+	MAPE_ATTR_STAT_RECHECK_HITS,	/* skipped post-claim races */
+	MAPE_ATTR_STAT_EXHAUSTED,	/* full port set exhausted */
+	MAPE_ATTR_STAT_BUDGET_MISS,	/* probe budget exhausted */
+	MAPE_ATTR_STAT_CLAIM_OVERFLOW,	/* candidate skipped: bucket full */
+	MAPE_ATTR_STAT_CLAIMS_REAPED,	/* background/stale reaps */
+	MAPE_ATTR_STAT_NAT_FAIL,	/* nf_nat_setup_info failures */
+	MAPE_ATTR_STAT_ICMP_MAPPED,	/* mapped ICMP packets */
+	MAPE_ATTR_STAT_ACTIVE_CLAIMS,	/* live entries in claim table */
+	MAPE_ATTR_STAT_EXTENDED,	/* searches continued after fast probes */
+	MAPE_ATTR_STAT_HOOK_REGISTERED,	/* NAT hook currently registered */
+	MAPE_ATTR_STAT_EIM_HITS,	/* UDP flows mapped via cached EIM port */
+	MAPE_ATTR_STAT_EIM_MISSES,	/* UDP flows without a reusable EIM port */
+	MAPE_ATTR_STAT_EIM_CONFLICTS,	/* cached EIM port busy for this 5-tuple */
+	MAPE_ATTR_STAT_EIM_ACTIVE,	/* live entries in EIM table */
+	MAPE_ATTR_STAT_EIM_EVICTIONS,	/* EIM slots evicted on bucket full */
 	__MAPE_ATTR_MAX,
 };
 

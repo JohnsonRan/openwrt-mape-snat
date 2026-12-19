@@ -28,7 +28,7 @@ below have been tested in the VM, not on that router. See
 | `sudo make netns` | Python 3, util-linux, iproute2, nftables, namespace privileges | Stock Linux SNAT conflict, control and destination reuse, entirely on loopback in a fresh namespace |
 | `sudo make kmod-netns` | Same + loaded `mape_snat.ko` (skips cleanly if absent) | 3-netns live data-plane suite (`tools/mape-snat-ctl.py`), TCP/UDP/ICMP, hot update and teardown |
 | `sh tools/build-vm-kernel.sh` | `virtme-ng`, curl, kernel build dependencies | Build the Linux 6.18.67 VM kernel (`virtme-ng` defaults + `tools/vm-kernel.config`) that `make vm-test` boots |
-| `make vm-test` | `virtme-ng`, QEMU/KVM and built Linux 6.18.67 VM kernel | Disposable 4-vCPU KVM run loading `mape_probe.ko` / `mape_snat.ko`, running `kmod_netns.py` twice + `dmesg` check; with `JP_IPOE_DIR=<luci-app-jp-ipoe checkout>`, also its live nft ↔ kmod backend switch with `REQUIRE_EIM=1`. CI runs this in `.github/workflows/vm-test.yml` |
+| `make vm-test` | `virtme-ng`, QEMU/KVM and built Linux 6.18.67 VM kernel | Disposable 4-vCPU KVM run loading `mape_probe.ko` / `mape_snat.ko`, running `kmod_netns.py` twice + `dmesg` check; with `JP_IPOE_DIR=<luci-app-jp-ipoe checkout>`, also its live nft ↔ kmod backend switch, including the UDP EIM toggle. CI runs this in `.github/workflows/vm-test.yml` |
 | `make probe` | Matching kernel build tree, toolchain, nm | Compile and modpost-verify `mape_probe.ko` and `mape_snat.ko`; no insertion |
 | `make clean` | make | Remove local build outputs |
 
@@ -49,8 +49,9 @@ mape-snat-ctl stats
 
 Use the selector that installed the policy (`--iface` for an ifindex key).
 The privileged single-policy query adds `port_ranges`, the actual set after
-reservations, in a format accepted by `--ports`. Dumps remain compact. Upgrade
-both the module and CLI for this query, `--eim`, and sets larger than 32,765 ports.
+reservations, in a format accepted by `--ports`. Dumps remain compact. The
+module and both clients share one Generic Netlink ABI with no compatibility
+layer; build and install them from the same source.
 
 Passing `--eim` to `set` enables soft UDP endpoint-independent mapping
 (`eim_udp: true`): outbound UDP flows from the same `(orig_zone, src_ip, src_port)`
@@ -76,7 +77,7 @@ is removed.
 
 ## Scope
 
-- The kernel module consumes a prevalidated, immutable vector of allowed ports
+- The kernel module consumes a prevalidated, immutable bitmap of allowed ports
   over Generic Netlink (`mape_snat` family, managed via `tools/mape-snat-ctl.c`
   or `tools/mape-snat-ctl.py`). Port set calculation, forwarding reservations
   and netifd/fw4 integration remain external (handled by `luci-app-jp-ipoe`).
@@ -86,13 +87,12 @@ is removed.
 - `mape_snat.ko` handles IPv4 TCP, UDP and ID-bearing ICMP requests on
   configured egress policies; non-MAP-E interfaces pass through untouched for
   existing `fw4` NAT.
-- Kernel requirement: **Linux 6.2+** to compile (`resv_start_op` requires 6.1+,
-  `get_random_u32_below()` requires 6.2+; OpenWrt 23.05 / Linux 5.15 is not
-  supported). The confirm-vs-retire recheck also assumes conntrack hashes the
-  tuple before setting `IPS_CONFIRMED` (present in Linux 6.18 and current
-  6.6/6.12 stable kernels such as OpenWrt 24.10+ / SNAPSHOT; older 6.6/6.12
-  point releases leave a narrow race window whose worst case is a confirm-time
-  clash drop).
+- Kernel requirement: **Linux 6.2+** to compile (`get_random_u32_below()`;
+  OpenWrt 23.05 / Linux 5.15 is not supported). The confirm-vs-retire recheck
+  also assumes conntrack hashes the tuple before setting `IPS_CONFIRMED`
+  (present in Linux 6.18 and current 6.6/6.12 stable kernels such as OpenWrt
+  24.10+ / SNAPSHOT; older 6.6/6.12 point releases leave a narrow race window
+  whose worst case is a confirm-time clash drop).
 - No performance claim: userspace simulation counts are not throughput, CPU or packet loss.
 
 License: GPL-2.0-only.
