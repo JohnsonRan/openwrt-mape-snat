@@ -39,7 +39,7 @@
 #include "selector.h"
 
 #if LINUX_VERSION_CODE < KERNEL_VERSION(6, 2, 0)
-#error "mape_snat requires Linux 6.2 or newer (genl resv_start_op and get_random_u32_below)"
+#error "mape_snat requires Linux 6.2 or newer (get_random_u32_below)"
 #endif
 
 #define MAPE_CLAIM_BUCKETS		128
@@ -1154,35 +1154,15 @@ static unsigned int mape_snat_hook(void *priv, struct sk_buff *skb,
 	return NF_ACCEPT;
 }
 
+/* Requests only; strict validation rejects reply-only attributes as NLA_UNSPEC. */
 static const struct nla_policy mape_snat_policy[MAPE_ATTR_MAX + 1] = {
-	[MAPE_ATTR_UNSPEC]		= { .strict_start_type = MAPE_ATTR_PAD },
-	[MAPE_ATTR_PAD]			= { .type = NLA_REJECT },
 	[MAPE_ATTR_IFINDEX]		= { .type = NLA_U32 },
+	[MAPE_ATTR_IFNAME]		= { .type = NLA_NUL_STRING, .len = IFNAMSIZ - 1 },
 	[MAPE_ATTR_PUBLIC_IP]		= { .type = NLA_U32 },
 	[MAPE_ATTR_PORTS]		= NLA_POLICY_MIN_LEN(sizeof(u16)),
 	[MAPE_ATTR_PORT_BITMAP]		= NLA_POLICY_EXACT_LEN(MAPE_SNAT_BITMAP_BYTES),
 	[MAPE_ATTR_BUDGET]		= { .type = NLA_U32 },
-	[MAPE_ATTR_PORT_COUNT]		= { .type = NLA_U32 },
-	[MAPE_ATTR_STRIDE]		= { .type = NLA_U32 },
-	[MAPE_ATTR_STAT_SELECTED]	= { .type = NLA_U64 },
-	[MAPE_ATTR_STAT_PENDING_HITS]	= { .type = NLA_U64 },
-	[MAPE_ATTR_STAT_RECHECK_HITS]	= { .type = NLA_U64 },
-	[MAPE_ATTR_STAT_EXHAUSTED]	= { .type = NLA_U64 },
-	[MAPE_ATTR_STAT_BUDGET_MISS]	= { .type = NLA_U64 },
-	[MAPE_ATTR_STAT_CLAIM_OVERFLOW]	= { .type = NLA_U64 },
-	[MAPE_ATTR_STAT_CLAIMS_REAPED]	= { .type = NLA_U64 },
-	[MAPE_ATTR_STAT_NAT_FAIL]	= { .type = NLA_U64 },
-	[MAPE_ATTR_STAT_ICMP_MAPPED]	= { .type = NLA_U64 },
-	[MAPE_ATTR_STAT_ACTIVE_CLAIMS]	= { .type = NLA_U64 },
-	[MAPE_ATTR_IFNAME]		= { .type = NLA_NUL_STRING, .len = IFNAMSIZ - 1 },
-	[MAPE_ATTR_STAT_EXTENDED]	= { .type = NLA_U64 },
-	[MAPE_ATTR_STAT_HOOK_REGISTERED]	= { .type = NLA_U64 },
 	[MAPE_ATTR_FLAGS]		= { .type = NLA_U32 },
-	[MAPE_ATTR_STAT_EIM_HITS]	= { .type = NLA_U64 },
-	[MAPE_ATTR_STAT_EIM_MISSES]	= { .type = NLA_U64 },
-	[MAPE_ATTR_STAT_EIM_CONFLICTS]	= { .type = NLA_U64 },
-	[MAPE_ATTR_STAT_EIM_ACTIVE]	= { .type = NLA_U64 },
-	[MAPE_ATTR_STAT_EIM_EVICTIONS]	= { .type = NLA_U64 },
 };
 
 static int mape_ensure_hook_locked(struct net *net, struct mape_net *mnet)
@@ -1673,7 +1653,6 @@ static struct genl_family mape_snat_family __ro_after_init = {
 	.module		= THIS_MODULE,
 	.small_ops	= mape_snat_ops,
 	.n_small_ops	= ARRAY_SIZE(mape_snat_ops),
-	.resv_start_op	= MAPE_CMD_MAX + 1,
 };
 
 static int mape_netdev_event(struct notifier_block *nb, unsigned long event,

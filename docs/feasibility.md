@@ -153,7 +153,7 @@ model as an atomic conntrack allocator.
   (Linux 6.18 and patched 6.6/6.12 stable releases; earlier 6.6/6.12 point
   releases set `IPS_CONFIRMED` first and leave a narrow window whose worst case
   is a confirm-time clash drop). The module itself requires **Linux 6.2+** to
-  compile (`resv_start_op` needs 6.1+, `get_random_u32_below()` needs 6.2+).
+  compile (`get_random_u32_below()`).
 - **Control plane & teardown:** Both clients support compact dumps and an
   admin-only `GET_POLICY_DETAIL` query. A dump resumes by list position, so a
   policy change between batches sets `NLM_F_DUMP_INTR`; both clients then
