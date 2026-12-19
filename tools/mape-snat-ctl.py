@@ -260,6 +260,11 @@ def decode_policy(attrs: dict[int, bytes]) -> dict[str, object]:
     return out
 
 
+def to_json(value: object) -> str:
+    """Compact JSON with the C client's layout (no spaces after separators)."""
+    return json.dumps(value, separators=(",", ":"))
+
+
 def format_policy_text(item: dict[str, object]) -> str:
     eim_str = "udp" if item.get("eim_udp") else "off"
     if "ifname" in item:
@@ -358,7 +363,7 @@ def main() -> int:
             res = {"ok": True, **sel_meta,
                    "public_ip": args.ip, "port_count": len(ports),
                    "eim_udp": bool(flags)}
-            print(json.dumps(res) if args.json else
+            print(to_json(res) if args.json else
                   f"set {sel_label} ip={args.ip} ports={len(ports)}" +
                   (" eim=udp" if flags else ""))
             return 0
@@ -368,7 +373,7 @@ def main() -> int:
             ctl.request(fid, NLM_F_REQUEST | NLM_F_ACK, MAPE_CMD_DEL_POLICY,
                         MAPE_SNAT_GENL_VERSION, sel_attrs)
             res = {"ok": True, **sel_meta}
-            print(json.dumps(res) if args.json else f"deleted {sel_label}")
+            print(to_json(res) if args.json else f"deleted {sel_label}")
             return 0
 
         if args.cmd == "get":
@@ -381,14 +386,14 @@ def main() -> int:
                 item = decode_policy(replies[0][1])
                 if args.show_ports:
                     item["port_ranges"] = port_ranges(replies[0][1].get(MAPE_ATTR_PORT_BITMAP, b""))
-                print(json.dumps(item) if args.json else format_policy_text(item))
+                print(to_json(item) if args.json else format_policy_text(item))
                 if args.show_ports and not args.json:
                     print(f"port_ranges={item['port_ranges']}")
             else:
                 replies = ctl.dump(fid, MAPE_CMD_GET_POLICY, MAPE_SNAT_GENL_VERSION, [])
                 items = [decode_policy(a) for _, a in replies]
                 if args.json:
-                    print(json.dumps(items))
+                    print(to_json(items))
                 elif not items:
                     print("(no policies)")
                 else:
@@ -406,7 +411,7 @@ def main() -> int:
                 raise ValueError("malformed stats reply")
             stats = {name: struct.unpack("=Q", attrs[attr])[0] for attr, name in STAT_NAMES.items()}
             if args.json:
-                print(json.dumps(stats))
+                print(to_json(stats))
             else:
                 for k, v in stats.items():
                     print(f"{k}={v}")
