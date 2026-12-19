@@ -11,8 +11,6 @@ import struct
 import sys
 
 NETLINK_GENERIC = 16
-SOL_NETLINK = 270
-NETLINK_CAP_ACK = 10
 RECV_BUF = 131072
 NLM_F_REQUEST = 0x01
 NLM_F_MULTI = 0x02
@@ -116,12 +114,6 @@ class GenlClient:
         self.sock.bind((0, 0))
         self.pid = self.sock.getsockname()[0]
         self.seq = 0
-        # Without this an error ACK echoes the whole request, which can exceed
-        # the receive buffer for a large port list. request() still detects that.
-        try:
-            self.sock.setsockopt(SOL_NETLINK, NETLINK_CAP_ACK, 1)
-        except OSError:
-            pass
 
     def close(self) -> None:
         self.sock.close()

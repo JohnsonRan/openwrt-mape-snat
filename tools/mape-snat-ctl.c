@@ -31,14 +31,6 @@
 #define NLM_F_DUMP_INTR 0x10
 #endif
 
-#ifndef SOL_NETLINK
-#define SOL_NETLINK 270
-#endif
-
-#ifndef NETLINK_CAP_ACK
-#define NETLINK_CAP_ACK 10
-#endif
-
 #define CTL_BUF_CAP 131072U
 #define DUMP_RETRIES 5
 #define MAX_POLICY_ATTRS (MAPE_ATTR_MAX + 1)
@@ -209,7 +201,6 @@ static int genl_open(struct genl_client *c)
 {
 	struct sockaddr_nl addr;
 	socklen_t alen = sizeof(addr);
-	int one = 1;
 
 	memset(c, 0, sizeof(*c));
 	c->tx = malloc(CTL_BUF_CAP);
@@ -243,10 +234,6 @@ static int genl_open(struct genl_client *c)
 	}
 	if (getsockname(c->fd, (struct sockaddr *)&addr, &alen) == 0)
 		c->pid = addr.nl_pid;
-	/* Without this an error ACK echoes the whole request, which can exceed
-	 * the receive buffer for a large port list. recv() still detects that.
-	 */
-	(void)setsockopt(c->fd, SOL_NETLINK, NETLINK_CAP_ACK, &one, sizeof(one));
 	return 0;
 }
 

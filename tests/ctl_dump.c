@@ -167,24 +167,10 @@ static int run_get(enum scenario s, int *printed, bool *saw_eim_true, bool *saw_
 	return rc;
 }
 
-static void cap_ack(void)
-{
-	struct genl_client c;
-	int on = 0;
-	socklen_t len = sizeof(on);
-
-	assert(genl_open(&c) == 0);
-	assert(getsockopt(c.fd, SOL_NETLINK, NETLINK_CAP_ACK, &on, &len) == 0 && on == 1);
-	genl_close(&c);
-	puts("PASS: client asks for error ACKs without the echoed request");
-}
-
 int main(void)
 {
 	int printed;
 	bool eim_true = false, eim_false = false;
-
-	cap_ack();
 
 	assert(run_get(CLEAN, &printed, &eim_true, &eim_false) == 0 &&
 	       sends == 1 && printed == 1 && !eim_true && eim_false);

@@ -134,13 +134,6 @@ def main():
             raise AssertionError(f"{scenario} reply was taken as success")
         print(f"PASS: {what} fails instead of waiting for the rest")
 
-    real = m.GenlClient()
-    try:
-        assert real.sock.getsockopt(m.SOL_NETLINK, m.NETLINK_CAP_ACK) == 1
-    finally:
-        real.close()
-    print("PASS: client asks for error ACKs without the echoed request")
-
 
 if __name__ == "__main__":
     main()
