@@ -5,7 +5,6 @@
 #include <arpa/inet.h>
 #include <errno.h>
 #include <inttypes.h>
-#include <limits.h>
 #include <linux/genetlink.h>
 #include <linux/netlink.h>
 #include <net/if.h>
@@ -18,18 +17,6 @@
 #include <unistd.h>
 
 #include "mape_snat_uapi.h"
-
-#ifndef IFNAMSIZ
-#define IFNAMSIZ 16
-#endif
-
-#ifndef NLA_TYPE_MASK
-#define NLA_TYPE_MASK ~((uint16_t)(NLA_F_NESTED | NLA_F_NET_BYTEORDER))
-#endif
-
-#ifndef NLM_F_DUMP_INTR
-#define NLM_F_DUMP_INTR 0x10
-#endif
 
 #define CTL_BUF_CAP 131072U
 #define DUMP_RETRIES 5
