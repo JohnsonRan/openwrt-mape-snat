@@ -412,10 +412,9 @@ table ip fw4_sim {
                 check(time.monotonic() < deadline, "idle NAT hook still registered")
                 time.sleep(0.02)
 
-        # Both Netlink encodings must round-trip the effective port set.
+        # The port bitmap must round-trip the set left after reservations.
         for spec, reserve, expected, count in (
-                ("1-32765", "", "1-32765", 32765),
-                ("1-32766", "", "1-32766", 32766),
+                ("1250-1252", "1251", "1250,1252", 2),
                 ("1-65535", "2-7,32768", "1,8-32767,32769-65535", 65528),
                 ("1-65535", "", "1-65535", 65535)):
             key = ("--ifname", "test-wide")
@@ -426,7 +425,7 @@ table ip fw4_sim {
             check(rc == 0, err)
             detail = json.loads(out)
             check(detail["port_ranges"] == expected and detail["port_count"] == count, detail)
-            check(detail["budget"] == 1024, detail)
+            check(detail["budget"] == min(count, 1024), detail)
         rc, out, err = run_ctl("ns_router", "get")
         check(rc == 0 and "port_ranges" not in json.loads(out)[0], (out, err))
         rc, _, err = run_ctl("ns_router", "del", "--ifname", "test-wide")
@@ -438,8 +437,7 @@ table ip fw4_sim {
             rc, _, err = run_ctl("ns_router", "set", "--ip", "192.0.2.1", "--ports", "1234", *bad)
             check(rc != 0 and "Traceback" not in err, (bad, err))
 
-        # A refused SET whose port list nearly fills one attribute must fail
-        # promptly: its error ACK used to overflow the client's receive buffer.
+        # SET without CAP_NET_ADMIN is refused with a clean error.
         refused = subprocess.run(
             ["ip", "netns", "exec", "ns_router", "setpriv", "--bounding-set=-net_admin",
              *ctl_argv("set", "--ifname", "refused", "--ip", "192.0.2.1",

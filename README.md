@@ -49,8 +49,9 @@ mape-snat-ctl stats
 
 Use the selector that installed the policy (`--iface` for an ifindex key).
 The privileged single-policy query adds `port_ranges`, the actual set after
-reservations, in a format accepted by `--ports`. Dumps remain compact. Upgrade
-both the module and CLI for this query, `--eim`, and sets larger than 32,765 ports.
+reservations, in a format accepted by `--ports`. Dumps remain compact. The
+module and both clients share one Generic Netlink ABI with no compatibility
+layer; build and install them from the same source.
 
 Passing `--eim` to `set` enables soft UDP endpoint-independent mapping
 (`eim_udp: true`): outbound UDP flows from the same `(orig_zone, src_ip, src_port)`
@@ -76,7 +77,7 @@ is removed.
 
 ## Scope
 
-- The kernel module consumes a prevalidated, immutable vector of allowed ports
+- The kernel module consumes a prevalidated, immutable bitmap of allowed ports
   over Generic Netlink (`mape_snat` family, managed via `tools/mape-snat-ctl.c`
   or `tools/mape-snat-ctl.py`). Port set calculation, forwarding reservations
   and netifd/fw4 integration remain external (handled by `luci-app-jp-ipoe`).

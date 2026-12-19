@@ -35,36 +35,35 @@ MAPE_SNAT_GENL_VERSION = 1
 MAPE_CMD_SET_POLICY = 1
 MAPE_CMD_DEL_POLICY = 2
 MAPE_CMD_GET_POLICY = 3
-MAPE_CMD_GET_STATS = 4
-MAPE_CMD_GET_POLICY_DETAIL = 5
+MAPE_CMD_GET_POLICY_DETAIL = 4
+MAPE_CMD_GET_STATS = 5
 
 MAPE_ATTR_PAD = 1
 MAPE_ATTR_IFINDEX = 2
-MAPE_ATTR_PUBLIC_IP = 3
-MAPE_ATTR_PORTS = 4
-MAPE_ATTR_BUDGET = 5
-MAPE_ATTR_PORT_COUNT = 6
-MAPE_ATTR_STRIDE = 7
-MAPE_ATTR_STAT_SELECTED = 8
-MAPE_ATTR_STAT_PENDING_HITS = 9
-MAPE_ATTR_STAT_RECHECK_HITS = 10
-MAPE_ATTR_STAT_EXHAUSTED = 11
-MAPE_ATTR_STAT_BUDGET_MISS = 12
-MAPE_ATTR_STAT_CLAIM_OVERFLOW = 13
-MAPE_ATTR_STAT_CLAIMS_REAPED = 14
-MAPE_ATTR_STAT_NAT_FAIL = 15
-MAPE_ATTR_STAT_ICMP_MAPPED = 16
-MAPE_ATTR_STAT_ACTIVE_CLAIMS = 17
-MAPE_ATTR_IFNAME = 18
-MAPE_ATTR_STAT_EXTENDED = 19
-MAPE_ATTR_STAT_HOOK_REGISTERED = 20
-MAPE_ATTR_PORT_BITMAP = 21
-MAPE_ATTR_FLAGS = 22
-MAPE_ATTR_STAT_EIM_HITS = 23
-MAPE_ATTR_STAT_EIM_MISSES = 24
-MAPE_ATTR_STAT_EIM_CONFLICTS = 25
-MAPE_ATTR_STAT_EIM_ACTIVE = 26
-MAPE_ATTR_STAT_EIM_EVICTIONS = 27
+MAPE_ATTR_IFNAME = 3
+MAPE_ATTR_PUBLIC_IP = 4
+MAPE_ATTR_PORT_BITMAP = 5
+MAPE_ATTR_BUDGET = 6
+MAPE_ATTR_FLAGS = 7
+MAPE_ATTR_PORT_COUNT = 8
+MAPE_ATTR_STRIDE = 9
+MAPE_ATTR_STAT_SELECTED = 10
+MAPE_ATTR_STAT_PENDING_HITS = 11
+MAPE_ATTR_STAT_RECHECK_HITS = 12
+MAPE_ATTR_STAT_EXHAUSTED = 13
+MAPE_ATTR_STAT_BUDGET_MISS = 14
+MAPE_ATTR_STAT_CLAIM_OVERFLOW = 15
+MAPE_ATTR_STAT_CLAIMS_REAPED = 16
+MAPE_ATTR_STAT_NAT_FAIL = 17
+MAPE_ATTR_STAT_ICMP_MAPPED = 18
+MAPE_ATTR_STAT_ACTIVE_CLAIMS = 19
+MAPE_ATTR_STAT_EXTENDED = 20
+MAPE_ATTR_STAT_HOOK_REGISTERED = 21
+MAPE_ATTR_STAT_EIM_HITS = 22
+MAPE_ATTR_STAT_EIM_MISSES = 23
+MAPE_ATTR_STAT_EIM_CONFLICTS = 24
+MAPE_ATTR_STAT_EIM_ACTIVE = 25
+MAPE_ATTR_STAT_EIM_EVICTIONS = 26
 MAPE_SNAT_BITMAP_BYTES = 8192
 MAPE_POLICY_F_EIM_UDP = 1 << 0
 
@@ -213,7 +212,7 @@ class GenlClient:
         return struct.unpack("=H", replies[0][1][CTRL_ATTR_FAMILY_ID])[0]
 
 
-def expand_port_tokens(spec: str) -> list[int]:
+def expand_port_tokens(spec: str) -> set[int]:
     ports: set[int] = set()
     for raw in spec.replace(",", " ").split():
         match = re.fullmatch(r"([0-9]{1,5})(?:[-:]([0-9]{1,5}))?", raw)
@@ -224,7 +223,7 @@ def expand_port_tokens(spec: str) -> list[int]:
         if lo < 1 or hi > 65535 or lo > hi:
             raise ValueError(f"invalid port range: {raw}")
         ports.update(range(lo, hi + 1))
-    return sorted(ports)
+    return ports
 
 
 def port_ranges(bits: bytes) -> str:
@@ -349,20 +348,15 @@ def main() -> int:
             public_ip = socket.inet_pton(socket.AF_INET, args.ip)
             if not any(public_ip):
                 raise ValueError(f"invalid public IPv4 address '{args.ip}'")
-            allowed = expand_port_tokens(args.ports)
-            blocked = set(expand_port_tokens(args.reserve)) if args.reserve.strip() else set()
-            ports = [p for p in allowed if p not in blocked]
+            ports = expand_port_tokens(args.ports) - expand_port_tokens(args.reserve)
             if not ports:
                 print("ERROR: no usable ports left after reservations", file=sys.stderr)
                 return 1
-            attrs = [*sel_attrs, (MAPE_ATTR_PUBLIC_IP, public_ip)]
-            if 4 + 2 * len(ports) > 0xffff:
-                bits = bytearray(MAPE_SNAT_BITMAP_BYTES)
-                for port in ports:
-                    bits[port >> 3] |= 1 << (port & 7)
-                attrs.append((MAPE_ATTR_PORT_BITMAP, bytes(bits)))
-            else:
-                attrs.append((MAPE_ATTR_PORTS, struct.pack(f"={len(ports)}H", *ports)))
+            bits = bytearray(MAPE_SNAT_BITMAP_BYTES)
+            for port in ports:
+                bits[port >> 3] |= 1 << (port & 7)
+            attrs = [*sel_attrs, (MAPE_ATTR_PUBLIC_IP, public_ip),
+                     (MAPE_ATTR_PORT_BITMAP, bytes(bits))]
             if args.budget > 0:
                 attrs.append((MAPE_ATTR_BUDGET, struct.pack("=I", args.budget)))
             flags = MAPE_POLICY_F_EIM_UDP if args.eim else 0

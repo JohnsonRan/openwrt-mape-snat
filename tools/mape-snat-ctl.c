@@ -478,7 +478,7 @@ static int parse_u16_decimal(const char *s, size_t len, uint16_t *out)
 	return 0;
 }
 
-static int mark_port_spec(const char *spec, uint8_t map[65536])
+static int mark_port_spec(const char *spec, uint8_t bits[MAPE_SNAT_BITMAP_BYTES])
 {
 	const char *p = spec;
 
@@ -527,7 +527,7 @@ static int mark_port_spec(const char *spec, uint8_t map[65536])
 		}
 
 		for (uint32_t port = lo; port <= hi; port++)
-			map[port] = 1;
+			mape_port_set(bits, port);
 	}
 	return 0;
 }
@@ -739,15 +739,14 @@ static int cmd_set(struct genl_client *ctl, uint16_t fid, bool json,
 		   const char *ports_spec, const char *reserve_spec,
 		   uint32_t budget, uint32_t flags)
 {
+	uint8_t ports[MAPE_SNAT_BITMAP_BYTES] = { 0 };
+	uint8_t reserved[MAPE_SNAT_BITMAP_BYTES] = { 0 };
+	uint8_t ab_buf[MAPE_SNAT_BITMAP_BYTES + 128];
+	struct nla_buf ab = { .data = ab_buf, .cap = sizeof(ab_buf), .len = 0 };
 	struct in_addr addr;
-	uint8_t *allowed = NULL;
-	uint8_t *blocked = NULL;
-	uint16_t *ports = NULL;
-	uint8_t *ab_buf = NULL;
-	size_t count = 0;
+	unsigned int count = 0;
 	uint32_t ifindex = 0;
 	int nl_err = 0;
-	int rc = 1;
 
 	if (!ip_str || !ports_spec) {
 		fprintf(stderr, "ERROR: set requires --ip and --ports\n");
@@ -757,54 +756,32 @@ static int cmd_set(struct genl_client *ctl, uint16_t fid, bool json,
 		fprintf(stderr, "ERROR: invalid public IPv4 address '%s'\n", ip_str);
 		return 1;
 	}
+	if (mark_port_spec(ports_spec, ports) != 0 ||
+	    (reserve_spec && mark_port_spec(reserve_spec, reserved) != 0))
+		return 1;
 
-	allowed = calloc(65536, 1);
-	blocked = calloc(65536, 1);
-	ports = malloc(65536 * sizeof(uint16_t));
-	ab_buf = malloc(CTL_BUF_CAP);
-	if (!allowed || !blocked || !ports || !ab_buf) {
-		fprintf(stderr, "ERROR: out of memory\n");
-		goto out;
-	}
-
-	if (mark_port_spec(ports_spec, allowed) != 0)
-		goto out;
-	if (reserve_spec && mark_port_spec(reserve_spec, blocked) != 0)
-		goto out;
-
-	for (uint32_t p = 1; p <= 65535; p++) {
-		if (allowed[p] && !blocked[p])
-			ports[count++] = (uint16_t)p;
+	for (size_t i = 0; i < sizeof(ports); i++) {
+		ports[i] &= (uint8_t)~reserved[i];
+		for (unsigned int b = ports[i]; b; b &= b - 1)
+			count++;
 	}
 	if (count == 0) {
 		fprintf(stderr, "ERROR: no usable ports left after reservations\n");
-		goto out;
+		return 1;
 	}
-	struct nla_buf ab = { .data = ab_buf, .cap = CTL_BUF_CAP - 128, .len = 0 };
-	if (pack_selector(&ab, iface, ifname, &ifindex) != 0 ||
-	    nla_put(&ab, MAPE_ATTR_PUBLIC_IP, &addr.s_addr, sizeof(addr.s_addr)) != 0)
-		goto out;
 
-	if (sizeof(struct nlattr) + count * sizeof(uint16_t) > UINT16_MAX) {
-		/* Reservations are already applied; reuse the scratch array. */
-		memset(blocked, 0, MAPE_SNAT_BITMAP_BYTES);
-		for (size_t i = 0; i < count; i++)
-			mape_port_set(blocked, ports[i]);
-		if (nla_put(&ab, MAPE_ATTR_PORT_BITMAP, blocked, MAPE_SNAT_BITMAP_BYTES) != 0)
-			goto out;
-	} else if (nla_put(&ab, MAPE_ATTR_PORTS, ports, count * sizeof(uint16_t)) != 0) {
-		goto out;
-	}
-	if (budget > 0 && nla_put_u32(&ab, MAPE_ATTR_BUDGET, budget) != 0)
-		goto out;
-	if (flags && nla_put_u32(&ab, MAPE_ATTR_FLAGS, flags) != 0)
-		goto out;
+	if (pack_selector(&ab, iface, ifname, &ifindex) != 0 ||
+	    nla_put(&ab, MAPE_ATTR_PUBLIC_IP, &addr.s_addr, sizeof(addr.s_addr)) != 0 ||
+	    nla_put(&ab, MAPE_ATTR_PORT_BITMAP, ports, sizeof(ports)) != 0 ||
+	    (budget > 0 && nla_put_u32(&ab, MAPE_ATTR_BUDGET, budget) != 0) ||
+	    (flags && nla_put_u32(&ab, MAPE_ATTR_FLAGS, flags) != 0))
+		return 1;
 
 	if (genl_request(ctl, fid, NLM_F_REQUEST | NLM_F_ACK, MAPE_CMD_SET_POLICY,
 			 MAPE_SNAT_GENL_VERSION, ab.data, ab.len, NULL, NULL, &nl_err) != 0) {
 		fprintf(stderr, "ERROR: SET_POLICY failed: %s\n",
 			nl_err ? strerror(nl_err) : "netlink error");
-		goto out;
+		return 1;
 	}
 
 	if (json) {
@@ -820,24 +797,17 @@ static int cmd_set(struct genl_client *ctl, uint16_t fid, bool json,
 		}
 		printf(",\"public_ip\":");
 		print_json_string(ip_str);
-		printf(",\"port_count\":%zu,\"eim_udp\":%s}\n", count,
+		printf(",\"port_count\":%u,\"eim_udp\":%s}\n", count,
 		       (flags & MAPE_POLICY_F_EIM_UDP) ? "true" : "false");
 	} else if (ifname) {
-		printf("set %s (ifname) ip=%s ports=%zu%s\n", ifname, ip_str, count,
+		printf("set %s (ifname) ip=%s ports=%u%s\n", ifname, ip_str, count,
 		       (flags & MAPE_POLICY_F_EIM_UDP) ? " eim=udp" : "");
 	} else {
-		printf("set %s (ifindex=%u) ip=%s ports=%zu%s\n", iface, ifindex,
+		printf("set %s (ifindex=%u) ip=%s ports=%u%s\n", iface, ifindex,
 		       ip_str, count,
 		       (flags & MAPE_POLICY_F_EIM_UDP) ? " eim=udp" : "");
 	}
-	rc = 0;
-
-out:
-	free(allowed);
-	free(blocked);
-	free(ports);
-	free(ab_buf);
-	return rc;
+	return 0;
 }
 
 static int cmd_del(struct genl_client *ctl, uint16_t fid, bool json,

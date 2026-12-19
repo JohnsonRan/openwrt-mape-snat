@@ -1159,7 +1159,6 @@ static const struct nla_policy mape_snat_policy[MAPE_ATTR_MAX + 1] = {
 	[MAPE_ATTR_IFINDEX]		= { .type = NLA_U32 },
 	[MAPE_ATTR_IFNAME]		= { .type = NLA_NUL_STRING, .len = IFNAMSIZ - 1 },
 	[MAPE_ATTR_PUBLIC_IP]		= { .type = NLA_U32 },
-	[MAPE_ATTR_PORTS]		= NLA_POLICY_MIN_LEN(sizeof(u16)),
 	[MAPE_ATTR_PORT_BITMAP]		= NLA_POLICY_EXACT_LEN(MAPE_SNAT_BITMAP_BYTES),
 	[MAPE_ATTR_BUDGET]		= { .type = NLA_U32 },
 	[MAPE_ATTR_FLAGS]		= { .type = NLA_U32 },
@@ -1252,13 +1251,11 @@ static int mape_cmd_set_policy(struct sk_buff *skb, struct genl_info *info)
 	struct net *net = genl_info_net(info);
 	struct mape_net *mnet = net_generic(net, mape_net_id);
 	struct mape_policy *pol, *old;
-	const struct nlattr *list = info->attrs[MAPE_ATTR_PORTS];
-	const struct nlattr *bitmap = info->attrs[MAPE_ATTR_PORT_BITMAP];
-	const u8 *bits = NULL;
+	const u8 *bits;
 	char ifname[IFNAMSIZ];
 	bool by_ifindex = false;
 	int ifindex = 0;
-	u32 count, budget, stride, flags = 0, i;
+	u32 count, budget, stride, flags = 0, i, n;
 	__be32 public_ip;
 	bool dev_exists;
 	int err;
@@ -1267,7 +1264,7 @@ static int mape_cmd_set_policy(struct sk_buff *skb, struct genl_info *info)
 	if (err)
 		return err;
 
-	if (!info->attrs[MAPE_ATTR_PUBLIC_IP] || !!list == !!bitmap)
+	if (!info->attrs[MAPE_ATTR_PUBLIC_IP] || !info->attrs[MAPE_ATTR_PORT_BITMAP])
 		return -EINVAL;
 
 	if (info->attrs[MAPE_ATTR_FLAGS]) {
@@ -1280,18 +1277,12 @@ static int mape_cmd_set_policy(struct sk_buff *skb, struct genl_info *info)
 	if (!public_ip)
 		return -EINVAL;
 
-	if (bitmap) {
-		bits = nla_data(bitmap);
-		if (mape_port_test(bits, 0))
-			return -EINVAL;
-		count = 0;
-		for (i = 0; i < MAPE_SNAT_BITMAP_BYTES; i++)
-			count += hweight8(bits[i]);
-	} else {
-		if (nla_len(list) % sizeof(u16))
-			return -EINVAL;
-		count = nla_len(list) / sizeof(u16);
-	}
+	bits = nla_data(info->attrs[MAPE_ATTR_PORT_BITMAP]);
+	if (mape_port_test(bits, 0))
+		return -EINVAL;
+	count = 0;
+	for (i = 0; i < MAPE_SNAT_BITMAP_BYTES; i++)
+		count += hweight8(bits[i]);
 	if (!count)
 		return -EINVAL;
 
@@ -1318,25 +1309,10 @@ static int mape_cmd_set_policy(struct sk_buff *skb, struct genl_info *info)
 	/* Count throttling via budget_miss instead of logging in the packet path. */
 	ratelimit_set_flags(&pol->extend_limit, RATELIMIT_MSG_ON_RELEASE);
 	pol->stride = stride;
-	if (bits) {
-		u32 n = 0;
-
-		memcpy(pol->port_bits, bits, MAPE_SNAT_BITMAP_BYTES);
-		for (i = 1; i <= 65535; i++)
-			if (mape_port_test(bits, i))
-				pol->data[n++] = i;
-	} else {
-		memcpy(pol->data, nla_data(list), nla_len(list));
-		for (i = 0; i < count; i++) {
-			u16 port = pol->data[i];
-
-			if (!port || mape_port_test(pol->port_bits, port)) {
-				kvfree(pol);
-				return -EINVAL;
-			}
-			mape_port_set(pol->port_bits, port);
-		}
-	}
+	memcpy(pol->port_bits, bits, MAPE_SNAT_BITMAP_BYTES);
+	for (i = 1, n = 0; i <= 65535; i++)
+		if (mape_port_test(bits, i))
+			pol->data[n++] = i;
 	if (mape_build_hybrid_order(pol->data + count, count,
 				    MAPE_SNAT_HYBRID_NEAR) != count) {
 		kvfree(pol);
