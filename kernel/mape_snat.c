@@ -196,6 +196,7 @@ struct mape_ecmp_dst_bucket {
 
 struct mape_ecmp_table {
 	u32 hash_seed;
+	atomic_t gen;
 	atomic_t inflight_active;
 	atomic_t dsts_active;
 	struct mape_ecmp_inflight_bucket inflight[MAPE_ECMP_INFLIGHT_BUCKETS];
@@ -742,6 +743,12 @@ static inline u32 mape_ecmp_port_score(const struct mape_ecmp_port *p)
 	return sc > U32_MAX ? U32_MAX : (u32)sc;
 }
 
+static inline void mape_ecmp_gen_bump(struct mape_ecmp_table *ecmp)
+{
+	if (atomic_inc_return(&ecmp->gen) == 0)
+		atomic_inc(&ecmp->gen);
+}
+
 static struct mape_ecmp_table *mape_ecmp_table_alloc(void)
 {
 	struct mape_ecmp_table *ecmp;
@@ -752,6 +759,7 @@ static struct mape_ecmp_table *mape_ecmp_table_alloc(void)
 		return NULL;
 
 	ecmp->hash_seed = get_random_u32();
+	atomic_set(&ecmp->gen, 1);
 	atomic_set(&ecmp->inflight_active, 0);
 	atomic_set(&ecmp->dsts_active, 0);
 	for (i = 0; i < MAPE_ECMP_INFLIGHT_BUCKETS; i++)
@@ -791,6 +799,7 @@ static void mape_ecmp_table_drain(struct mape_net *mnet)
 			if (bucket->slots[i].used) {
 				memset(&bucket->slots[i], 0, sizeof(bucket->slots[i]));
 				atomic_dec(&ecmp->dsts_active);
+				mape_ecmp_gen_bump(ecmp);
 			}
 		}
 		spin_unlock_bh(&bucket->lock);
@@ -910,6 +919,7 @@ static void mape_ecmp_record(struct mape_net *mnet,
 		if (time_after_eq(now, s->last_used + MAPE_ECMP_DST_IDLE_TTL)) {
 			memset(s, 0, sizeof(*s));
 			atomic_dec(&ecmp->dsts_active);
+			mape_ecmp_gen_bump(ecmp);
 			if (free_d < 0)
 				free_d = (int)i;
 			continue;
@@ -942,12 +952,13 @@ static void mape_ecmp_record(struct mape_net *mnet,
 		dst->last_used = now;
 		dst->baseline_rtt_us = obs_us;
 		dst->used = 1;
+		mape_ecmp_gen_bump(ecmp);
 	}
 
 	if (!is_timeout) {
 		if (explored || !dst->baseline_rtt_us)
 			dst->baseline_rtt_us = dst->baseline_rtt_us ?
-				((dst->baseline_rtt_us * 7u + obs_us) >> 3) :
+				(u32)(((u64)dst->baseline_rtt_us * 7u + obs_us) >> 3) :
 				obs_us;
 		else
 			dst->hits++;
@@ -986,10 +997,10 @@ static void mape_ecmp_record(struct mape_net *mnet,
 			if (p->fails < MAPE_ECMP_MAX_FAILS)
 				p->fails++;
 			if (!is_timeout)
-				p->rtt_us = (p->rtt_us + obs_us) >> 1;
+				p->rtt_us = (u32)(((u64)p->rtt_us + obs_us) >> 1);
 		} else {
 			p->fails >>= 1;
-			p->rtt_us = (p->rtt_us + obs_us) >> 1;
+			p->rtt_us = (u32)(((u64)p->rtt_us + obs_us) >> 1);
 		}
 		p->last_seen = now;
 	} else if (!is_timeout) {
@@ -1043,6 +1054,7 @@ static unsigned int mape_ecmp_pick_candidates(struct mape_net *mnet,
 		if (time_after_eq(now, s->last_used + MAPE_ECMP_DST_IDLE_TTL)) {
 			memset(s, 0, sizeof(*s));
 			atomic_dec(&ecmp->dsts_active);
+			mape_ecmp_gen_bump(ecmp);
 			continue;
 		}
 		if (!memcmp(&s->key, dkey, sizeof(*dkey))) {
@@ -1210,6 +1222,7 @@ static void mape_ecmp_sweep(struct mape_net *mnet, struct mape_ecmp_table *ecmp)
 			if (time_after_eq(now, s->last_used + MAPE_ECMP_DST_IDLE_TTL)) {
 				memset(s, 0, sizeof(*s));
 				atomic_dec(&ecmp->dsts_active);
+				mape_ecmp_gen_bump(ecmp);
 			}
 		}
 		spin_unlock_bh(&bucket->lock);
@@ -2230,6 +2243,8 @@ static int mape_cmd_dump_ecmp(struct sk_buff *skb, struct netlink_callback *cb)
 	if (!ecmp)
 		return 0;
 
+	cb->seq = (u32)atomic_read(&ecmp->gen);
+
 	while (pos < (long)(MAPE_ECMP_DST_BUCKETS * MAPE_ECMP_DST_WAYS)) {
 		unsigned int b = (unsigned int)pos / MAPE_ECMP_DST_WAYS;
 		unsigned int start_w = (unsigned int)pos % MAPE_ECMP_DST_WAYS;
@@ -2247,6 +2262,7 @@ static int mape_cmd_dump_ecmp(struct sk_buff *skb, struct netlink_callback *cb)
 		unsigned int w, i;
 
 		memset(snap, 0, sizeof(snap));
+		/* Read-only snapshot: skip expired entries without mutating. */
 		spin_lock_bh(&bucket->lock);
 		for (w = start_w; w < MAPE_ECMP_DST_WAYS; w++) {
 			struct mape_ecmp_dst *s = &bucket->slots[w];
@@ -2254,23 +2270,16 @@ static int mape_cmd_dump_ecmp(struct sk_buff *skb, struct netlink_callback *cb)
 			u16 best_p = 0;
 			u32 pcnt = 0;
 
-			if (!s->used)
+			if (!s->used ||
+			    time_after_eq(now, s->last_used + MAPE_ECMP_DST_IDLE_TTL))
 				continue;
-			if (time_after_eq(now, s->last_used + MAPE_ECMP_DST_IDLE_TTL)) {
-				memset(s, 0, sizeof(*s));
-				atomic_dec(&ecmp->dsts_active);
-				continue;
-			}
 			for (i = 0; i < MAPE_ECMP_TOP_PORTS; i++) {
 				struct mape_ecmp_port *p = &s->ports[i];
 				u32 sc;
 
-				if (!p->port)
+				if (!p->port ||
+				    time_after_eq(now, p->last_seen + MAPE_ECMP_PORT_TTL))
 					continue;
-				if (time_after_eq(now, p->last_seen + MAPE_ECMP_PORT_TTL)) {
-					memset(p, 0, sizeof(*p));
-					continue;
-				}
 				pcnt++;
 				sc = mape_ecmp_port_score(p);
 				if (sc < best_sc) {
@@ -2297,6 +2306,7 @@ static int mape_cmd_dump_ecmp(struct sk_buff *skb, struct netlink_callback *cb)
 							MAPE_CMD_DUMP_ECMP);
 				if (!hdr)
 					goto out;
+				genl_dump_check_consistent(cb, hdr);
 				if (nla_put_be32(skb, MAPE_ATTR_ECMP_DST_IP, snap[w].dst_ip) ||
 				    nla_put_u16(skb, MAPE_ATTR_ECMP_DST_PORT, snap[w].dst_port) ||
 				    nla_put_u32(skb, MAPE_ATTR_ECMP_BASELINE_US, snap[w].baseline_us) ||

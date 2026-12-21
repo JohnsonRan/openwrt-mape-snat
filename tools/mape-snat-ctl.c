@@ -988,10 +988,18 @@ static int cmd_ecmp(struct genl_client *ctl, uint16_t fid, bool json)
 	struct ecmp_list list = { 0 };
 	int nl_err = 0;
 
-	if (genl_request(ctl, fid, NLM_F_REQUEST | NLM_F_DUMP, MAPE_CMD_DUMP_ECMP,
-			 MAPE_SNAT_GENL_VERSION, NULL, 0,
-			 on_dump_ecmp, &list, &nl_err) != 0) {
+	for (int attempt = 0;; attempt++) {
+		if (genl_request(ctl, fid, NLM_F_REQUEST | NLM_F_DUMP, MAPE_CMD_DUMP_ECMP,
+				 MAPE_SNAT_GENL_VERSION, NULL, 0,
+				 on_dump_ecmp, &list, &nl_err) == 0)
+			break;
+		if (nl_err == EAGAIN && attempt + 1 < DUMP_RETRIES) {
+			free(list.items);
+			memset(&list, 0, sizeof(list));
+			continue;
+		}
 		fprintf(stderr, "ERROR: DUMP_ECMP failed: %s\n",
+			nl_err == EAGAIN ? "ECMP table kept changing during dump" :
 			nl_err ? strerror(nl_err) : "netlink error");
 		free(list.items);
 		return 1;
