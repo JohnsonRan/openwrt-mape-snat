@@ -43,8 +43,9 @@ a configured kernel output tree if needed. Build on a Linux filesystem.
 ```sh
 mape-snat-ctl --json get
 mape-snat-ctl --json get --ifname map-wan --show-ports
-mape-snat-ctl set --ifname map-wan --ip 192.0.2.1 --ports 1250-1252 --eim
+mape-snat-ctl set --ifname map-wan --ip 192.0.2.1 --ports 1250-1252 --eim --ecmp
 mape-snat-ctl stats
+mape-snat-ctl ecmp
 ```
 
 Use the selector that installed the policy (`--iface` for an ifindex key).
@@ -64,6 +65,21 @@ port-dependent (Port-Restricted Cone NAT via `fw4`; no EIF / firewall bypass).
 from bucket eviction, and disabling or deleting the last `--eim` policy drains
 cached entries. TCP and ICMP remain unaffected. `stats` reports
 `eim_hits`, `eim_misses`, `eim_conflicts`, `eim_active`, and `eim_evictions`.
+
+Passing `--ecmp` to `set` enables passive TCP ECMP-aware port selection
+(`ecmp_tcp: true`): the module records outbound TCP `SYN` timestamps on the
+SNAT hook and measures `SYN` → `SYN-ACK` RTT on a lightweight `NF_INET_PRE_ROUTING`
+hook (registered only while at least one `--ecmp` policy is active). High-latency
+destinations (`RTT >= 50 ms`) are auto-admitted into a bounded 256-destination
+LRU table (Top-16 ports per destination, 300 s sliding TTL, `α = 1/2` EWMA,
+2.5 s handshake-timeout penalty). New TCP connections to warmed destinations
+prefer free Top-4 ports 80% of the time and explore uniformly 20% of the time,
+immediately falling back to the standard selector if candidates are busy or
+reserved. Compatible with flow offloading and UDP EIM; disabling or deleting
+the last `--ecmp` policy unregisters the inbound hook and drains tracked targets.
+`stats` reports `ecmp_hits`, `ecmp_explores`, `ecmp_fallbacks`, `ecmp_samples`,
+`ecmp_timeouts`, and `ecmp_dsts_active`; `mape-snat-ctl ecmp` dumps live
+tracked destinations (`baseline` vs `best` RTT).
 
 Without a positive `--budget`, the module tries 64 candidates first, then
 continues up to 1,024 total when the per-policy rate limit permits. A positive

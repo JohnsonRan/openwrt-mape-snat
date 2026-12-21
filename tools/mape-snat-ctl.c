@@ -75,6 +75,12 @@ static const struct {
 	{ MAPE_ATTR_STAT_EIM_CONFLICTS, "eim_conflicts" },
 	{ MAPE_ATTR_STAT_EIM_ACTIVE, "eim_active" },
 	{ MAPE_ATTR_STAT_EIM_EVICTIONS, "eim_evictions" },
+	{ MAPE_ATTR_STAT_ECMP_HITS, "ecmp_hits" },
+	{ MAPE_ATTR_STAT_ECMP_EXPLORES, "ecmp_explores" },
+	{ MAPE_ATTR_STAT_ECMP_FALLBACKS, "ecmp_fallbacks" },
+	{ MAPE_ATTR_STAT_ECMP_SAMPLES, "ecmp_samples" },
+	{ MAPE_ATTR_STAT_ECMP_TIMEOUTS, "ecmp_timeouts" },
+	{ MAPE_ATTR_STAT_ECMP_DSTS_ACTIVE, "ecmp_dsts_active" },
 };
 
 #define STAT_COUNT (sizeof(stat_defs) / sizeof(stat_defs[0]))
@@ -655,9 +661,10 @@ static void print_policy_json(const struct policy_record *rec)
 	}
 	printf(",\"public_ip\":");
 	print_json_string(ip_buf);
-	printf(",\"port_count\":%u,\"budget\":%u,\"stride\":%u,\"eim_udp\":%s",
+	printf(",\"port_count\":%u,\"budget\":%u,\"stride\":%u,\"eim_udp\":%s,\"ecmp_tcp\":%s",
 	       rec->port_count, rec->budget, rec->stride,
-	       (rec->flags & MAPE_POLICY_F_EIM_UDP) ? "true" : "false");
+	       (rec->flags & MAPE_POLICY_F_EIM_UDP) ? "true" : "false",
+	       (rec->flags & MAPE_POLICY_F_ECMP_TCP) ? "true" : "false");
 	if (rec->bits) {
 		printf(",\"port_ranges\":\"");
 		print_ranges(rec->bits);
@@ -675,14 +682,16 @@ static void print_policy_text(const struct policy_record *rec)
 		snprintf(ip_buf, sizeof(ip_buf), "0.0.0.0");
 
 	if (rec->has_ifname) {
-		printf("%s (ifname): ip=%s ports=%u budget=%u stride=%u eim=%s\n",
+		printf("%s (ifname): ip=%s ports=%u budget=%u stride=%u eim=%s ecmp=%s\n",
 		       rec->ifname, ip_buf, rec->port_count, rec->budget, rec->stride,
-		       (rec->flags & MAPE_POLICY_F_EIM_UDP) ? "udp" : "off");
+		       (rec->flags & MAPE_POLICY_F_EIM_UDP) ? "udp" : "off",
+		       (rec->flags & MAPE_POLICY_F_ECMP_TCP) ? "tcp" : "off");
 	} else {
-		printf("%s (ifindex=%u): ip=%s ports=%u budget=%u stride=%u eim=%s\n",
+		printf("%s (ifindex=%u): ip=%s ports=%u budget=%u stride=%u eim=%s ecmp=%s\n",
 		       rec->ifname, rec->ifindex, ip_buf,
 		       rec->port_count, rec->budget, rec->stride,
-		       (rec->flags & MAPE_POLICY_F_EIM_UDP) ? "udp" : "off");
+		       (rec->flags & MAPE_POLICY_F_EIM_UDP) ? "udp" : "off",
+		       (rec->flags & MAPE_POLICY_F_ECMP_TCP) ? "tcp" : "off");
 	}
 	if (rec->bits) {
 		printf("port_ranges=");
@@ -775,15 +784,18 @@ static int cmd_set(struct genl_client *ctl, uint16_t fid, bool json,
 		}
 		printf(",\"public_ip\":");
 		print_json_string(ip_str);
-		printf(",\"port_count\":%u,\"eim_udp\":%s}\n", count,
-		       (flags & MAPE_POLICY_F_EIM_UDP) ? "true" : "false");
+		printf(",\"port_count\":%u,\"eim_udp\":%s,\"ecmp_tcp\":%s}\n", count,
+		       (flags & MAPE_POLICY_F_EIM_UDP) ? "true" : "false",
+		       (flags & MAPE_POLICY_F_ECMP_TCP) ? "true" : "false");
 	} else if (ifname) {
-		printf("set %s (ifname) ip=%s ports=%u%s\n", ifname, ip_str, count,
-		       (flags & MAPE_POLICY_F_EIM_UDP) ? " eim=udp" : "");
+		printf("set %s (ifname) ip=%s ports=%u%s%s\n", ifname, ip_str, count,
+		       (flags & MAPE_POLICY_F_EIM_UDP) ? " eim=udp" : "",
+		       (flags & MAPE_POLICY_F_ECMP_TCP) ? " ecmp=tcp" : "");
 	} else {
-		printf("set %s (ifindex=%u) ip=%s ports=%u%s\n", iface, ifindex,
+		printf("set %s (ifindex=%u) ip=%s ports=%u%s%s\n", iface, ifindex,
 		       ip_str, count,
-		       (flags & MAPE_POLICY_F_EIM_UDP) ? " eim=udp" : "");
+		       (flags & MAPE_POLICY_F_EIM_UDP) ? " eim=udp" : "",
+		       (flags & MAPE_POLICY_F_ECMP_TCP) ? " ecmp=tcp" : "");
 	}
 	return 0;
 }
@@ -919,14 +931,120 @@ static int cmd_stats(struct genl_client *ctl, uint16_t fid, bool json)
 	return 0;
 }
 
+struct ecmp_record {
+	uint32_t dst_ip;
+	uint16_t dst_port;
+	uint32_t baseline_us;
+	uint32_t best_us;
+	uint16_t best_port;
+	uint32_t port_count;
+	uint64_t hits;
+};
+
+struct ecmp_list {
+	struct ecmp_record *items;
+	size_t count;
+	size_t cap;
+};
+
+static int on_dump_ecmp(uint8_t cmd, const struct nla_view *attrs, void *arg)
+{
+	struct ecmp_list *list = arg;
+	struct ecmp_record rec = { 0 };
+
+	(void)cmd;
+	if (!attr_has_len(&attrs[MAPE_ATTR_ECMP_DST_IP], sizeof(uint32_t)) ||
+	    !attr_has_len(&attrs[MAPE_ATTR_ECMP_DST_PORT], sizeof(uint16_t)) ||
+	    !attr_has_len(&attrs[MAPE_ATTR_ECMP_BASELINE_US], sizeof(uint32_t)) ||
+	    !attr_has_len(&attrs[MAPE_ATTR_ECMP_BEST_US], sizeof(uint32_t)) ||
+	    !attr_has_len(&attrs[MAPE_ATTR_ECMP_BEST_PORT], sizeof(uint16_t)) ||
+	    !attr_has_len(&attrs[MAPE_ATTR_ECMP_PORT_COUNT], sizeof(uint32_t)) ||
+	    !attr_has_len(&attrs[MAPE_ATTR_ECMP_HITS], sizeof(uint64_t)))
+		return EBADMSG;
+
+	rec.dst_ip = read_u32(&attrs[MAPE_ATTR_ECMP_DST_IP]);
+	rec.dst_port = read_u16(&attrs[MAPE_ATTR_ECMP_DST_PORT]);
+	rec.baseline_us = read_u32(&attrs[MAPE_ATTR_ECMP_BASELINE_US]);
+	rec.best_us = read_u32(&attrs[MAPE_ATTR_ECMP_BEST_US]);
+	rec.best_port = read_u16(&attrs[MAPE_ATTR_ECMP_BEST_PORT]);
+	rec.port_count = read_u32(&attrs[MAPE_ATTR_ECMP_PORT_COUNT]);
+	rec.hits = read_u64(&attrs[MAPE_ATTR_ECMP_HITS]);
+
+	if (list->count == list->cap) {
+		size_t next_cap = list->cap ? list->cap * 2 : 16;
+		struct ecmp_record *tmp = realloc(list->items, next_cap * sizeof(*tmp));
+
+		if (!tmp)
+			return ENOMEM;
+		list->items = tmp;
+		list->cap = next_cap;
+	}
+	list->items[list->count++] = rec;
+	return 0;
+}
+
+static int cmd_ecmp(struct genl_client *ctl, uint16_t fid, bool json)
+{
+	struct ecmp_list list = { 0 };
+	int nl_err = 0;
+
+	if (genl_request(ctl, fid, NLM_F_REQUEST | NLM_F_DUMP, MAPE_CMD_DUMP_ECMP,
+			 MAPE_SNAT_GENL_VERSION, NULL, 0,
+			 on_dump_ecmp, &list, &nl_err) != 0) {
+		fprintf(stderr, "ERROR: DUMP_ECMP failed: %s\n",
+			nl_err ? strerror(nl_err) : "netlink error");
+		free(list.items);
+		return 1;
+	}
+
+	if (json) {
+		putchar('[');
+		for (size_t i = 0; i < list.count; i++) {
+			struct ecmp_record *r = &list.items[i];
+			struct in_addr in = { .s_addr = r->dst_ip };
+			char ip_buf[INET_ADDRSTRLEN];
+
+			if (!inet_ntop(AF_INET, &in, ip_buf, sizeof(ip_buf)))
+				snprintf(ip_buf, sizeof(ip_buf), "0.0.0.0");
+			if (i > 0)
+				putchar(',');
+			printf("{\"dst_ip\":");
+			print_json_string(ip_buf);
+			printf(",\"dst_port\":%u,\"baseline_us\":%u,\"best_us\":%u,"
+			       "\"best_port\":%u,\"port_count\":%u,\"hits\":%" PRIu64 "}",
+			       r->dst_port, r->baseline_us, r->best_us,
+			       r->best_port, r->port_count, r->hits);
+		}
+		printf("]\n");
+	} else if (list.count == 0) {
+		printf("(no tracked ECMP targets)\n");
+	} else {
+		for (size_t i = 0; i < list.count; i++) {
+			struct ecmp_record *r = &list.items[i];
+			struct in_addr in = { .s_addr = r->dst_ip };
+			char ip_buf[INET_ADDRSTRLEN];
+
+			if (!inet_ntop(AF_INET, &in, ip_buf, sizeof(ip_buf)))
+				snprintf(ip_buf, sizeof(ip_buf), "0.0.0.0");
+			printf("%s:%u baseline=%.1fms best=%.1fms best_port=%u ports=%u hits=%" PRIu64 "\n",
+			       ip_buf, r->dst_port, r->baseline_us / 1000.0,
+			       r->best_us / 1000.0, r->best_port, r->port_count, r->hits);
+		}
+	}
+
+	free(list.items);
+	return 0;
+}
+
 static void usage(FILE *fp)
 {
 	fprintf(fp,
 		"Usage:\n"
-		"  mape-snat-ctl [--json] set (--ifname NAME | --iface NAME) --ip IP --ports RANGES [--reserve RANGES] [--budget N] [--eim]\n"
+		"  mape-snat-ctl [--json] set (--ifname NAME | --iface NAME) --ip IP --ports RANGES [--reserve RANGES] [--budget N] [--eim] [--ecmp]\n"
 		"  mape-snat-ctl [--json] del (--ifname NAME | --iface NAME)\n"
 		"  mape-snat-ctl [--json] get [--ifname NAME | --iface NAME] [--show-ports]\n"
-		"  mape-snat-ctl [--json] stats\n");
+		"  mape-snat-ctl [--json] stats\n"
+		"  mape-snat-ctl [--json] ecmp\n");
 }
 
 static const char *next_arg(int argc, char **argv, int *i, const char *opt)
@@ -941,7 +1059,7 @@ static const char *next_arg(int argc, char **argv, int *i, const char *opt)
 
 int main(int argc, char **argv)
 {
-	bool json = false, show_ports = false, eim = false;
+	bool json = false, show_ports = false, eim = false, ecmp = false;
 	const char *cmd = NULL;
 	const char *iface = NULL;
 	const char *ifname = NULL;
@@ -978,6 +1096,8 @@ int main(int argc, char **argv)
 			show_ports = true;
 		} else if (strcmp(a, "--eim") == 0) {
 			eim = true;
+		} else if (strcmp(a, "--ecmp") == 0) {
+			ecmp = true;
 		} else if (strcmp(a, "--iface") == 0) {
 			iface = next_arg(argc, argv, &i, a);
 			if (!iface)
@@ -1026,8 +1146,8 @@ int main(int argc, char **argv)
 		fprintf(stderr, "ERROR: --show-ports requires get with a single selector\n");
 		return 1;
 	}
-	if (eim && strcmp(cmd, "set") != 0) {
-		fprintf(stderr, "ERROR: --eim is only valid with set\n");
+	if ((eim || ecmp) && strcmp(cmd, "set") != 0) {
+		fprintf(stderr, "ERROR: --eim and --ecmp are only valid with set\n");
 		return 1;
 	}
 
@@ -1044,15 +1164,20 @@ int main(int argc, char **argv)
 		return rc;
 	}
 
-	if (strcmp(cmd, "set") == 0)
+	if (strcmp(cmd, "set") == 0) {
+		uint32_t flags = (eim ? MAPE_POLICY_F_EIM_UDP : 0) |
+				 (ecmp ? MAPE_POLICY_F_ECMP_TCP : 0);
+
 		rc = cmd_set(&ctl, fid, json, iface, ifname, ip, ports, reserve,
-			     budget, eim ? MAPE_POLICY_F_EIM_UDP : 0);
-	else if (strcmp(cmd, "del") == 0)
+			     budget, flags);
+	} else if (strcmp(cmd, "del") == 0)
 		rc = cmd_del(&ctl, fid, json, iface, ifname);
 	else if (strcmp(cmd, "get") == 0)
 		rc = cmd_get(&ctl, fid, json, iface, ifname, show_ports);
 	else if (strcmp(cmd, "stats") == 0)
 		rc = cmd_stats(&ctl, fid, json);
+	else if (strcmp(cmd, "ecmp") == 0)
+		rc = cmd_ecmp(&ctl, fid, json);
 	else {
 		fprintf(stderr, "ERROR: unknown command '%s'\n", cmd);
 		usage(stderr);

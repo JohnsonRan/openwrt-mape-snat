@@ -63,7 +63,7 @@ probe:
 	@for symbol in nf_conntrack_tuple_taken nf_nat_setup_info; do \
 		$(CROSS_COMPILE)nm -u $(PROBE)/mape_probe.ko | grep -w "$$symbol" || exit 1; \
 	done
-	@for symbol in nf_conntrack_tuple_taken nf_nat_setup_info nf_nat_ipv4_register_fn nf_nat_ipv4_unregister_fn nf_ct_netns_get nf_ct_netns_put genl_register_family register_pernet_subsys; do \
+	@for symbol in nf_conntrack_tuple_taken nf_nat_setup_info nf_nat_ipv4_register_fn nf_nat_ipv4_unregister_fn nf_register_net_hook nf_unregister_net_hook nf_ct_netns_get nf_ct_netns_put genl_register_family register_pernet_subsys; do \
 		$(CROSS_COMPILE)nm -u $(PROBE)/mape_snat.ko | grep -w "$$symbol" || exit 1; \
 	done
 

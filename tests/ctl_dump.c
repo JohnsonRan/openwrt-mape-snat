@@ -36,7 +36,7 @@ static ssize_t mock_recv(int fd, void *buf, size_t len, int flags);
 #undef sendto
 
 enum scenario {
-	CLEAN, CLEAN_EIM, NO_FLAGS, SHORT_BUDGET, DONE_EIO, INTR_ONCE, INTR_ALWAYS,
+	CLEAN, CLEAN_EIM, CLEAN_ECMP, NO_FLAGS, SHORT_BUDGET, DONE_EIO, INTR_ONCE, INTR_ALWAYS,
 	TRUNCATED, MALFORMED,
 };
 
@@ -112,9 +112,12 @@ static ssize_t mock_recv(int fd, void *buf, size_t len, int flags)
 		assert(nla_put_u32(&ab, MAPE_ATTR_BUDGET, 2) == 0);
 	}
 	assert(nla_put_u32(&ab, MAPE_ATTR_STRIDE, 1) == 0);
-	if (scenario != NO_FLAGS)
-		assert(nla_put_u32(&ab, MAPE_ATTR_FLAGS,
-				   scenario == CLEAN_EIM ? MAPE_POLICY_F_EIM_UDP : 0) == 0);
+	if (scenario != NO_FLAGS) {
+		uint32_t f = scenario == CLEAN_EIM ? MAPE_POLICY_F_EIM_UDP :
+			     scenario == CLEAN_ECMP ? (MAPE_POLICY_F_EIM_UDP | MAPE_POLICY_F_ECMP_TCP) : 0;
+
+		assert(nla_put_u32(&ab, MAPE_ATTR_FLAGS, f) == 0);
+	}
 
 	n += put_msg((uint8_t *)buf + n, 0x20, NLM_F_MULTI | intr, pol, GENL_HDRLEN + ab.len);
 	n += put_msg((uint8_t *)buf + n, NLMSG_DONE, NLM_F_MULTI | intr,
@@ -189,6 +192,10 @@ int main(void)
 	assert(run_get(CLEAN_EIM, &printed, &eim_true, &eim_false) == 0 &&
 	       sends == 1 && printed == 1 && eim_true && !eim_false);
 	puts("PASS: clean dump with MAPE_POLICY_F_EIM_UDP reports eim_udp true");
+
+	assert(run_get(CLEAN_ECMP, &printed, &eim_true, &eim_false) == 0 &&
+	       sends == 1 && printed == 1 && eim_true && !eim_false);
+	puts("PASS: clean dump with MAPE_POLICY_F_EIM_UDP|ECMP_TCP succeeds");
 
 	assert(run_get(NO_FLAGS, &printed, NULL, NULL) != 0 && sends == 1 && printed == 0);
 	assert(run_get(SHORT_BUDGET, &printed, NULL, NULL) != 0 && sends == 1 && printed == 0);
