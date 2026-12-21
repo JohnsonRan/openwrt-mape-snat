@@ -56,7 +56,7 @@
 #define MAPE_ECMP_INFLIGHT_BUCKETS	256
 #define MAPE_ECMP_INFLIGHT_WAYS		4
 #define MAPE_ECMP_INFLIGHT_TIMEOUT	((5 * HZ) / 2)
-#define MAPE_ECMP_DST_BUCKETS		256
+#define MAPE_ECMP_DST_BUCKETS		512
 #define MAPE_ECMP_DST_WAYS		4
 #define MAPE_ECMP_TOP_PORTS		32
 #define MAPE_ECMP_CANDIDATES		16
@@ -889,6 +889,23 @@ static bool mape_ecmp_inflight_pop(struct mape_ecmp_table *ecmp,
 	return found;
 }
 
+static bool mape_ecmp_dst_is_warm(const struct mape_ecmp_dst *s,
+				  unsigned long now)
+{
+	unsigned int i, fresh = 0;
+
+	for (i = 0; i < MAPE_ECMP_TOP_PORTS; i++) {
+		const struct mape_ecmp_port *p = &s->ports[i];
+
+		if (p->port &&
+		    time_before(now, p->last_seen + MAPE_ECMP_PORT_TTL)) {
+			if (++fresh >= MAPE_ECMP_MIN_PORTS)
+				return true;
+		}
+	}
+	return false;
+}
+
 static void mape_ecmp_record(struct mape_net *mnet,
 			     const struct mape_ecmp_dst_key *dkey, u16 port,
 			     u32 obs_us, bool is_timeout, bool explored)
@@ -898,7 +915,7 @@ static void mape_ecmp_record(struct mape_net *mnet,
 	struct mape_ecmp_dst *dst = NULL;
 	unsigned long now = jiffies;
 	bool is_bad = is_timeout || obs_us >= MAPE_ECMP_RETRANS_US;
-	int match_d = -1, free_d = -1, oldest_d = -1;
+	int match_d = -1, free_d = -1;
 	int match_p = -1, free_p = -1, worst_p = -1;
 	u32 worst_sc = 0;
 	unsigned int i;
@@ -928,8 +945,6 @@ static void mape_ecmp_record(struct mape_net *mnet,
 			match_d = (int)i;
 			break;
 		}
-		if (oldest_d < 0 || time_before(s->last_used, bucket->slots[oldest_d].last_used))
-			oldest_d = (int)i;
 	}
 
 	if (match_d >= 0) {
@@ -943,7 +958,29 @@ static void mape_ecmp_record(struct mape_net *mnet,
 			spin_unlock_bh(&bucket->lock);
 			return;
 		}
-		i = (unsigned int)(free_d >= 0 ? free_d : oldest_d);
+		if (free_d >= 0) {
+			i = (unsigned int)free_d;
+		} else {
+			/* Prefer evicting cold (unwarmed) slots before hot ones. */
+			int cold_oldest = -1, warm_oldest = -1;
+
+			for (i = 0; i < MAPE_ECMP_DST_WAYS; i++) {
+				struct mape_ecmp_dst *s = &bucket->slots[i];
+
+				if (mape_ecmp_dst_is_warm(s, now)) {
+					if (warm_oldest < 0 ||
+					    time_before(s->last_used,
+							bucket->slots[warm_oldest].last_used))
+						warm_oldest = (int)i;
+				} else {
+					if (cold_oldest < 0 ||
+					    time_before(s->last_used,
+							bucket->slots[cold_oldest].last_used))
+						cold_oldest = (int)i;
+				}
+			}
+			i = (unsigned int)(cold_oldest >= 0 ? cold_oldest : warm_oldest);
+		}
 		dst = &bucket->slots[i];
 		if (!dst->used)
 			atomic_inc(&ecmp->dsts_active);
