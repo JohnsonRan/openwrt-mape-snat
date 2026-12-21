@@ -66,20 +66,27 @@ from bucket eviction, and disabling or deleting the last `--eim` policy drains
 cached entries. TCP and ICMP remain unaffected. `stats` reports
 `eim_hits`, `eim_misses`, `eim_conflicts`, `eim_active`, and `eim_evictions`.
 
-Passing `--ecmp` to `set` enables passive TCP ECMP-aware port selection
-(`ecmp_tcp: true`): the module records outbound TCP `SYN` timestamps on the
-SNAT hook and measures `SYN` → `SYN-ACK` RTT on a lightweight `NF_INET_PRE_ROUTING`
-hook (registered only while at least one `--ecmp` policy is active). High-latency
-destinations (`RTT >= 50 ms`) are auto-admitted into a bounded 2,048-destination
-table with cold-first eviction protecting warmed targets (Top-32 ports per destination, 300 s sliding TTL, per-port `α = 1/2`
-and explore-baseline `α = 1/8` EWMA, 2.5 s handshake-timeout penalty). New TCP connections to warmed destinations
-prefer up to 16 free clean candidates at or below baseline 80% of the time and explore uniformly 20% of the time,
-immediately falling back to the standard selector if candidates are busy or
-reserved. Compatible with flow offloading and UDP EIM; disabling or deleting
+Passing `--ecmp` to `set` enables passive TCP+UDP ECMP-aware port selection
+(`ecmp: true`): the module records outbound TCP `SYN` and first-packet UDP
+timestamps on the SNAT hook and measures `SYN` → `SYN-ACK` (TCP) and first
+request → first reply (UDP, covering QUIC/HTTP3, WireGuard, DTLS, etc.) RTT on
+a lightweight `NF_INET_PRE_ROUTING` hook (registered only while at least one
+`--ecmp` policy is active; established `IPS_ASSURED` UDP streams bypass the
+inflight lookup). High-latency destinations (`RTT >= 50 ms`) are auto-admitted
+independently per `(proto, dst_ip, dst_port)` into a bounded 2,048-destination
+table with cold-first eviction protecting warmed targets (Top-32 ports per
+destination, 300 s sliding TTL, per-port `α = 1/2` and explore-baseline
+`α = 1/8` EWMA, 2.5 s timeout penalty). New flows to warmed destinations prefer
+up to 16 free clean candidates at or below baseline 80% of the time and explore
+uniformly 20% of the time, immediately falling back to the standard selector if
+candidates are busy or reserved. When combined with `--eim`, existing UDP EIM
+bindings always take priority to preserve RFC 4787 endpoint-independent mapping,
+while brand-new UDP sockets prefer free (`port_use == 0`) ECMP candidates and
+anchor them into EIM. Compatible with flow offloading; disabling or deleting
 the last `--ecmp` policy unregisters the inbound hook and drains tracked targets.
 `stats` reports `ecmp_hits`, `ecmp_explores`, `ecmp_fallbacks`, `ecmp_samples`,
 `ecmp_timeouts`, and `ecmp_dsts_active`; `mape-snat-ctl ecmp` dumps live
-tracked destinations (`baseline` vs `best` RTT).
+tracked destinations (`proto`, `baseline` vs `best` RTT).
 
 Without a positive `--budget`, the module tries 64 candidates first, then
 continues up to 1,024 total when the per-policy rate limit permits. A positive

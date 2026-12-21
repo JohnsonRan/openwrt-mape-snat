@@ -114,7 +114,7 @@ static ssize_t mock_recv(int fd, void *buf, size_t len, int flags)
 	assert(nla_put_u32(&ab, MAPE_ATTR_STRIDE, 1) == 0);
 	if (scenario != NO_FLAGS) {
 		uint32_t f = scenario == CLEAN_EIM ? MAPE_POLICY_F_EIM_UDP :
-			     scenario == CLEAN_ECMP ? (MAPE_POLICY_F_EIM_UDP | MAPE_POLICY_F_ECMP_TCP) : 0;
+			     scenario == CLEAN_ECMP ? (MAPE_POLICY_F_EIM_UDP | MAPE_POLICY_F_ECMP) : 0;
 
 		assert(nla_put_u32(&ab, MAPE_ATTR_FLAGS, f) == 0);
 	}
@@ -172,9 +172,9 @@ static int run_get(enum scenario s, int *printed, bool *saw_eim_true, bool *saw_
 	if (saw_eim_false)
 		*saw_eim_false = strstr(text, "\"eim_udp\":false") != NULL;
 	if (saw_ecmp_true)
-		*saw_ecmp_true = strstr(text, "\"ecmp_tcp\":true") != NULL;
+		*saw_ecmp_true = strstr(text, "\"ecmp\":true") != NULL;
 	if (saw_ecmp_false)
-		*saw_ecmp_false = strstr(text, "\"ecmp_tcp\":false") != NULL;
+		*saw_ecmp_false = strstr(text, "\"ecmp\":false") != NULL;
 
 	fclose(out);
 	close(devnull);
@@ -192,7 +192,7 @@ int main(void)
 
 	assert(run_get(CLEAN, &printed, &eim_true, &eim_false, &ecmp_true, &ecmp_false) == 0 &&
 	       sends == 1 && printed == 1 && !eim_true && eim_false && !ecmp_true && ecmp_false);
-	puts("PASS: clean dump with zero MAPE_ATTR_FLAGS reports eim_udp false and ecmp_tcp false");
+	puts("PASS: clean dump with zero MAPE_ATTR_FLAGS reports eim_udp false and ecmp false");
 
 	assert(run_get(CLEAN_EIM, &printed, &eim_true, &eim_false, &ecmp_true, &ecmp_false) == 0 &&
 	       sends == 1 && printed == 1 && eim_true && !eim_false && !ecmp_true && ecmp_false);
@@ -200,7 +200,7 @@ int main(void)
 
 	assert(run_get(CLEAN_ECMP, &printed, &eim_true, &eim_false, &ecmp_true, &ecmp_false) == 0 &&
 	       sends == 1 && printed == 1 && eim_true && !eim_false && ecmp_true && !ecmp_false);
-	puts("PASS: clean dump with MAPE_POLICY_F_EIM_UDP|ECMP_TCP reports both true");
+	puts("PASS: clean dump with MAPE_POLICY_F_EIM_UDP|ECMP reports both true");
 
 	assert(run_get(NO_FLAGS, &printed, NULL, NULL, NULL, NULL) != 0 && sends == 1 && printed == 0);
 	assert(run_get(SHORT_BUDGET, &printed, NULL, NULL, NULL, NULL) != 0 && sends == 1 && printed == 0);

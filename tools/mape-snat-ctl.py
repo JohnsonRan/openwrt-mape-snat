@@ -69,16 +69,17 @@ MAPE_ATTR_STAT_ECMP_FALLBACKS = 29
 MAPE_ATTR_STAT_ECMP_SAMPLES = 30
 MAPE_ATTR_STAT_ECMP_TIMEOUTS = 31
 MAPE_ATTR_STAT_ECMP_DSTS_ACTIVE = 32
-MAPE_ATTR_ECMP_DST_IP = 33
-MAPE_ATTR_ECMP_DST_PORT = 34
-MAPE_ATTR_ECMP_BASELINE_US = 35
-MAPE_ATTR_ECMP_BEST_US = 36
-MAPE_ATTR_ECMP_BEST_PORT = 37
-MAPE_ATTR_ECMP_PORT_COUNT = 38
-MAPE_ATTR_ECMP_HITS = 39
+MAPE_ATTR_ECMP_PROTO = 33
+MAPE_ATTR_ECMP_DST_IP = 34
+MAPE_ATTR_ECMP_DST_PORT = 35
+MAPE_ATTR_ECMP_BASELINE_US = 36
+MAPE_ATTR_ECMP_BEST_US = 37
+MAPE_ATTR_ECMP_BEST_PORT = 38
+MAPE_ATTR_ECMP_PORT_COUNT = 39
+MAPE_ATTR_ECMP_HITS = 40
 MAPE_SNAT_BITMAP_BYTES = 8192
 MAPE_POLICY_F_EIM_UDP = 1 << 0
-MAPE_POLICY_F_ECMP_TCP = 1 << 1
+MAPE_POLICY_F_ECMP = 1 << 1
 
 STAT_NAMES = {
     MAPE_ATTR_STAT_SELECTED: "selected",
@@ -278,12 +279,13 @@ def decode_policy(attrs: dict[int, bytes]) -> dict[str, object]:
     out["stride"] = struct.unpack("=I", attrs[MAPE_ATTR_STRIDE])[0]
     flags = struct.unpack("=I", attrs[MAPE_ATTR_FLAGS])[0]
     out["eim_udp"] = bool(flags & MAPE_POLICY_F_EIM_UDP)
-    out["ecmp_tcp"] = bool(flags & MAPE_POLICY_F_ECMP_TCP)
+    out["ecmp"] = bool(flags & MAPE_POLICY_F_ECMP)
     return out
 
 
 def decode_ecmp(attrs: dict[int, bytes]) -> dict[str, object]:
-    if (len(attrs.get(MAPE_ATTR_ECMP_DST_IP, b"")) != 4 or
+    if (len(attrs.get(MAPE_ATTR_ECMP_PROTO, b"")) != 1 or
+            len(attrs.get(MAPE_ATTR_ECMP_DST_IP, b"")) != 4 or
             len(attrs.get(MAPE_ATTR_ECMP_DST_PORT, b"")) != 2 or
             len(attrs.get(MAPE_ATTR_ECMP_BASELINE_US, b"")) != 4 or
             len(attrs.get(MAPE_ATTR_ECMP_BEST_US, b"")) != 4 or
@@ -291,7 +293,12 @@ def decode_ecmp(attrs: dict[int, bytes]) -> dict[str, object]:
             len(attrs.get(MAPE_ATTR_ECMP_PORT_COUNT, b"")) != 4 or
             len(attrs.get(MAPE_ATTR_ECMP_HITS, b"")) != 8):
         raise ValueError("malformed ecmp reply")
+    proto_num = attrs[MAPE_ATTR_ECMP_PROTO][0]
+    proto_name = "tcp" if proto_num == socket.IPPROTO_TCP else (
+        "udp" if proto_num == socket.IPPROTO_UDP else "other"
+    )
     return {
+        "proto": proto_name,
         "dst_ip": socket.inet_ntoa(attrs[MAPE_ATTR_ECMP_DST_IP]),
         "dst_port": struct.unpack("=H", attrs[MAPE_ATTR_ECMP_DST_PORT])[0],
         "baseline_us": struct.unpack("=I", attrs[MAPE_ATTR_ECMP_BASELINE_US])[0],
@@ -309,7 +316,7 @@ def to_json(value: object) -> str:
 
 def format_policy_text(item: dict[str, object]) -> str:
     eim_str = "udp" if item.get("eim_udp") else "off"
-    ecmp_str = "tcp" if item.get("ecmp_tcp") else "off"
+    ecmp_str = "on" if item.get("ecmp") else "off"
     if "ifname" in item:
         return (f"{item['ifname']} (ifname): ip={item['public_ip']} "
                 f"ports={item['port_count']} budget={item['budget']} stride={item['stride']} "
@@ -355,7 +362,7 @@ def main() -> int:
     p_set.add_argument("--reserve", default="", help="Reserved ports/ranges to exclude")
     p_set.add_argument("--budget", default="0", help="Max probe budget (0 = module default)")
     p_set.add_argument("--eim", action="store_true", help="Enable UDP endpoint-independent mapping")
-    p_set.add_argument("--ecmp", action="store_true", help="Enable passive TCP ECMP port selection")
+    p_set.add_argument("--ecmp", action="store_true", help="Enable passive TCP+UDP ECMP port selection")
 
     p_del = sub.add_parser("del", help="Delete policy for interface")
     add_selector_args(p_del, required=True)
@@ -365,7 +372,7 @@ def main() -> int:
     p_get.add_argument("--show-ports", action="store_true", help="Read the effective port ranges (admin only)")
 
     sub.add_parser("stats", help="Show netns diagnostic statistics")
-    sub.add_parser("ecmp", help="Show tracked TCP ECMP destinations")
+    sub.add_parser("ecmp", help="Show tracked ECMP destinations")
 
     args = parser.parse_args()
     if args.cmd == "get" and args.show_ports and args.iface is None and args.ifname is None:
@@ -402,7 +409,7 @@ def main() -> int:
                      (MAPE_ATTR_PORT_BITMAP, bytes(bits))]
             if args.budget > 0:
                 attrs.append((MAPE_ATTR_BUDGET, struct.pack("=I", args.budget)))
-            flags = (MAPE_POLICY_F_EIM_UDP if args.eim else 0) | (MAPE_POLICY_F_ECMP_TCP if args.ecmp else 0)
+            flags = (MAPE_POLICY_F_EIM_UDP if args.eim else 0) | (MAPE_POLICY_F_ECMP if args.ecmp else 0)
             if flags:
                 attrs.append((MAPE_ATTR_FLAGS, struct.pack("=I", flags)))
             ctl.request(fid, NLM_F_REQUEST | NLM_F_ACK, MAPE_CMD_SET_POLICY,
@@ -410,11 +417,11 @@ def main() -> int:
             res = {"ok": True, **sel_meta,
                    "public_ip": args.ip, "port_count": len(ports),
                    "eim_udp": bool(flags & MAPE_POLICY_F_EIM_UDP),
-                   "ecmp_tcp": bool(flags & MAPE_POLICY_F_ECMP_TCP)}
+                   "ecmp": bool(flags & MAPE_POLICY_F_ECMP)}
             print(to_json(res) if args.json else
                   f"set {sel_label} ip={args.ip} ports={len(ports)}" +
                   (" eim=udp" if (flags & MAPE_POLICY_F_EIM_UDP) else "") +
-                  (" ecmp=tcp" if (flags & MAPE_POLICY_F_ECMP_TCP) else ""))
+                  (" ecmp=on" if (flags & MAPE_POLICY_F_ECMP) else ""))
             return 0
 
         if args.cmd == "del":
@@ -475,7 +482,7 @@ def main() -> int:
                 print("(no tracked ECMP targets)")
             else:
                 for item in items:
-                    print(f"{item['dst_ip']}:{item['dst_port']} "
+                    print(f"{item['proto']} {item['dst_ip']}:{item['dst_port']} "
                           f"baseline={item['baseline_us']/1000:.1f}ms "
                           f"best={item['best_us']/1000:.1f}ms "
                           f"best_port={item['best_port']} "
