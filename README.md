@@ -70,10 +70,10 @@ Passing `--ecmp` to `set` enables passive TCP ECMP-aware port selection
 (`ecmp_tcp: true`): the module records outbound TCP `SYN` timestamps on the
 SNAT hook and measures `SYN` → `SYN-ACK` RTT on a lightweight `NF_INET_PRE_ROUTING`
 hook (registered only while at least one `--ecmp` policy is active). High-latency
-destinations (`RTT >= 50 ms`) are auto-admitted into a bounded 256-destination
-LRU table (Top-16 ports per destination, 300 s sliding TTL, per-port `α = 1/2`
+destinations (`RTT >= 50 ms`) are auto-admitted into a bounded 1,024-destination
+LRU table (Top-32 ports per destination, 300 s sliding TTL, per-port `α = 1/2`
 and explore-baseline `α = 1/8` EWMA, 2.5 s handshake-timeout penalty). New TCP connections to warmed destinations
-prefer free Top-4 ports 80% of the time and explore uniformly 20% of the time,
+prefer up to 16 free clean candidates at or below baseline 80% of the time and explore uniformly 20% of the time,
 immediately falling back to the standard selector if candidates are busy or
 reserved. Compatible with flow offloading and UDP EIM; disabling or deleting
 the last `--ecmp` policy unregisters the inbound hook and drains tracked targets.

@@ -142,10 +142,10 @@ while True:
             sport, dport, cseq, _, off_r, flags = struct.unpack("!HHIIBB", pkt[ihl:ihl + 14])
             if dst_ip != "198.51.100.1" or dport != 9210 or (flags & 0x17) != 0x02:
                 continue
-            # Fast tier {7000..7003}: 15ms; slow tier {7004..7029}: 90ms; 7030: blackhole
+            # Fast tier {7000..7007}: 15ms; slow tier {7008..7029}: 90ms; 7030: blackhole
             if sport == 7030:
                 continue
-            delay = 0.015 if 7000 <= sport <= 7003 else 0.090
+            delay = 0.015 if 7000 <= sport <= 7007 else 0.090
             threading.Thread(
                 target=send_delayed_synack,
                 args=(src_ip, sport, dst_ip, dport, cseq, delay),
@@ -894,27 +894,40 @@ table ip fw4_sim {
         st0 = read_stats()
         check(st0["ecmp_dsts_active"] == 0, f"fast local dst was wrongly admitted: {st0}")
 
-        # High-latency differential destination 9210: {7000..7003}=15ms (13.3%) vs {7004..7029}=90ms.
-        # Deterministically warm up: admit on slow ports (>=50ms), observe all 4 fast ports,
-        # then open the full 30-port pool and evaluate 20 probes spaced > 1s/4 so TCP CLOSE never starves Top-4.
+        # High-latency differential destination 9210: {7000..7007}=15ms (26.7%) vs {7008..7029}=90ms.
+        # Deterministically warm up: admit on slow ports (>=50ms), observe all 8 fast ports
+        # back-to-back while TCP CLOSE=1s prevents reuse so all 8 distinct ports are recorded,
+        # then verify both >4-port burst absorption (zero fallbacks) and steady-state convergence.
         rc, _, err = run_ctl("ns_router", "set", "--ifname", "veth-mape",
-                             "--ip", "192.0.2.1", "--ports", "7004-7029", "--eim", "--ecmp")
+                             "--ip", "192.0.2.1", "--ports", "7008-7029", "--eim", "--ecmp")
         check(rc == 0, err)
         warm_slow = [lan_call({"op": "tcp_probe_once", "host": "198.51.100.1", "port": 9210})
                      for _ in range(4)]
         check(all(x["ok"] and x["rtt_ms"] >= 50.0 for x in warm_slow), warm_slow)
 
         rc, _, err = run_ctl("ns_router", "set", "--ifname", "veth-mape",
-                             "--ip", "192.0.2.1", "--ports", "7000-7003", "--eim", "--ecmp")
+                             "--ip", "192.0.2.1", "--ports", "7000-7007", "--eim", "--ecmp")
         check(rc == 0, err)
         warm_fast = [lan_call({"op": "tcp_probe_once", "host": "198.51.100.1", "port": 9210})
-                     for _ in range(4)]
+                     for _ in range(8)]
         check(all(x["ok"] and x["rtt_ms"] < 45.0 for x in warm_fast), warm_fast)
 
         rc, _, err = run_ctl("ns_router", "set", "--ifname", "veth-mape",
                              "--ip", "192.0.2.1", "--ports", "7000-7029", "--eim", "--ecmp")
         check(rc == 0, err)
         time.sleep(1.1)
+
+        # Back-to-back 8-probe burst (<1s so earlier ports stay in TCP CLOSE): with 16 candidates
+        # and 8 warmed fast ports, probes #5..#8 step through candidates #5..#8 with zero fallbacks.
+        st_pre_burst = read_stats()
+        burst_probes = [lan_call({"op": "tcp_probe_once", "host": "198.51.100.1", "port": 9210})
+                        for _ in range(8)]
+        check(all(x["ok"] for x in burst_probes), burst_probes)
+        st_post_burst = read_stats()
+        check(st_post_burst["ecmp_fallbacks"] == st_pre_burst["ecmp_fallbacks"],
+              f"unexpected ECMP fallback during 8-port burst: {st_pre_burst} -> {st_post_burst}")
+        time.sleep(1.1)
+
         eval_probes = []
         for _ in range(20):
             eval_probes.append(lan_call({"op": "tcp_probe_once", "host": "198.51.100.1", "port": 9210}))
@@ -922,23 +935,23 @@ table ip fw4_sim {
         check(all(x["ok"] for x in eval_probes), eval_probes)
         st_ecmp = read_stats()
         check(st_ecmp["ecmp_dsts_active"] == 1, st_ecmp)
-        check(st_ecmp["ecmp_samples"] >= 28, st_ecmp)
-        check(st_ecmp["ecmp_hits"] >= 10, f"expected ECMP hits on warm dst, got {st_ecmp}")
+        check(st_ecmp["ecmp_samples"] >= 40, st_ecmp)
+        check(st_ecmp["ecmp_hits"] >= 14, f"expected ECMP hits on warm dst, got {st_ecmp}")
 
         rc, out, err = run_ctl("ns_router", "ecmp")
         check(rc == 0, err)
         ecmp_rows = json.loads(out)
         check(len(ecmp_rows) == 1 and ecmp_rows[0]["dst_ip"] == "198.51.100.1" and
               ecmp_rows[0]["dst_port"] == 9210, ecmp_rows)
-        check(ecmp_rows[0]["best_port"] in range(7000, 7004), f"expected fast port as best: {ecmp_rows}")
+        check(ecmp_rows[0]["best_port"] in range(7000, 7008), f"expected fast port as best: {ecmp_rows}")
         check(ecmp_rows[0]["best_us"] < ecmp_rows[0]["baseline_us"], f"best not faster than baseline: {ecmp_rows}")
         fast_eval = sum(1 for x in eval_probes if x["rtt_ms"] < 45.0)
-        check(fast_eval >= 11, f"expected >=11/20 fast (<45ms) eval probes (random=2.7), got {fast_eval}: {eval_probes}")
+        check(fast_eval >= 11, f"expected >=11/20 fast (<45ms) eval probes (random=5.3), got {fast_eval}: {eval_probes}")
 
-        # Hot policy reload reserving all fast ports {7000..7003}: must never select reserved ports.
+        # Hot policy reload reserving all fast ports {7000..7007}: must never select reserved ports.
         rc, _, err = run_ctl("ns_router", "set", "--ifname", "veth-mape",
                              "--ip", "192.0.2.1", "--ports", "7000-7029",
-                             "--reserve", "7000-7003", "--eim", "--ecmp")
+                             "--reserve", "7000-7007", "--eim", "--ecmp")
         check(rc == 0, err)
         res_probes = [lan_call({"op": "tcp_probe_once", "host": "198.51.100.1", "port": 9210})
                       for _ in range(6)]
