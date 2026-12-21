@@ -12,6 +12,7 @@
 #include <linux/kernel.h>
 #include <linux/ktime.h>
 #include <linux/list.h>
+#include <linux/math64.h>
 #include <linux/mm.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
@@ -65,7 +66,7 @@
 #define MAPE_ECMP_EXPLORE_DENOM		5
 #define MAPE_ECMP_PORT_TTL		(300 * HZ)
 #define MAPE_ECMP_DST_IDLE_TTL		(600 * HZ)
-/* ~us units (ns >> 10, avoids 64-bit div on 32-bit targets). */
+/* Microsecond units via div_u64 (32-bit safe). */
 #define MAPE_ECMP_MIN_RTT_US		50000u
 #define MAPE_ECMP_RETRANS_US		950000u
 #define MAPE_ECMP_FAIL_PENALTY_US	500000u
@@ -870,6 +871,7 @@ static bool mape_ecmp_inflight_pop(struct mape_ecmp_table *ecmp,
 				   bool *explored_out)
 {
 	struct mape_ecmp_inflight_bucket *bucket;
+	unsigned long now = jiffies;
 	bool found = false;
 	unsigned int i;
 
@@ -881,11 +883,13 @@ static bool mape_ecmp_inflight_pop(struct mape_ecmp_table *ecmp,
 		if (!s->used)
 			continue;
 		if (s->ct_cookie == ct_cookie && !memcmp(&s->key, key, sizeof(*key))) {
-			*t_syn_out = s->t_syn_ns;
-			*explored_out = s->explored != 0;
+			if (time_before(now, s->born + MAPE_ECMP_INFLIGHT_TIMEOUT)) {
+				*t_syn_out = s->t_syn_ns;
+				*explored_out = s->explored != 0;
+				found = true;
+			}
 			s->used = 0;
 			atomic_dec(&ecmp->inflight_active);
-			found = true;
 			break;
 		}
 	}
@@ -1225,7 +1229,8 @@ static unsigned int mape_ecmp_in_hook(void *priv, struct sk_buff *skb,
 
 	now_ns = ktime_get_ns();
 	delta_ns = now_ns > t_syn_ns ? (now_ns - t_syn_ns) : 0;
-	rtt_us = (delta_ns >> 10) > U32_MAX ? U32_MAX : (u32)(delta_ns >> 10);
+	delta_ns = div_u64(delta_ns, NSEC_PER_USEC);
+	rtt_us = delta_ns > U32_MAX ? U32_MAX : (u32)delta_ns;
 
 	memset(&dkey, 0, sizeof(dkey));
 	dkey.remote_ip = ikey.remote_ip;
@@ -1304,6 +1309,7 @@ static void mape_maybe_disable_ecmp_locked(struct net *net,
 					   struct mape_net *mnet)
 {
 	struct mape_policy *pol;
+	bool unhooked = false;
 
 	list_for_each_entry(pol, &mnet->policies, list) {
 		if (pol->flags & MAPE_POLICY_F_ECMP)
@@ -1313,9 +1319,10 @@ static void mape_maybe_disable_ecmp_locked(struct net *net,
 	if (mnet->ecmp_hook_registered) {
 		nf_unregister_net_hook(net, &mnet->ecmp_hook);
 		WRITE_ONCE(mnet->ecmp_hook_registered, false);
+		unhooked = true;
 	}
 	if (mnet->ecmp) {
-		if (mnet->hook_registered)
+		if (mnet->hook_registered || unhooked)
 			synchronize_rcu();
 		mape_ecmp_table_drain(mnet);
 	}

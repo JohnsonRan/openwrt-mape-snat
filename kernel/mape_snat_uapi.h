@@ -10,7 +10,8 @@
 #define MAPE_SNAT_HYBRID_NEAR 16
 #define MAPE_SNAT_BITMAP_BYTES 8192
 #define MAPE_POLICY_F_EIM_UDP (1u << 0)
-#define MAPE_POLICY_F_ECMP (1u << 1)
+/* Bit 1 was TCP-only ECMP in 0.4.x; use bit 2 so mixed versions fail closed. */
+#define MAPE_POLICY_F_ECMP (1u << 2)
 #define MAPE_POLICY_FLAGS_MASK (MAPE_POLICY_F_EIM_UDP | MAPE_POLICY_F_ECMP)
 
 /* Byte-oriented wire format; independent of word size and endianness. */
