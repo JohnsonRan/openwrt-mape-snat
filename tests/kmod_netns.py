@@ -41,7 +41,7 @@ def run_ctl(ns, *args):
 
 
 WAN_SERVER = r'''
-import json, selectors, socket, struct, sys
+import json, selectors, socket, struct, sys, threading, time
 
 def checksum(data):
     if len(data) % 2:
@@ -50,6 +50,10 @@ def checksum(data):
     while acc >> 16:
         acc = (acc & 0xffff) + (acc >> 16)
     return (~acc) & 0xffff
+
+def tcp_checksum(src_ip, dst_ip, seg):
+    pseudo = socket.inet_aton(src_ip) + socket.inet_aton(dst_ip) + struct.pack("!BBH", 0, 6, len(seg))
+    return checksum(pseudo + seg)
 
 sel = selectors.DefaultSelector()
 sockets = []
@@ -61,6 +65,28 @@ tcp_srv.listen(64)
 tcp_srv.setblocking(False)
 sel.register(tcp_srv, selectors.EVENT_READ, ("tcp_accept", None))
 sockets.append(tcp_srv)
+
+# Raw TCP responder on port 9210: injects deterministic per-source-port SYN-ACK
+# latency so kmod_netns can verify passive TCP ECMP convergence without netem.
+ecmp_raw = socket.socket(socket.AF_INET, socket.SOCK_RAW, socket.IPPROTO_TCP)
+ecmp_raw.setsockopt(socket.SOL_SOCKET, socket.SO_MARK, 0x42)
+ecmp_raw.bind(("198.51.100.1", 0))
+ecmp_raw.setblocking(False)
+sel.register(ecmp_raw, selectors.EVENT_READ, ("ecmp_tcp", None))
+sockets.append(ecmp_raw)
+
+def send_delayed_synack(dst_ip, dst_port, src_ip, src_port, client_seq, delay_s):
+    time.sleep(delay_s)
+    # Build minimal 20-byte TCP SYN|ACK segment
+    seq = 0x10203040
+    ack = (client_seq + 1) & 0xffffffff
+    hdr0 = struct.pack("!HHIIBBHHH", src_port, dst_port, seq, ack, (5 << 4), 0x12, 65535, 0, 0)
+    csum = tcp_checksum(src_ip, dst_ip, hdr0)
+    seg = struct.pack("!HHIIBBHHH", src_port, dst_port, seq, ack, (5 << 4), 0x12, 65535, csum, 0)
+    try:
+        ecmp_raw.sendto(seg, (dst_ip, 0))
+    except OSError:
+        pass
 
 for ip, port in [
     ("198.51.100.1", 9200),
@@ -106,6 +132,25 @@ while True:
             data, ancdata, _, peer = s.recvmsg(2048, 256)
             reply = f"{peer[0]}:{peer[1]}:{data.decode(errors='replace')}".encode()
             s.sendmsg([reply], ancdata, 0, peer)
+        elif kind == "ecmp_tcp":
+            pkt, _ = s.recvfrom(2048)
+            ihl = (pkt[0] & 0x0f) * 4
+            if len(pkt) < ihl + 20:
+                continue
+            src_ip = socket.inet_ntoa(pkt[12:16])
+            dst_ip = socket.inet_ntoa(pkt[16:20])
+            sport, dport, cseq, _, off_r, flags = struct.unpack("!HHIIBB", pkt[ihl:ihl + 14])
+            if dst_ip != "198.51.100.1" or dport != 9210 or (flags & 0x17) != 0x02:
+                continue
+            # Fast tier {7000..7003}: 15ms; slow tier {7004..7029}: 90ms; 7030: blackhole
+            if sport == 7030:
+                continue
+            delay = 0.015 if 7000 <= sport <= 7003 else 0.090
+            threading.Thread(
+                target=send_delayed_synack,
+                args=(src_ip, sport, dst_ip, dport, cseq, delay),
+                daemon=True,
+            ).start()
         elif kind == "icmp":
             pkt, ancdata, _, peer = s.recvmsg(2048, 256)
             ihl = (pkt[0] & 0x0f) * 4
@@ -270,6 +315,21 @@ for line in sys.stdin:
         finally:
             raw.close()
         print(json.dumps(got), flush=True)
+    elif op == "tcp_probe_once":
+        host, port, timeout = req["host"], req["port"], req.get("timeout", 1.5)
+        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+        s.settimeout(timeout)
+        t0 = time.monotonic()
+        try:
+            s.connect((host, port))
+            dt_ms = round((time.monotonic() - t0) * 1000.0, 2)
+            res = {"ok": True, "rtt_ms": dt_ms}
+        except OSError as exc:
+            res = {"ok": False, "err": type(exc).__name__}
+        finally:
+            s.close()
+        print(json.dumps(res), flush=True)
     elif op == "quit":
         print(json.dumps({"quit": True}), flush=True)
         break
@@ -372,6 +432,14 @@ def main():
         netns_exec("ns_wan", ["ip", "route", "add", "192.0.2.0/24", "via", "100.64.0.2", "dev", "veth-w-mape"])
         netns_exec("ns_wan", ["ip", "route", "add", "203.0.113.99/32", "via", "100.64.1.2", "dev", "veth-w-bp"])
         netns_exec("ns_wan", ["sysctl", "-q", "-w", "net.ipv4.icmp_echo_ignore_all=1"])
+        netns_exec("ns_wan", ["nft", "-f", "-"], input_bytes=b"""
+table ip wan_ecmp {
+    chain output {
+        type filter hook output priority filter; policy accept;
+        tcp sport 9210 meta mark != 0x42 drop
+    }
+}
+""")
 
         # fw4-equivalent nftables table: trap IP on veth-mape (must be preempted),
         # normal SNAT on veth-bypass (must pass through untouched).
@@ -797,8 +865,111 @@ table ip fw4_sim {
         check(rc == 0, err)
         wait_unhook()
 
+        # --- Passive TCP ECMP suite (re-create veth-mape pair) ---
+        netns_exec("ns_router", ["ip", "link", "add", "veth-mape", "type", "veth", "peer", "name", "veth-w-mape"])
+        netns_exec("ns_router", ["ip", "link", "set", "veth-w-mape", "netns", "ns_wan"])
+        netns_exec("ns_router", ["ip", "addr", "add", "100.64.0.2/24", "dev", "veth-mape"])
+        netns_exec("ns_router", ["ip", "link", "set", "veth-mape", "up"])
+        netns_exec("ns_router", ["ip", "route", "add", "198.51.100.0/24", "via", "100.64.0.1", "dev", "veth-mape"])
+        netns_exec("ns_wan", ["ip", "addr", "add", "100.64.0.1/24", "dev", "veth-w-mape"])
+        netns_exec("ns_wan", ["ip", "link", "set", "veth-w-mape", "up"])
+        netns_exec("ns_wan", ["ip", "route", "add", "192.0.2.0/24", "via", "100.64.0.2", "dev", "veth-w-mape"])
+        # Shrink RST close timeout so fast ports become reusable quickly in test.
+        netns_exec("ns_router", ["sysctl", "-q", "-w", "net.netfilter.nf_conntrack_tcp_timeout_close=1"])
+
+        # Enable --ecmp alongside --eim; verify get reports both flags.
+        rc, out, err = run_ctl("ns_router", "set", "--ifname", "veth-mape",
+                               "--ip", "192.0.2.1", "--ports", "7000-7029", "--eim", "--ecmp")
+        check(rc == 0, err)
+        rc, out, err = run_ctl("ns_router", "get", "--ifname", "veth-mape")
+        check(rc == 0, err)
+        pol_ecmp = json.loads(out)
+        check(pol_ecmp["eim_udp"] is True and pol_ecmp["ecmp_tcp"] is True, pol_ecmp)
+
+        # Low-latency (<50ms) destination 9200 must NOT be admitted into ECMP table.
+        for _ in range(5):
+            r = lan_call({"op": "tcp_open", "n": 1, "host": "198.51.100.1", "port": 9200})
+            check(len(r) == 1 and r[0][0] == "192.0.2.1", r)
+            lan_call({"op": "tcp_close_all"})
+        st0 = read_stats()
+        check(st0["ecmp_dsts_active"] == 0, f"fast local dst was wrongly admitted: {st0}")
+
+        # High-latency differential destination 9210: {7000..7003}=15ms (13.3%) vs {7004..7029}=90ms.
+        # Deterministically warm up: admit on slow ports (>=50ms), observe all 4 fast ports,
+        # then open the full 30-port pool and evaluate 20 probes spaced > 1s/4 so TCP CLOSE never starves Top-4.
+        rc, _, err = run_ctl("ns_router", "set", "--ifname", "veth-mape",
+                             "--ip", "192.0.2.1", "--ports", "7004-7029", "--eim", "--ecmp")
+        check(rc == 0, err)
+        warm_slow = [lan_call({"op": "tcp_probe_once", "host": "198.51.100.1", "port": 9210})
+                     for _ in range(4)]
+        check(all(x["ok"] and x["rtt_ms"] >= 50.0 for x in warm_slow), warm_slow)
+
+        rc, _, err = run_ctl("ns_router", "set", "--ifname", "veth-mape",
+                             "--ip", "192.0.2.1", "--ports", "7000-7003", "--eim", "--ecmp")
+        check(rc == 0, err)
+        warm_fast = [lan_call({"op": "tcp_probe_once", "host": "198.51.100.1", "port": 9210})
+                     for _ in range(4)]
+        check(all(x["ok"] and x["rtt_ms"] < 45.0 for x in warm_fast), warm_fast)
+
+        rc, _, err = run_ctl("ns_router", "set", "--ifname", "veth-mape",
+                             "--ip", "192.0.2.1", "--ports", "7000-7029", "--eim", "--ecmp")
+        check(rc == 0, err)
+        time.sleep(1.1)
+        eval_probes = []
+        for _ in range(20):
+            eval_probes.append(lan_call({"op": "tcp_probe_once", "host": "198.51.100.1", "port": 9210}))
+            time.sleep(0.30)
+        check(all(x["ok"] for x in eval_probes), eval_probes)
+        st_ecmp = read_stats()
+        check(st_ecmp["ecmp_dsts_active"] == 1, st_ecmp)
+        check(st_ecmp["ecmp_samples"] >= 28, st_ecmp)
+        check(st_ecmp["ecmp_hits"] >= 10, f"expected ECMP hits on warm dst, got {st_ecmp}")
+
+        rc, out, err = run_ctl("ns_router", "ecmp")
+        check(rc == 0, err)
+        ecmp_rows = json.loads(out)
+        check(len(ecmp_rows) == 1 and ecmp_rows[0]["dst_ip"] == "198.51.100.1" and
+              ecmp_rows[0]["dst_port"] == 9210, ecmp_rows)
+        check(ecmp_rows[0]["best_port"] in range(7000, 7004), f"expected fast port as best: {ecmp_rows}")
+        check(ecmp_rows[0]["best_us"] < ecmp_rows[0]["baseline_us"], f"best not faster than baseline: {ecmp_rows}")
+        fast_eval = sum(1 for x in eval_probes if x["rtt_ms"] < 45.0)
+        check(fast_eval >= 11, f"expected >=11/20 fast (<45ms) eval probes (random=2.7), got {fast_eval}: {eval_probes}")
+
+        # Hot policy reload reserving all fast ports {7000..7003}: must never select reserved ports.
+        rc, _, err = run_ctl("ns_router", "set", "--ifname", "veth-mape",
+                             "--ip", "192.0.2.1", "--ports", "7000-7029",
+                             "--reserve", "7000-7003", "--eim", "--ecmp")
+        check(rc == 0, err)
+        res_probes = [lan_call({"op": "tcp_probe_once", "host": "198.51.100.1", "port": 9210})
+                      for _ in range(6)]
+        check(all(x["ok"] and x["rtt_ms"] >= 50.0 for x in res_probes), f"reserved fast port leaked: {res_probes}")
+
+        # Blackhole port 7030 triggers inflight timeout sweep (>2.5s) and increments ecmp_timeouts.
+        rc, _, err = run_ctl("ns_router", "set", "--ifname", "veth-mape",
+                             "--ip", "192.0.2.1", "--ports", "7030", "--ecmp")
+        check(rc == 0, err)
+        to_before = read_stats()["ecmp_timeouts"]
+        bh = lan_call({"op": "tcp_probe_once", "host": "198.51.100.1", "port": 9210, "timeout": 0.4})
+        check(not bh["ok"], bh)
+        deadline = time.monotonic() + 4.5
+        while read_stats()["ecmp_timeouts"] <= to_before:
+            check(time.monotonic() < deadline, "ECMP inflight timeout was not reaped")
+            time.sleep(0.1)
+
+        # Disabling --ecmp drains tracked destinations cleanly to zero.
+        rc, _, err = run_ctl("ns_router", "set", "--ifname", "veth-mape",
+                             "--ip", "192.0.2.1", "--ports", "7000-7029")
+        check(rc == 0, err)
+        check(read_stats()["ecmp_dsts_active"] == 0, read_stats())
+        rc, out, err = run_ctl("ns_router", "ecmp")
+        check(rc == 0 and json.loads(out) == [], (rc, out, err))
+
+        rc, _, err = run_ctl("ns_router", "del", "--ifname", "veth-mape")
+        check(rc == 0, err)
+        wait_unhook()
+
         lan_call({"op": "quit"})
-        print(f"PASS: 3-netns live data-plane suite ({stats})")
+        print(f"PASS: 3-netns live data-plane suite ({st_ecmp})")
         return 0
     finally:
         if lan_proc is not None:

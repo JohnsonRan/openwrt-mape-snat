@@ -107,7 +107,7 @@ def main():
 
     assert m.to_json([decoded[0]]) == (
         '[{"ifname":"wan","public_ip":"192.0.2.1","port_count":2,'
-        '"budget":2,"stride":1,"eim_udp":true}]'), m.to_json([decoded[0]])
+        '"budget":2,"stride":1,"eim_udp":true,"ecmp_tcp":false}]'), m.to_json([decoded[0]])
     print("PASS: JSON output matches the C client's compact layout")
 
     c = client("done_eio")
