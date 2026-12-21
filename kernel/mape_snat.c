@@ -53,13 +53,13 @@
 #define MAPE_EIM_ANCHORS		2
 #define MAPE_EIM_IDLE_TTL		(120 * HZ)
 #define MAPE_EIM_UNCONFIRMED_GRACE	(2 * HZ)
-#define MAPE_ECMP_INFLIGHT_BUCKETS	128
+#define MAPE_ECMP_INFLIGHT_BUCKETS	256
 #define MAPE_ECMP_INFLIGHT_WAYS		4
 #define MAPE_ECMP_INFLIGHT_TIMEOUT	((5 * HZ) / 2)
-#define MAPE_ECMP_DST_BUCKETS		64
+#define MAPE_ECMP_DST_BUCKETS		256
 #define MAPE_ECMP_DST_WAYS		4
-#define MAPE_ECMP_TOP_PORTS		16
-#define MAPE_ECMP_CANDIDATES		4
+#define MAPE_ECMP_TOP_PORTS		32
+#define MAPE_ECMP_CANDIDATES		16
 #define MAPE_ECMP_MIN_PORTS		4
 #define MAPE_ECMP_EXPLORE_DENOM		5
 #define MAPE_ECMP_PORT_TTL		(300 * HZ)
@@ -1069,31 +1069,37 @@ static unsigned int mape_ecmp_pick_candidates(struct mape_net *mnet,
 	}
 
 	*tracked_out = true;
-	for (i = 0; i < MAPE_ECMP_TOP_PORTS; i++) {
-		struct mape_ecmp_port *p = &dst->ports[i];
-		u32 sc;
-		unsigned int pos;
+	{
+		u32 baseline_us = dst->baseline_rtt_us;
 
-		if (!p->port)
-			continue;
-		if (time_after_eq(now, p->last_seen + MAPE_ECMP_PORT_TTL)) {
-			memset(p, 0, sizeof(*p));
-			continue;
-		}
-		fresh_cnt++;
-		if (p->fails > 0)
-			continue;
-		sc = mape_ecmp_port_score(p);
-		if (n_cands < MAPE_ECMP_CANDIDATES || sc < scores[n_cands - 1]) {
-			pos = n_cands < MAPE_ECMP_CANDIDATES ? n_cands++ :
-			      MAPE_ECMP_CANDIDATES - 1;
-			while (pos > 0 && sc < scores[pos - 1]) {
-				scores[pos] = scores[pos - 1];
-				cands[pos] = cands[pos - 1];
-				pos--;
+		for (i = 0; i < MAPE_ECMP_TOP_PORTS; i++) {
+			struct mape_ecmp_port *p = &dst->ports[i];
+			u32 sc;
+			unsigned int pos;
+
+			if (!p->port)
+				continue;
+			if (time_after_eq(now, p->last_seen + MAPE_ECMP_PORT_TTL)) {
+				memset(p, 0, sizeof(*p));
+				continue;
 			}
-			scores[pos] = sc;
-			cands[pos] = p->port;
+			fresh_cnt++;
+			if (p->fails > 0)
+				continue;
+			sc = mape_ecmp_port_score(p);
+			if (baseline_us && sc > baseline_us)
+				continue;
+			if (n_cands < MAPE_ECMP_CANDIDATES || sc < scores[n_cands - 1]) {
+				pos = n_cands < MAPE_ECMP_CANDIDATES ? n_cands++ :
+				      MAPE_ECMP_CANDIDATES - 1;
+				while (pos > 0 && sc < scores[pos - 1]) {
+					scores[pos] = scores[pos - 1];
+					cands[pos] = cands[pos - 1];
+					pos--;
+				}
+				scores[pos] = sc;
+				cands[pos] = p->port;
+			}
 		}
 	}
 	spin_unlock_bh(&bucket->lock);
