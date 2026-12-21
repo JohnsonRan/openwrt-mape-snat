@@ -1422,6 +1422,8 @@ struct mape_candidate_ctx {
 	u16 zone_id;
 	u16 skip_port1;
 	u16 skip_port2;
+	u16 skip_ecmp[MAPE_ECMP_CANDIDATES];
+	u8 n_skip_ecmp;
 	u8 proto;
 	bool is_icmp;
 	enum mape_eim_filter eim_filter;
@@ -1440,9 +1442,14 @@ static int mape_try_claim_port(unsigned short port, void *data)
 {
 	struct mape_candidate_ctx *c = data;
 	struct mape_claim_key key;
+	unsigned int si;
 
 	if (port == c->skip_port1 || port == c->skip_port2)
 		return 1;
+	for (si = 0; si < c->n_skip_ecmp; si++) {
+		if (port == c->skip_ecmp[si])
+			return 1;
+	}
 
 	if (c->eim_filter != MAPE_EIM_ANY && c->eim) {
 		bool used = atomic_read(&c->eim->port_use[port]) > 0;
@@ -1657,13 +1664,15 @@ static unsigned int mape_snat_hook(void *priv, struct sk_buff *skb,
 						    &tracked, &explore);
 		if (n_cands > 0) {
 			for (ci = 0; ci < n_cands; ci++) {
-				if (mape_port_test(pol->port_bits, cands[ci]) &&
-				    !mape_try_claim_port(cands[ci], &ctx)) {
+				if (!mape_port_test(pol->port_bits, cands[ci]))
+					continue;
+				if (!mape_try_claim_port(cands[ci], &ctx)) {
 					port = cands[ci];
 					rc = MAPE_FOUND;
 					ecmp_hit = true;
 					break;
 				}
+				ctx.skip_ecmp[ctx.n_skip_ecmp++] = cands[ci];
 			}
 			if (!ecmp_hit)
 				ecmp_fallback = true;
