@@ -12,6 +12,7 @@
 #include <linux/kernel.h>
 #include <linux/ktime.h>
 #include <linux/list.h>
+#include <linux/math64.h>
 #include <linux/mm.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
@@ -26,6 +27,7 @@
 #include <linux/spinlock.h>
 #include <linux/string.h>
 #include <linux/tcp.h>
+#include <linux/udp.h>
 #include <linux/version.h>
 #include <linux/workqueue.h>
 #include <net/genetlink.h>
@@ -64,7 +66,7 @@
 #define MAPE_ECMP_EXPLORE_DENOM		5
 #define MAPE_ECMP_PORT_TTL		(300 * HZ)
 #define MAPE_ECMP_DST_IDLE_TTL		(600 * HZ)
-/* ~us units (ns >> 10, avoids 64-bit div on 32-bit targets). */
+/* Microsecond units via div_u64 (32-bit safe). */
 #define MAPE_ECMP_MIN_RTT_US		50000u
 #define MAPE_ECMP_RETRANS_US		950000u
 #define MAPE_ECMP_FAIL_PENALTY_US	500000u
@@ -149,7 +151,8 @@ struct mape_ecmp_inflight_key {
 	__be16 remote_port;
 	u16 public_port; /* host order */
 	u16 zone_id;
-	u16 pad;
+	u8 proto;
+	u8 pad;
 };
 
 struct mape_ecmp_inflight_slot {
@@ -171,6 +174,8 @@ struct mape_ecmp_dst_key {
 	__be32 remote_ip;
 	__be16 remote_port;
 	u16 zone_id;
+	u8 proto;
+	u8 pad[3];
 };
 
 struct mape_ecmp_port {
@@ -866,6 +871,7 @@ static bool mape_ecmp_inflight_pop(struct mape_ecmp_table *ecmp,
 				   bool *explored_out)
 {
 	struct mape_ecmp_inflight_bucket *bucket;
+	unsigned long now = jiffies;
 	bool found = false;
 	unsigned int i;
 
@@ -877,11 +883,13 @@ static bool mape_ecmp_inflight_pop(struct mape_ecmp_table *ecmp,
 		if (!s->used)
 			continue;
 		if (s->ct_cookie == ct_cookie && !memcmp(&s->key, key, sizeof(*key))) {
-			*t_syn_out = s->t_syn_ns;
-			*explored_out = s->explored != 0;
+			if (time_before(now, s->born + MAPE_ECMP_INFLIGHT_TIMEOUT)) {
+				*t_syn_out = s->t_syn_ns;
+				*explored_out = s->explored != 0;
+				found = true;
+			}
 			s->used = 0;
 			atomic_dec(&ecmp->inflight_active);
-			found = true;
 			break;
 		}
 	}
@@ -1158,7 +1166,6 @@ static unsigned int mape_ecmp_in_hook(void *priv, struct sk_buff *skb,
 	struct mape_net *mnet = priv;
 	struct mape_ecmp_table *ecmp;
 	struct iphdr *iph;
-	struct tcphdr _tcph, *th;
 	struct nf_conn *ct;
 	enum ip_conntrack_info ctinfo;
 	const struct nf_conntrack_tuple *rtup;
@@ -1167,33 +1174,54 @@ static unsigned int mape_ecmp_in_hook(void *priv, struct sk_buff *skb,
 	u64 t_syn_ns, now_ns, delta_ns;
 	u32 rtt_us;
 	bool explored = false;
+	u8 proto;
 
 	if (!state->in || skb->protocol != htons(ETH_P_IP))
+		return NF_ACCEPT;
+	ecmp = smp_load_acquire(&mnet->ecmp);
+	if (!ecmp || atomic_read(&ecmp->inflight_active) == 0)
 		return NF_ACCEPT;
 	if (!pskb_may_pull(skb, sizeof(*iph)))
 		return NF_ACCEPT;
 	iph = ip_hdr(skb);
-	if (iph->protocol != IPPROTO_TCP || iph->ihl < 5)
+	if (iph->ihl < 5)
 		return NF_ACCEPT;
-	th = skb_header_pointer(skb, iph->ihl * 4, sizeof(_tcph), &_tcph);
-	if (!th || !th->syn || !th->ack || th->rst)
+
+	proto = iph->protocol;
+	if (proto == IPPROTO_TCP) {
+		struct tcphdr _tcph, *th;
+
+		th = skb_header_pointer(skb, iph->ihl * 4, sizeof(_tcph), &_tcph);
+		if (!th || !th->syn || !th->ack || th->rst)
+			return NF_ACCEPT;
+	} else if (proto == IPPROTO_UDP) {
+		struct udphdr _udph, *uh;
+
+		uh = skb_header_pointer(skb, iph->ihl * 4, sizeof(_udph), &_udph);
+		if (!uh)
+			return NF_ACCEPT;
+	} else {
 		return NF_ACCEPT;
+	}
 
 	ct = nf_ct_get(skb, &ctinfo);
 	if (!ct || nf_ct_l3num(ct) != NFPROTO_IPV4 ||
 	    CTINFO2DIR(ctinfo) != IP_CT_DIR_REPLY)
 		return NF_ACCEPT;
-
-	ecmp = smp_load_acquire(&mnet->ecmp);
-	if (!ecmp)
+	/* Established UDP streams set IPS_ASSURED only on packets after the
+	 * first reply (nf_conntrack_in sets IPS_SEEN_REPLY after proto handler),
+	 * so bulk UDP data bypasses the inflight hash lookup.
+	 */
+	if (proto == IPPROTO_UDP && test_bit(IPS_ASSURED_BIT, &ct->status))
 		return NF_ACCEPT;
 
 	rtup = &ct->tuplehash[IP_CT_DIR_REPLY].tuple;
 	memset(&ikey, 0, sizeof(ikey));
 	ikey.remote_ip = rtup->src.u3.ip;
-	ikey.remote_port = rtup->src.u.tcp.port;
-	ikey.public_port = ntohs(rtup->dst.u.tcp.port);
+	ikey.remote_port = rtup->src.u.all;
+	ikey.public_port = ntohs(rtup->dst.u.all);
 	ikey.zone_id = nf_ct_zone_id(nf_ct_zone(ct), IP_CT_DIR_REPLY);
+	ikey.proto = proto;
 
 	if (!mape_ecmp_inflight_pop(ecmp, &ikey, (unsigned long)ct, &t_syn_ns,
 				    &explored))
@@ -1201,12 +1229,14 @@ static unsigned int mape_ecmp_in_hook(void *priv, struct sk_buff *skb,
 
 	now_ns = ktime_get_ns();
 	delta_ns = now_ns > t_syn_ns ? (now_ns - t_syn_ns) : 0;
-	rtt_us = (delta_ns >> 10) > U32_MAX ? U32_MAX : (u32)(delta_ns >> 10);
+	delta_ns = div_u64(delta_ns, NSEC_PER_USEC);
+	rtt_us = delta_ns > U32_MAX ? U32_MAX : (u32)delta_ns;
 
 	memset(&dkey, 0, sizeof(dkey));
 	dkey.remote_ip = ikey.remote_ip;
 	dkey.remote_port = ikey.remote_port;
 	dkey.zone_id = ikey.zone_id;
+	dkey.proto = proto;
 	mape_ecmp_record(mnet, &dkey, ikey.public_port, rtt_us, false, explored);
 
 	return NF_ACCEPT;
@@ -1233,9 +1263,12 @@ static void mape_ecmp_sweep(struct mape_net *mnet, struct mape_ecmp_table *ecmp)
 			if (!s->used)
 				continue;
 			if (time_after_eq(now, s->born + MAPE_ECMP_INFLIGHT_TIMEOUT)) {
+				memset(&timed_out[n_to].dkey, 0,
+				       sizeof(timed_out[n_to].dkey));
 				timed_out[n_to].dkey.remote_ip = s->key.remote_ip;
 				timed_out[n_to].dkey.remote_port = s->key.remote_port;
 				timed_out[n_to].dkey.zone_id = s->key.zone_id;
+				timed_out[n_to].dkey.proto = s->key.proto;
 				timed_out[n_to].port = s->key.public_port;
 				timed_out[n_to].explored = s->explored != 0;
 				n_to++;
@@ -1276,18 +1309,20 @@ static void mape_maybe_disable_ecmp_locked(struct net *net,
 					   struct mape_net *mnet)
 {
 	struct mape_policy *pol;
+	bool unhooked = false;
 
 	list_for_each_entry(pol, &mnet->policies, list) {
-		if (pol->flags & MAPE_POLICY_F_ECMP_TCP)
+		if (pol->flags & MAPE_POLICY_F_ECMP)
 			return;
 	}
 
 	if (mnet->ecmp_hook_registered) {
 		nf_unregister_net_hook(net, &mnet->ecmp_hook);
 		WRITE_ONCE(mnet->ecmp_hook_registered, false);
+		unhooked = true;
 	}
 	if (mnet->ecmp) {
-		if (mnet->hook_registered)
+		if (mnet->hook_registered || unhooked)
 			synchronize_rcu();
 		mape_ecmp_table_drain(mnet);
 	}
@@ -1630,7 +1665,7 @@ static unsigned int mape_snat_hook(void *priv, struct sk_buff *skb,
 	unsigned int start, ret, limit;
 	bool use_eim, eim_hit = false, eim_conflict = false;
 	bool eim_force_update = false, eim_anchored = false;
-	bool use_ecmp, ecmp_is_syn = false;
+	bool use_ecmp, ecmp_sample = false;
 	bool ecmp_hit = false, ecmp_explored = false, ecmp_fallback = false;
 	u8 proto;
 
@@ -1670,15 +1705,21 @@ static unsigned int mape_snat_hook(void *priv, struct sk_buff *skb,
 	}
 
 	use_eim = (proto == IPPROTO_UDP && (pol->flags & MAPE_POLICY_F_EIM_UDP));
-	use_ecmp = (proto == IPPROTO_TCP && (pol->flags & MAPE_POLICY_F_ECMP_TCP));
-	if (use_ecmp && pskb_may_pull(skb, sizeof(struct iphdr))) {
-		const struct iphdr *iph = ip_hdr(skb);
+	use_ecmp = ((proto == IPPROTO_TCP || proto == IPPROTO_UDP) &&
+		    (pol->flags & MAPE_POLICY_F_ECMP));
+	if (use_ecmp) {
+		if (proto == IPPROTO_UDP) {
+			ecmp_sample = true;
+		} else if (pskb_may_pull(skb, sizeof(struct iphdr))) {
+			const struct iphdr *iph = ip_hdr(skb);
 
-		if (iph->ihl >= 5) {
-			struct tcphdr _th, *th;
+			if (iph->ihl >= 5) {
+				struct tcphdr _th, *th;
 
-			th = skb_header_pointer(skb, iph->ihl * 4, sizeof(_th), &_th);
-			ecmp_is_syn = th && th->syn && !th->ack;
+				th = skb_header_pointer(skb, iph->ihl * 4,
+							sizeof(_th), &_th);
+				ecmp_sample = th && th->syn && !th->ack;
+			}
 		}
 	}
 
@@ -1693,37 +1734,10 @@ static unsigned int mape_snat_hook(void *priv, struct sk_buff *skb,
 	ctx.is_icmp = (proto == IPPROTO_ICMP);
 	ctx.probe_limit = pol->budget;
 
-	if (use_ecmp) {
-		u16 cands[MAPE_ECMP_CANDIDATES];
-		bool tracked = false, explore = false;
-		unsigned int n_cands, ci;
-
-		memset(&ecmp_dkey, 0, sizeof(ecmp_dkey));
-		ecmp_dkey.remote_ip = ctx.reply.src.u3.ip;
-		ecmp_dkey.remote_port = ctx.reply.src.u.tcp.port;
-		ecmp_dkey.zone_id = ctx.zone_id;
-
-		n_cands = mape_ecmp_pick_candidates(mnet, &ecmp_dkey, cands,
-						    &tracked, &explore);
-		if (n_cands > 0) {
-			for (ci = 0; ci < n_cands; ci++) {
-				if (!mape_port_test(pol->port_bits, cands[ci]))
-					continue;
-				if (!mape_try_claim_port(cands[ci], &ctx)) {
-					port = cands[ci];
-					rc = MAPE_FOUND;
-					ecmp_hit = true;
-					break;
-				}
-				ctx.skip_ecmp[ctx.n_skip_ecmp++] = cands[ci];
-			}
-			if (!ecmp_hit)
-				ecmp_fallback = true;
-		} else if (tracked && explore) {
-			ecmp_explored = true;
-		}
-	}
-
+	/* EIM lookup runs before ECMP so existing UDP endpoint bindings always
+	 * keep RFC 4787 endpoint-independent mapping; brand-new UDP sockets
+	 * still use ECMP candidates and publish the chosen port into EIM.
+	 */
 	if (use_eim) {
 		u16 cached_port = 0;
 
@@ -1747,6 +1761,46 @@ static unsigned int mape_snat_hook(void *priv, struct sk_buff *skb,
 				}
 			} else {
 				eim_force_update = true;
+			}
+		}
+	}
+
+	if (use_ecmp) {
+		memset(&ecmp_dkey, 0, sizeof(ecmp_dkey));
+		ecmp_dkey.remote_ip = ctx.reply.src.u3.ip;
+		ecmp_dkey.remote_port = ctx.reply.src.u.all;
+		ecmp_dkey.zone_id = ctx.zone_id;
+		ecmp_dkey.proto = proto;
+
+		if (rc != MAPE_FOUND) {
+			u16 cands[MAPE_ECMP_CANDIDATES];
+			bool tracked = false, explore = false;
+			unsigned int n_cands, ci;
+
+			n_cands = mape_ecmp_pick_candidates(mnet, &ecmp_dkey, cands,
+							    &tracked, &explore);
+			if (n_cands > 0) {
+				if (use_eim)
+					ctx.eim_filter = MAPE_EIM_FREE_ONLY;
+				for (ci = 0; ci < n_cands; ci++) {
+					u32 before_probes = ctx.probes_used;
+
+					if (!mape_port_test(pol->port_bits, cands[ci]))
+						continue;
+					if (!mape_try_claim_port(cands[ci], &ctx)) {
+						port = cands[ci];
+						rc = MAPE_FOUND;
+						ecmp_hit = true;
+						break;
+					}
+					if (ctx.probes_used > before_probes)
+						ctx.skip_ecmp[ctx.n_skip_ecmp++] = cands[ci];
+				}
+				ctx.eim_filter = MAPE_EIM_ANY;
+				if (!ecmp_hit)
+					ecmp_fallback = true;
+			} else if (tracked && explore) {
+				ecmp_explored = true;
 			}
 		}
 	}
@@ -1844,10 +1898,12 @@ static unsigned int mape_snat_hook(void *priv, struct sk_buff *skb,
 			ctx.probe_limit = 0;
 			ctx.skip_port1 = 0;
 			ctx.skip_port2 = 0;
+			ctx.n_skip_ecmp = 0;
 			if (!mape_try_claim_port(winner, &ctx)) {
 				mape_claim_release(mnet, &old_key, ct);
 				port = winner;
 				eim_hit = true;
+				ecmp_hit = false;
 			} else {
 				eim_conflict = true;
 				atomic64_inc(&mnet->stats.eim_conflicts);
@@ -1895,7 +1951,7 @@ static unsigned int mape_snat_hook(void *priv, struct sk_buff *skb,
 	else if (ecmp_fallback)
 		atomic64_inc(&mnet->stats.ecmp_fallbacks);
 
-	if (ecmp_is_syn) {
+	if (ecmp_sample) {
 		struct mape_ecmp_inflight_key ikey;
 
 		memset(&ikey, 0, sizeof(ikey));
@@ -1903,6 +1959,7 @@ static unsigned int mape_snat_hook(void *priv, struct sk_buff *skb,
 		ikey.remote_port = ecmp_dkey.remote_port;
 		ikey.public_port = port;
 		ikey.zone_id = ecmp_dkey.zone_id;
+		ikey.proto = proto;
 		mape_ecmp_inflight_put(mnet, &ikey, (unsigned long)ct, !ecmp_hit);
 	}
 	return NF_ACCEPT;
@@ -2098,7 +2155,7 @@ static int mape_cmd_set_policy(struct sk_buff *skb, struct genl_info *info)
 		}
 		smp_store_release(&mnet->eim, eim);
 	}
-	if (pol->flags & MAPE_POLICY_F_ECMP_TCP) {
+	if (pol->flags & MAPE_POLICY_F_ECMP) {
 		err = mape_ensure_ecmp_locked(net, mnet);
 		if (err) {
 			mutex_unlock(&mnet->lock);
@@ -2108,7 +2165,7 @@ static int mape_cmd_set_policy(struct sk_buff *skb, struct genl_info *info)
 	}
 	err = mape_ensure_hook_locked(net, mnet);
 	if (err) {
-		if (pol->flags & MAPE_POLICY_F_ECMP_TCP)
+		if (pol->flags & MAPE_POLICY_F_ECMP)
 			mape_maybe_disable_ecmp_locked(net, mnet);
 		mutex_unlock(&mnet->lock);
 		kvfree(pol);
@@ -2120,8 +2177,8 @@ static int mape_cmd_set_policy(struct sk_buff *skb, struct genl_info *info)
 	if (old) {
 		bool disabled_eim = (old->flags & MAPE_POLICY_F_EIM_UDP) &&
 				    !(pol->flags & MAPE_POLICY_F_EIM_UDP);
-		bool disabled_ecmp = (old->flags & MAPE_POLICY_F_ECMP_TCP) &&
-				     !(pol->flags & MAPE_POLICY_F_ECMP_TCP);
+		bool disabled_ecmp = (old->flags & MAPE_POLICY_F_ECMP) &&
+				     !(pol->flags & MAPE_POLICY_F_ECMP);
 
 		list_replace_rcu(&old->list, &pol->list);
 		kvfree_rcu(old, rcu);
@@ -2160,7 +2217,7 @@ static int mape_cmd_del_policy(struct sk_buff *skb, struct genl_info *info)
 	}
 
 	bool was_eim = (old->flags & MAPE_POLICY_F_EIM_UDP) != 0;
-	bool was_ecmp = (old->flags & MAPE_POLICY_F_ECMP_TCP) != 0;
+	bool was_ecmp = (old->flags & MAPE_POLICY_F_ECMP) != 0;
 
 	list_del_rcu(&old->list);
 	mnet->policy_count--;
@@ -2302,6 +2359,7 @@ static int mape_cmd_dump_ecmp(struct sk_buff *skb, struct netlink_callback *cb)
 		unsigned int start_w = (unsigned int)pos % MAPE_ECMP_DST_WAYS;
 		struct {
 			bool valid;
+			u8 proto;
 			__be32 dst_ip;
 			u16 dst_port;
 			u32 baseline_us;
@@ -2340,6 +2398,7 @@ static int mape_cmd_dump_ecmp(struct sk_buff *skb, struct netlink_callback *cb)
 				}
 			}
 			snap[w].valid = true;
+			snap[w].proto = s->key.proto;
 			snap[w].dst_ip = s->key.remote_ip;
 			snap[w].dst_port = ntohs(s->key.remote_port);
 			snap[w].baseline_us = s->baseline_rtt_us;
@@ -2359,7 +2418,8 @@ static int mape_cmd_dump_ecmp(struct sk_buff *skb, struct netlink_callback *cb)
 				if (!hdr)
 					goto out;
 				genl_dump_check_consistent(cb, hdr);
-				if (nla_put_be32(skb, MAPE_ATTR_ECMP_DST_IP, snap[w].dst_ip) ||
+				if (nla_put_u8(skb, MAPE_ATTR_ECMP_PROTO, snap[w].proto) ||
+				    nla_put_be32(skb, MAPE_ATTR_ECMP_DST_IP, snap[w].dst_ip) ||
 				    nla_put_u16(skb, MAPE_ATTR_ECMP_DST_PORT, snap[w].dst_port) ||
 				    nla_put_u32(skb, MAPE_ATTR_ECMP_BASELINE_US, snap[w].baseline_us) ||
 				    nla_put_u32(skb, MAPE_ATTR_ECMP_BEST_US, snap[w].best_us) ||
@@ -2537,7 +2597,7 @@ static int mape_netdev_event(struct notifier_block *nb, unsigned long event,
 	old = mape_policy_find_key_locked(mnet, true, dev->ifindex, NULL);
 	if (old) {
 		bool was_eim = old->flags & MAPE_POLICY_F_EIM_UDP;
-		bool was_ecmp = old->flags & MAPE_POLICY_F_ECMP_TCP;
+		bool was_ecmp = old->flags & MAPE_POLICY_F_ECMP;
 
 		list_del_rcu(&old->list);
 		mnet->policy_count--;

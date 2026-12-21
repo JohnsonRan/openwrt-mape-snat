@@ -107,8 +107,35 @@ def main():
 
     assert m.to_json([decoded[0]]) == (
         '[{"ifname":"wan","public_ip":"192.0.2.1","port_count":2,'
-        '"budget":2,"stride":1,"eim_udp":true,"ecmp_tcp":false}]'), m.to_json([decoded[0]])
+        '"budget":2,"stride":1,"eim_udp":true,"ecmp":false}]'), m.to_json([decoded[0]])
     print("PASS: JSON output matches the C client's compact layout")
+
+    ecmp_ok = {
+        m.MAPE_ATTR_ECMP_PROTO: struct.pack("=B", socket.IPPROTO_UDP),
+        m.MAPE_ATTR_ECMP_DST_IP: socket.inet_pton(socket.AF_INET, "202.141.160.110"),
+        m.MAPE_ATTR_ECMP_DST_PORT: struct.pack("=H", 443),
+        m.MAPE_ATTR_ECMP_BASELINE_US: struct.pack("=I", 150000),
+        m.MAPE_ATTR_ECMP_BEST_US: struct.pack("=I", 80000),
+        m.MAPE_ATTR_ECMP_BEST_PORT: struct.pack("=H", 7020),
+        m.MAPE_ATTR_ECMP_PORT_COUNT: struct.pack("=I", 8),
+        m.MAPE_ATTR_ECMP_HITS: struct.pack("=Q", 12),
+    }
+    ecmp_row = m.decode_ecmp(ecmp_ok)
+    assert m.to_json([ecmp_row]) == (
+        '[{"proto":"udp","dst_ip":"202.141.160.110","dst_port":443,'
+        '"baseline_us":150000,"best_us":80000,"best_port":7020,"port_count":8,"hits":12}]'
+    ), m.to_json([ecmp_row])
+    for bad in (
+        {k: v for k, v in ecmp_ok.items() if k != m.MAPE_ATTR_ECMP_PROTO},
+        {**ecmp_ok, m.MAPE_ATTR_ECMP_PROTO: b""},
+        {**ecmp_ok, m.MAPE_ATTR_ECMP_PROTO: b"\x11\x00"},
+    ):
+        try:
+            m.decode_ecmp(bad)
+        except ValueError:
+            continue
+        raise AssertionError(f"accepted malformed ecmp proto attr: {bad}")
+    print("PASS: ECMP dump decoder validates MAPE_ATTR_ECMP_PROTO and matches compact JSON")
 
     c = client("done_eio")
     try:

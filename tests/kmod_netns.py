@@ -105,6 +105,23 @@ for ip, port in [
     sel.register(u, selectors.EVENT_READ, ("udp", (ip, port)))
     sockets.append(u)
 
+# Delayed UDP responder on 198.51.100.1:9210 with a DIFFERENT fast port tier
+# {7020..7027}=15ms vs slow=90ms (opposite of TCP 9210's {7000..7007}) to prove
+# TCP and UDP ECMP tables stay strictly isolated on the same dst_ip:dst_port.
+ecmp_udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+ecmp_udp.setsockopt(socket.IPPROTO_IP, socket.IP_PKTINFO, 1)
+ecmp_udp.bind(("198.51.100.1", 9210))
+ecmp_udp.setblocking(False)
+sel.register(ecmp_udp, selectors.EVENT_READ, ("ecmp_udp", None))
+sockets.append(ecmp_udp)
+
+def send_delayed_udp(sock, reply, ancdata, peer, delay_s):
+    time.sleep(delay_s)
+    try:
+        sock.sendmsg([reply], ancdata, 0, peer)
+    except OSError:
+        pass
+
 icmp_raw = socket.socket(socket.AF_INET, socket.SOCK_RAW, socket.IPPROTO_ICMP)
 icmp_raw.setsockopt(socket.IPPROTO_IP, socket.IP_PKTINFO, 1)
 icmp_raw.setblocking(False)
@@ -132,6 +149,18 @@ while True:
             data, ancdata, _, peer = s.recvmsg(2048, 256)
             reply = f"{peer[0]}:{peer[1]}:{data.decode(errors='replace')}".encode()
             s.sendmsg([reply], ancdata, 0, peer)
+        elif kind == "ecmp_udp":
+            data, ancdata, _, peer = s.recvmsg(2048, 256)
+            sport = peer[1]
+            if sport == 7030:
+                continue
+            delay = 0.015 if 7020 <= sport <= 7027 else 0.090
+            reply = f"{peer[0]}:{peer[1]}:{data.decode(errors='replace')}".encode()
+            threading.Thread(
+                target=send_delayed_udp,
+                args=(s, reply, ancdata, peer, delay),
+                daemon=True,
+            ).start()
         elif kind == "ecmp_tcp":
             pkt, _ = s.recvfrom(2048)
             ihl = (pkt[0] & 0x0f) * 4
@@ -329,6 +358,24 @@ for line in sys.stdin:
             res = {"ok": False, "err": type(exc).__name__}
         finally:
             s.close()
+        print(json.dumps(res), flush=True)
+    elif op == "udp_probe_once":
+        host, port, timeout = req["host"], req["port"], req.get("timeout", 1.5)
+        u = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        u.settimeout(timeout)
+        if "source" in req:
+            u.bind(("", req["source"]))
+        t0 = time.monotonic()
+        try:
+            u.sendto(b"uprobe", (host, port))
+            data, _ = u.recvfrom(512)
+            dt_ms = round((time.monotonic() - t0) * 1000.0, 2)
+            ip_str, p_str, _ = data.decode().split(":", 2)
+            res = {"ok": True, "ip": ip_str, "port": int(p_str), "rtt_ms": dt_ms}
+        except OSError as exc:
+            res = {"ok": False, "err": type(exc).__name__}
+        finally:
+            u.close()
         print(json.dumps(res), flush=True)
     elif op == "quit":
         print(json.dumps({"quit": True}), flush=True)
@@ -874,8 +921,10 @@ table ip fw4_sim {
         netns_exec("ns_wan", ["ip", "addr", "add", "100.64.0.1/24", "dev", "veth-w-mape"])
         netns_exec("ns_wan", ["ip", "link", "set", "veth-w-mape", "up"])
         netns_exec("ns_wan", ["ip", "route", "add", "192.0.2.0/24", "via", "100.64.0.2", "dev", "veth-w-mape"])
-        # Shrink RST close timeout so fast ports become reusable quickly in test.
+        # Shrink TCP CLOSE and UDP unreplied timeouts so fast ports recycle quickly in test.
         netns_exec("ns_router", ["sysctl", "-q", "-w", "net.netfilter.nf_conntrack_tcp_timeout_close=1"])
+        netns_exec("ns_router", ["sysctl", "-q", "-w", "net.netfilter.nf_conntrack_udp_timeout=1"])
+        netns_exec("ns_router", ["sysctl", "-q", "-w", "net.netfilter.nf_conntrack_udp_timeout_stream=2"])
 
         # Enable --ecmp alongside --eim; verify get reports both flags.
         rc, out, err = run_ctl("ns_router", "set", "--ifname", "veth-mape",
@@ -884,7 +933,7 @@ table ip fw4_sim {
         rc, out, err = run_ctl("ns_router", "get", "--ifname", "veth-mape")
         check(rc == 0, err)
         pol_ecmp = json.loads(out)
-        check(pol_ecmp["eim_udp"] is True and pol_ecmp["ecmp_tcp"] is True, pol_ecmp)
+        check(pol_ecmp["eim_udp"] is True and pol_ecmp["ecmp"] is True, pol_ecmp)
 
         # Low-latency (<50ms) destination 9200 must NOT be admitted into ECMP table.
         for _ in range(5):
@@ -941,14 +990,97 @@ table ip fw4_sim {
         rc, out, err = run_ctl("ns_router", "ecmp")
         check(rc == 0, err)
         ecmp_rows = json.loads(out)
-        check(len(ecmp_rows) == 1 and ecmp_rows[0]["dst_ip"] == "198.51.100.1" and
+        check(len(ecmp_rows) == 1 and ecmp_rows[0]["proto"] == "tcp" and
+              ecmp_rows[0]["dst_ip"] == "198.51.100.1" and
               ecmp_rows[0]["dst_port"] == 9210, ecmp_rows)
         check(ecmp_rows[0]["best_port"] in range(7000, 7008), f"expected fast port as best: {ecmp_rows}")
         check(ecmp_rows[0]["best_us"] < ecmp_rows[0]["baseline_us"], f"best not faster than baseline: {ecmp_rows}")
         fast_eval = sum(1 for x in eval_probes if x["rtt_ms"] < 45.0)
         check(fast_eval >= 11, f"expected >=11/20 fast (<45ms) eval probes (random=5.3), got {fast_eval}: {eval_probes}")
 
-        # Hot policy reload reserving all fast ports {7000..7007}: must never select reserved ports.
+        # UDP ECMP on the EXACT SAME 198.51.100.1:9210 with opposite fast tier {7020..7027}=15ms.
+        # Warm without --eim so EIM's 120s idle TTL does not hold warmup ports busy during eval.
+        rc, _, err = run_ctl("ns_router", "set", "--ifname", "veth-mape",
+                             "--ip", "192.0.2.1", "--ports", "7000-7019", "--ecmp")
+        check(rc == 0, err)
+        udp_warm_slow = [lan_call({"op": "udp_probe_once", "host": "198.51.100.1", "port": 9210})
+                         for _ in range(4)]
+        check(all(x["ok"] and x["rtt_ms"] >= 50.0 for x in udp_warm_slow), udp_warm_slow)
+
+        rc, _, err = run_ctl("ns_router", "set", "--ifname", "veth-mape",
+                             "--ip", "192.0.2.1", "--ports", "7020-7027", "--ecmp")
+        check(rc == 0, err)
+        udp_warm_fast = [lan_call({"op": "udp_probe_once", "host": "198.51.100.1", "port": 9210})
+                         for _ in range(8)]
+        check(all(x["ok"] and x["rtt_ms"] < 45.0 for x in udp_warm_fast), udp_warm_fast)
+
+        # Open full pool with --ecmp (no --eim) and verify UDP convergence + TCP/UDP isolation.
+        rc, _, err = run_ctl("ns_router", "set", "--ifname", "veth-mape",
+                             "--ip", "192.0.2.1", "--ports", "7000-7029", "--ecmp")
+        check(rc == 0, err)
+        time.sleep(1.2)
+        udp_eval = []
+        for _ in range(16):
+            udp_eval.append(lan_call({"op": "udp_probe_once", "host": "198.51.100.1", "port": 9210}))
+            time.sleep(0.20)
+        check(all(x["ok"] for x in udp_eval), udp_eval)
+        udp_fast_eval = sum(1 for x in udp_eval if x["rtt_ms"] < 45.0)
+        check(udp_fast_eval >= 9, f"expected >=9/16 fast UDP probes, got {udp_fast_eval}: {udp_eval}")
+
+        rc, out, err = run_ctl("ns_router", "ecmp")
+        check(rc == 0, err)
+        both_rows = {(r["proto"], r["dst_ip"], r["dst_port"]): r for r in json.loads(out)}
+        check(("tcp", "198.51.100.1", 9210) in both_rows and ("udp", "198.51.100.1", 9210) in both_rows, both_rows)
+        check(both_rows[("tcp", "198.51.100.1", 9210)]["best_port"] in range(7000, 7008), both_rows)
+        check(both_rows[("udp", "198.51.100.1", 9210)]["best_port"] in range(7020, 7028), both_rows)
+
+        # Re-enable --eim alongside --ecmp (fresh EIM table, warmed ECMP table) and verify:
+        # 1) Brand-new UDP sockets with --eim actually select fast ECMP ports {7020..7027}
+        #    (ecmp_hits rises and >=4/8 hit fast tier) AND anchor the chosen port into EIM.
+        # 2) An existing EIM socket bound to a slow port {7000..7019} keeps its EIM port even
+        #    when talking to the warmed UDP ECMP dst 9210 (EIM priority over ECMP).
+        rc, _, err = run_ctl("ns_router", "set", "--ifname", "veth-mape",
+                             "--ip", "192.0.2.1", "--ports", "7000-7029", "--eim", "--ecmp")
+        check(rc == 0, err)
+        time.sleep(1.2)
+        st_pre_eim_ecmp = read_stats()
+        eim_ecmp_fast = 0
+        for idx in range(8):
+            res = lan_call({
+                "op": "udp_eim", "source": 41240 + idx, "timeout": 1.0,
+                "targets": [["198.51.100.1", 9210], ["198.51.100.1", 9201]],
+            })
+            check(all(x["ok"] for x in res) and res[0]["port"] == res[1]["port"],
+                  f"new UDP socket did not anchor ECMP port into EIM: {res}")
+            if res[0]["port"] in range(7020, 7028):
+                eim_ecmp_fast += 1
+        st_post_eim_ecmp = read_stats()
+        check(st_post_eim_ecmp["ecmp_hits"] - st_pre_eim_ecmp["ecmp_hits"] >= 3,
+              f"combined --eim --ecmp did not hit ECMP: {st_pre_eim_ecmp} -> {st_post_eim_ecmp}")
+        check(eim_ecmp_fast >= 4,
+              f"expected >=4/8 fast UDP ports under --eim --ecmp, got {eim_ecmp_fast}")
+
+        # Bind an EIM socket strictly on slow ports {7000..7019}, then reopen {7000..7029}
+        # and verify it keeps its slow EIM port when talking to warmed UDP ECMP dst 9210.
+        rc, _, err = run_ctl("ns_router", "set", "--ifname", "veth-mape",
+                             "--ip", "192.0.2.1", "--ports", "7000-7019", "--eim", "--ecmp")
+        check(rc == 0, err)
+        pre_bind = lan_call({
+            "op": "udp_eim", "source": 41236, "timeout": 1.0,
+            "targets": [["198.51.100.1", 9200]],
+        })
+        check(pre_bind[0]["ok"] and pre_bind[0]["port"] in range(7000, 7020), pre_bind)
+        rc, _, err = run_ctl("ns_router", "set", "--ifname", "veth-mape",
+                             "--ip", "192.0.2.1", "--ports", "7000-7029", "--eim", "--ecmp")
+        check(rc == 0, err)
+        eim_exist_res = lan_call({
+            "op": "udp_eim", "source": 41236, "timeout": 1.0,
+            "targets": [["198.51.100.1", 9210]],
+        })
+        check(eim_exist_res[0]["ok"] and eim_exist_res[0]["port"] == pre_bind[0]["port"],
+              f"existing EIM binding was overridden by UDP ECMP: {pre_bind} -> {eim_exist_res}")
+
+        # Hot policy reload reserving all fast TCP ports {7000..7007}: must never select reserved ports.
         rc, _, err = run_ctl("ns_router", "set", "--ifname", "veth-mape",
                              "--ip", "192.0.2.1", "--ports", "7000-7029",
                              "--reserve", "7000-7007", "--eim", "--ecmp")
@@ -957,17 +1089,22 @@ table ip fw4_sim {
                       for _ in range(6)]
         check(all(x["ok"] and x["rtt_ms"] >= 50.0 for x in res_probes), f"reserved fast port leaked: {res_probes}")
 
-        # Blackhole port 7030 triggers inflight timeout sweep (>2.5s) and increments ecmp_timeouts.
+        # Blackhole port 7030 triggers inflight timeout sweep (>2.5s) for both TCP and UDP,
+        # and a one-way UDP timeout to a cold destination (9209) must NOT admit that destination.
         rc, _, err = run_ctl("ns_router", "set", "--ifname", "veth-mape",
                              "--ip", "192.0.2.1", "--ports", "7030", "--ecmp")
         check(rc == 0, err)
         to_before = read_stats()["ecmp_timeouts"]
-        bh = lan_call({"op": "tcp_probe_once", "host": "198.51.100.1", "port": 9210, "timeout": 0.4})
-        check(not bh["ok"], bh)
+        dsts_before = read_stats()["ecmp_dsts_active"]
+        bh_tcp = lan_call({"op": "tcp_probe_once", "host": "198.51.100.1", "port": 9210, "timeout": 0.4})
+        bh_udp = lan_call({"op": "udp_probe_once", "host": "198.51.100.1", "port": 9209, "timeout": 0.4})
+        check(not bh_tcp["ok"] and not bh_udp["ok"], (bh_tcp, bh_udp))
         deadline = time.monotonic() + 4.5
-        while read_stats()["ecmp_timeouts"] <= to_before:
-            check(time.monotonic() < deadline, "ECMP inflight timeout was not reaped")
+        while read_stats()["ecmp_timeouts"] < to_before + 2:
+            check(time.monotonic() < deadline, f"TCP+UDP ECMP inflight timeouts were not reaped: {read_stats()}")
             time.sleep(0.1)
+        check(read_stats()["ecmp_dsts_active"] == dsts_before,
+              f"one-way UDP timeout wrongly admitted cold dst: {read_stats()}")
 
         # Disabling --ecmp drains tracked destinations cleanly to zero.
         rc, _, err = run_ctl("ns_router", "set", "--ifname", "veth-mape",

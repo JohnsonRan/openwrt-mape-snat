@@ -8,6 +8,7 @@
 #include <linux/genetlink.h>
 #include <linux/netlink.h>
 #include <net/if.h>
+#include <netinet/in.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -157,6 +158,11 @@ static void nla_parse(const uint8_t *buf, size_t len, struct nla_view *out, size
 			break;
 		pos += step;
 	}
+}
+
+static uint8_t read_u8(const struct nla_view *v)
+{
+	return v->data[0];
 }
 
 static uint16_t read_u16(const struct nla_view *v)
@@ -661,10 +667,10 @@ static void print_policy_json(const struct policy_record *rec)
 	}
 	printf(",\"public_ip\":");
 	print_json_string(ip_buf);
-	printf(",\"port_count\":%u,\"budget\":%u,\"stride\":%u,\"eim_udp\":%s,\"ecmp_tcp\":%s",
+	printf(",\"port_count\":%u,\"budget\":%u,\"stride\":%u,\"eim_udp\":%s,\"ecmp\":%s",
 	       rec->port_count, rec->budget, rec->stride,
 	       (rec->flags & MAPE_POLICY_F_EIM_UDP) ? "true" : "false",
-	       (rec->flags & MAPE_POLICY_F_ECMP_TCP) ? "true" : "false");
+	       (rec->flags & MAPE_POLICY_F_ECMP) ? "true" : "false");
 	if (rec->bits) {
 		printf(",\"port_ranges\":\"");
 		print_ranges(rec->bits);
@@ -685,13 +691,13 @@ static void print_policy_text(const struct policy_record *rec)
 		printf("%s (ifname): ip=%s ports=%u budget=%u stride=%u eim=%s ecmp=%s\n",
 		       rec->ifname, ip_buf, rec->port_count, rec->budget, rec->stride,
 		       (rec->flags & MAPE_POLICY_F_EIM_UDP) ? "udp" : "off",
-		       (rec->flags & MAPE_POLICY_F_ECMP_TCP) ? "tcp" : "off");
+		       (rec->flags & MAPE_POLICY_F_ECMP) ? "on" : "off");
 	} else {
 		printf("%s (ifindex=%u): ip=%s ports=%u budget=%u stride=%u eim=%s ecmp=%s\n",
 		       rec->ifname, rec->ifindex, ip_buf,
 		       rec->port_count, rec->budget, rec->stride,
 		       (rec->flags & MAPE_POLICY_F_EIM_UDP) ? "udp" : "off",
-		       (rec->flags & MAPE_POLICY_F_ECMP_TCP) ? "tcp" : "off");
+		       (rec->flags & MAPE_POLICY_F_ECMP) ? "on" : "off");
 	}
 	if (rec->bits) {
 		printf("port_ranges=");
@@ -784,18 +790,18 @@ static int cmd_set(struct genl_client *ctl, uint16_t fid, bool json,
 		}
 		printf(",\"public_ip\":");
 		print_json_string(ip_str);
-		printf(",\"port_count\":%u,\"eim_udp\":%s,\"ecmp_tcp\":%s}\n", count,
+		printf(",\"port_count\":%u,\"eim_udp\":%s,\"ecmp\":%s}\n", count,
 		       (flags & MAPE_POLICY_F_EIM_UDP) ? "true" : "false",
-		       (flags & MAPE_POLICY_F_ECMP_TCP) ? "true" : "false");
+		       (flags & MAPE_POLICY_F_ECMP) ? "true" : "false");
 	} else if (ifname) {
 		printf("set %s (ifname) ip=%s ports=%u%s%s\n", ifname, ip_str, count,
 		       (flags & MAPE_POLICY_F_EIM_UDP) ? " eim=udp" : "",
-		       (flags & MAPE_POLICY_F_ECMP_TCP) ? " ecmp=tcp" : "");
+		       (flags & MAPE_POLICY_F_ECMP) ? " ecmp=on" : "");
 	} else {
 		printf("set %s (ifindex=%u) ip=%s ports=%u%s%s\n", iface, ifindex,
 		       ip_str, count,
 		       (flags & MAPE_POLICY_F_EIM_UDP) ? " eim=udp" : "",
-		       (flags & MAPE_POLICY_F_ECMP_TCP) ? " ecmp=tcp" : "");
+		       (flags & MAPE_POLICY_F_ECMP) ? " ecmp=on" : "");
 	}
 	return 0;
 }
@@ -932,6 +938,7 @@ static int cmd_stats(struct genl_client *ctl, uint16_t fid, bool json)
 }
 
 struct ecmp_record {
+	uint8_t proto;
 	uint32_t dst_ip;
 	uint16_t dst_port;
 	uint32_t baseline_us;
@@ -940,6 +947,15 @@ struct ecmp_record {
 	uint32_t port_count;
 	uint64_t hits;
 };
+
+static const char *ecmp_proto_name(uint8_t proto)
+{
+	if (proto == IPPROTO_TCP)
+		return "tcp";
+	if (proto == IPPROTO_UDP)
+		return "udp";
+	return "other";
+}
 
 struct ecmp_list {
 	struct ecmp_record *items;
@@ -953,7 +969,8 @@ static int on_dump_ecmp(uint8_t cmd, const struct nla_view *attrs, void *arg)
 	struct ecmp_record rec = { 0 };
 
 	(void)cmd;
-	if (!attr_has_len(&attrs[MAPE_ATTR_ECMP_DST_IP], sizeof(uint32_t)) ||
+	if (!attr_has_len(&attrs[MAPE_ATTR_ECMP_PROTO], sizeof(uint8_t)) ||
+	    !attr_has_len(&attrs[MAPE_ATTR_ECMP_DST_IP], sizeof(uint32_t)) ||
 	    !attr_has_len(&attrs[MAPE_ATTR_ECMP_DST_PORT], sizeof(uint16_t)) ||
 	    !attr_has_len(&attrs[MAPE_ATTR_ECMP_BASELINE_US], sizeof(uint32_t)) ||
 	    !attr_has_len(&attrs[MAPE_ATTR_ECMP_BEST_US], sizeof(uint32_t)) ||
@@ -962,6 +979,7 @@ static int on_dump_ecmp(uint8_t cmd, const struct nla_view *attrs, void *arg)
 	    !attr_has_len(&attrs[MAPE_ATTR_ECMP_HITS], sizeof(uint64_t)))
 		return EBADMSG;
 
+	rec.proto = read_u8(&attrs[MAPE_ATTR_ECMP_PROTO]);
 	rec.dst_ip = read_u32(&attrs[MAPE_ATTR_ECMP_DST_IP]);
 	rec.dst_port = read_u16(&attrs[MAPE_ATTR_ECMP_DST_PORT]);
 	rec.baseline_us = read_u32(&attrs[MAPE_ATTR_ECMP_BASELINE_US]);
@@ -1016,7 +1034,7 @@ static int cmd_ecmp(struct genl_client *ctl, uint16_t fid, bool json)
 				snprintf(ip_buf, sizeof(ip_buf), "0.0.0.0");
 			if (i > 0)
 				putchar(',');
-			printf("{\"dst_ip\":");
+			printf("{\"proto\":\"%s\",\"dst_ip\":", ecmp_proto_name(r->proto));
 			print_json_string(ip_buf);
 			printf(",\"dst_port\":%u,\"baseline_us\":%u,\"best_us\":%u,"
 			       "\"best_port\":%u,\"port_count\":%u,\"hits\":%" PRIu64 "}",
@@ -1034,9 +1052,10 @@ static int cmd_ecmp(struct genl_client *ctl, uint16_t fid, bool json)
 
 			if (!inet_ntop(AF_INET, &in, ip_buf, sizeof(ip_buf)))
 				snprintf(ip_buf, sizeof(ip_buf), "0.0.0.0");
-			printf("%s:%u baseline=%.1fms best=%.1fms best_port=%u ports=%u hits=%" PRIu64 "\n",
-			       ip_buf, r->dst_port, r->baseline_us / 1000.0,
-			       r->best_us / 1000.0, r->best_port, r->port_count, r->hits);
+			printf("%s %s:%u baseline=%.1fms best=%.1fms best_port=%u ports=%u hits=%" PRIu64 "\n",
+			       ecmp_proto_name(r->proto), ip_buf, r->dst_port,
+			       r->baseline_us / 1000.0, r->best_us / 1000.0,
+			       r->best_port, r->port_count, r->hits);
 		}
 	}
 
@@ -1174,7 +1193,7 @@ int main(int argc, char **argv)
 
 	if (strcmp(cmd, "set") == 0) {
 		uint32_t flags = (eim ? MAPE_POLICY_F_EIM_UDP : 0) |
-				 (ecmp ? MAPE_POLICY_F_ECMP_TCP : 0);
+				 (ecmp ? MAPE_POLICY_F_ECMP : 0);
 
 		rc = cmd_set(&ctl, fid, json, iface, ifname, ip, ports, reserve,
 			     budget, flags);

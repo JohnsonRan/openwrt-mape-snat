@@ -10,8 +10,9 @@
 #define MAPE_SNAT_HYBRID_NEAR 16
 #define MAPE_SNAT_BITMAP_BYTES 8192
 #define MAPE_POLICY_F_EIM_UDP (1u << 0)
-#define MAPE_POLICY_F_ECMP_TCP (1u << 1)
-#define MAPE_POLICY_FLAGS_MASK (MAPE_POLICY_F_EIM_UDP | MAPE_POLICY_F_ECMP_TCP)
+/* Bit 1 was TCP-only ECMP in 0.4.x; use bit 2 so mixed versions fail closed. */
+#define MAPE_POLICY_F_ECMP (1u << 2)
+#define MAPE_POLICY_FLAGS_MASK (MAPE_POLICY_F_EIM_UDP | MAPE_POLICY_F_ECMP)
 
 /* Byte-oriented wire format; independent of word size and endianness. */
 static inline void mape_port_set(unsigned char *bits, unsigned int port)
@@ -68,15 +69,16 @@ enum mape_snat_attr {
 	MAPE_ATTR_STAT_EIM_CONFLICTS,	/* cached EIM port busy for this 5-tuple */
 	MAPE_ATTR_STAT_EIM_ACTIVE,	/* live entries in EIM table */
 	MAPE_ATTR_STAT_EIM_EVICTIONS,	/* EIM slots evicted on bucket full */
-	MAPE_ATTR_STAT_ECMP_HITS,	/* TCP flows mapped via preferred ECMP port */
-	MAPE_ATTR_STAT_ECMP_EXPLORES,	/* tracked TCP flows exploring random port */
+	MAPE_ATTR_STAT_ECMP_HITS,	/* flows mapped via preferred ECMP port */
+	MAPE_ATTR_STAT_ECMP_EXPLORES,	/* tracked flows exploring random port */
 	MAPE_ATTR_STAT_ECMP_FALLBACKS,	/* preferred ECMP ports busy/reserved */
-	MAPE_ATTR_STAT_ECMP_SAMPLES,	/* valid SYN-ACK RTT samples recorded */
-	MAPE_ATTR_STAT_ECMP_TIMEOUTS,	/* in-flight TCP handshakes timed out */
-	MAPE_ATTR_STAT_ECMP_DSTS_ACTIVE,/* live tracked TCP ECMP destinations */
+	MAPE_ATTR_STAT_ECMP_SAMPLES,	/* valid RTT samples recorded */
+	MAPE_ATTR_STAT_ECMP_TIMEOUTS,	/* in-flight probes timed out */
+	MAPE_ATTR_STAT_ECMP_DSTS_ACTIVE,/* live tracked ECMP destinations */
 	/* ECMP table dump (reply). */
+	MAPE_ATTR_ECMP_PROTO,		/* u8: IPPROTO_TCP or IPPROTO_UDP */
 	MAPE_ATTR_ECMP_DST_IP,		/* u32 (__be32): remote IPv4 address */
-	MAPE_ATTR_ECMP_DST_PORT,	/* u16: remote TCP port (host order) */
+	MAPE_ATTR_ECMP_DST_PORT,	/* u16: remote port (host order) */
 	MAPE_ATTR_ECMP_BASELINE_US,	/* u32: explore EWMA RTT (~us) */
 	MAPE_ATTR_ECMP_BEST_US,		/* u32: best fresh port score (~us) */
 	MAPE_ATTR_ECMP_BEST_PORT,	/* u16: best fresh MAP-E port (host order) */
