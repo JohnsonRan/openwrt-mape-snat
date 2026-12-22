@@ -78,7 +78,6 @@
 #define MAPE_ECMP_MIN_RTT_US		50000u
 #define MAPE_ECMP_EVICT_RTT_US		25000u
 #define MAPE_ECMP_TIER_SLACK_US		5000u
-#define MAPE_ECMP_BASELINE_SLACK_US	5000u
 #define MAPE_ECMP_RETRANS_US		950000u
 #define MAPE_ECMP_FAIL_PENALTY_US	500000u
 #define MAPE_ECMP_MAX_FAILS		8u
@@ -1169,6 +1168,7 @@ static unsigned int mape_ecmp_pick_candidates(struct mape_net *mnet,
 	struct mape_ecmp_dst *dst = NULL;
 	unsigned long now = jiffies;
 	u32 scores[MAPE_ECMP_CANDIDATES];
+	u32 baseline_us = 0;
 	unsigned int n_cands = 0, fresh_cnt = 0, explore_denom, i;
 	bool warmed = false;
 
@@ -1203,10 +1203,7 @@ static unsigned int mape_ecmp_pick_candidates(struct mape_net *mnet,
 
 	*tracked_out = true;
 	{
-		u32 baseline_us = dst->baseline_rtt_us;
-		u32 limit_us = baseline_us ?
-			(baseline_us + max_t(u32, baseline_us >> 4,
-					     MAPE_ECMP_BASELINE_SLACK_US)) : 0;
+		baseline_us = dst->baseline_rtt_us;
 
 		for (i = 0; i < MAPE_ECMP_TOP_PORTS; i++) {
 			struct mape_ecmp_port *p = &dst->ports[i];
@@ -1235,7 +1232,7 @@ static unsigned int mape_ecmp_pick_candidates(struct mape_net *mnet,
 				sc = p->rtt_us <= U32_MAX - bias ?
 				     p->rtt_us + bias : U32_MAX;
 			}
-			if (limit_us && sc > limit_us)
+			if (baseline_us && sc > baseline_us)
 				continue;
 			if (n_cands < MAPE_ECMP_CANDIDATES || sc < scores[n_cands - 1]) {
 				pos = n_cands < MAPE_ECMP_CANDIDATES ? n_cands++ :
@@ -1266,6 +1263,21 @@ static unsigned int mape_ecmp_pick_candidates(struct mape_net *mnet,
 	if (get_random_u32_below(explore_denom) == 0) {
 		*explore_out = true;
 		return 0;
+	}
+
+	/* Trim known-slow ports that still sit just below baseline (common when
+	 * fast ports are a minority and baseline hovers near the slow tier):
+	 * keep only the fast half of [scores[0], baseline_us], with at least a
+	 * 5 ms floor above scores[0] so tight/jittery fast tiers stay intact.
+	 */
+	if (n_cands > 1 && baseline_us > scores[0]) {
+		u32 mid = (u32)(((u64)scores[0] + baseline_us) >> 1);
+		u32 floor = scores[0] <= U32_MAX - MAPE_ECMP_TIER_SLACK_US ?
+			    scores[0] + MAPE_ECMP_TIER_SLACK_US : U32_MAX;
+		u32 cap = max(mid, floor);
+
+		while (n_cands > 1 && scores[n_cands - 1] > cap)
+			n_cands--;
 	}
 
 	/* Rotate across near-best ports (within 5 ms of scores[0], up to 4)

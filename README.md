@@ -91,9 +91,9 @@ reply). Once warmed (`>= 4` healthy ports), destinations keep exploiting
 remaining good ports even if fewer than 4 remain fresh (temporarily raising
 explore from 20% to 33% to replenish), rotating across up to 4 near-best ports
 (within 5 ms of the best) to keep fast ports refreshed and spread `TIME_WAIT`,
-and preferring up to 16 policy-eligible candidates within baseline plus drift
-slack (`max(6.25%, 5 ms)`), immediately falling back to the standard selector
-if candidates are busy or reserved. When combined with `--eim`, existing UDP
+and preferring up to 16 policy-eligible candidates in the fast half below
+baseline (`score <= max((best + baseline) / 2, best + 5 ms)`), immediately
+falling back to the standard selector if candidates are busy or reserved. When combined with `--eim`, existing UDP
 EIM bindings always take priority to preserve RFC 4787 endpoint-independent
 mapping, while brand-new UDP sockets prefer free (`port_use == 0`) ECMP
 candidates and anchor them into EIM. Disabling or deleting the last `--ecmp`
