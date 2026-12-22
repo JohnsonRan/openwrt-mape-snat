@@ -1,29 +1,78 @@
 # OpenWrt Packaging & Integration
 
-[openwrt/mape-snat/Makefile](mape-snat/Makefile) provides two OpenWrt packages:
+This repository provides two OpenWrt package directories discovered automatically
+by OpenWrt's package scanner (`SCAN_DEPTH=5`) when cloned into `package/`:
 
-- `kmod-mape-snat` (`KernelPackage/mape-snat`): builds and auto-loads `mape_snat.ko` (depends on `+kmod-nf-conntrack +kmod-nf-nat`).
-- `mape-snat-ctl` (`Package/mape-snat-ctl`): builds the zero-dependency C11 `/usr/sbin/mape-snat-ctl` Generic Netlink CLI (depends on `+kmod-mape-snat`, no Python or `libnl` required).
+- [openwrt/psnat/Makefile](psnat/Makefile):
+  - `kmod-psnat` (`KernelPackage/psnat`): builds and auto-loads `psnat.ko` (depends on `+kmod-nf-conntrack +kmod-nf-nat`).
+  - `psnat-ctl` (`Package/psnat-ctl`): builds the zero-dependency C11 `/usr/sbin/psnat-ctl` Generic Netlink CLI (depends on `+kmod-psnat`, no Python or `libnl` required).
+  - `psnat` (`Package/psnat`): installs `/etc/config/psnat`, `/etc/init.d/psnat`, `/etc/hotplug.d/iface/95-psnat`, and `/usr/sbin/psnat-sync` for standalone PPPoE, DHCP, static WAN, and bypass-router deployments (depends on `+psnat-ctl`).
+- [openwrt/luci-app-psnat/Makefile](luci-app-psnat/Makefile):
+  - `luci-app-psnat`: LuCI web UI under **Network → PSNAT** for managing policies and viewing live SNAT/EIM/ECMP kernel statistics and tracked ECMP destinations (depends on `+psnat`).
 
-## Building in an OpenWrt buildroot (e.g. TR3000 SNAPSHOT)
+## Building in an OpenWrt buildroot (e.g. TR3000 SNAPSHOT / OpenWrt 24.10+)
 
-Clone this repository directly into your OpenWrt buildroot `package/` directory alongside `luci-app-jp-ipoe`:
+Clone this repository directly into your OpenWrt buildroot `package/` directory:
 
 ```sh
-git clone https://github.com/JohnsonRan/openwrt-mape-snat.git package/openwrt-mape-snat
+git clone https://github.com/JohnsonRan/openwrt-psnat.git package/openwrt-psnat
 ```
 
-Add to `.config` (selecting `mape-snat-ctl` automatically selects `kmod-mape-snat`):
+Select packages in `.config`:
 
-```text
-CONFIG_PACKAGE_mape-snat-ctl=y
+- For `luci-app-jp-ipoe` (MAP-E kernel backend only):
+  ```text
+  CONFIG_PACKAGE_psnat-ctl=y
+  ```
+- For standalone PPPoE / DHCP / bypass-router usage with LuCI:
+  ```text
+  CONFIG_PACKAGE_luci-app-psnat=y
+  ```
+  (Selecting `luci-app-psnat` automatically selects `psnat`, `psnat-ctl`, and `kmod-psnat`.)
+
+## Standalone UCI configuration examples (`/etc/config/psnat`)
+
+### PPPoE or DHCP WAN
+
+```uci
+config globals 'globals'
+	option enabled '1'
+
+config policy 'wan'
+	option enabled '1'
+	option interface 'wan'
+	option masquerade '1'
+	option ecmp '1'
+	option eim_udp '0'
 ```
 
-OpenWrt's package scanner (`SCAN_DEPTH=5`) discovers `package/openwrt-mape-snat/openwrt/mape-snat/Makefile` automatically without editing existing feeds.
+For UCI `proto 'pppoe'` interfaces, `/usr/sbin/psnat-sync` automatically detects
+the underlying physical/VLAN device from `network.<iface>.device` and passes
+`--ingress-dev` so UDP ECMP measurement works even with software flow offloading.
+
+### Single-arm bypass router (`br-lan`)
+
+```uci
+config globals 'globals'
+	option enabled '1'
+
+config policy 'bypass'
+	option enabled '1'
+	option interface 'lan'
+	option masquerade '1'
+	option gateway_only '1'
+	option ecmp '1'
+	option eim_udp '0'
+```
+
+With `gateway_only '1'`, `kmod-psnat` processes only gateway-routed public IPv4
+destinations (`rt_uses_gateway` and excluding RFC1918 / RFC6598 / link-local /
+multicast ranges) and leaves local LAN traffic untouched. It automatically
+attaches UDP ECMP ingress hooks to the bridge's underlying physical ports.
 
 ## Reproducing the standalone SDK kmod/probe build
 
-On a Linux filesystem, point `SDK` at an extracted mediatek/filogic SDK and run from this repository:
+On a Linux filesystem, point `SDK` at an extracted OpenWrt SDK (Linux 6.2+) and run:
 
 ```sh
 export SDK=/absolute/path/to/sdk
@@ -31,16 +80,11 @@ export STAGING_DIR=$(echo "$SDK"/staging_dir/target-aarch64*)
 export PATH=$(echo "$SDK"/staging_dir/toolchain-*/bin):$PATH
 KDIR=$(echo "$SDK"/build_dir/target-*/linux-mediatek_filogic/linux-6.18.67)
 make ARCH=arm64 CROSS_COMPILE=aarch64-openwrt-linux- KDIR="$KDIR" probe
-file build/probe/mape_probe.ko build/probe/mape_snat.ko
+file build/probe/psnat_probe.ko build/probe/psnat.ko
 ```
 
-The Filogic SDK sets `CONFIG_MODULE_STRIPPED=y`, which disables
-`MODULE_DESCRIPTION` via `MODULE_INFO_STRIP`. Its modpost can warn about
-missing descriptions even though both source files declare them.
+## Runtime notes
 
-## Architecture notes
-
-- Kernel requirement: requires **Linux 6.2+** (OpenWrt 24.10+ / SNAPSHOT; OpenWrt 23.05 / Linux 5.15 is unsupported). The confirm-vs-retire race protection assumes conntrack hashes the tuple before setting `IPS_CONFIRMED` (present in Linux 6.18 and patched 6.6/6.12 stable releases).
-- Hook priority: `nf_nat_ipv4_register_fn` runs at `NF_IP_PRI_NAT_SRC - 10` (`90`), ahead of OpenWrt `fw4` masquerade/SNAT (`100`) and behind `luci-app-jp-ipoe`'s nftables backend (`0`), enabling gap-free backend switching without flushing conntrack or dropping flows to `fw4`.
-- Policy selectors: `MAPE_ATTR_IFNAME` (`--ifname map-<cfg>`) matches by netdevice name so policies can be installed before `netifd` brings up the `ip6_tnl` device and survive tunnel recreation; `MAPE_ATTR_IFINDEX` (`--iface <dev>`) tracks an existing interface index and auto-cleans on `NETDEV_UNREGISTER`.
-- Runtime status: `mape_snat.ko` and `mape-snat-ctl` have passed x86_64 4-vCPU KVM Linux 6.18.67 (`LOCKDEP`) data-plane verification (`make vm-test`) and ARM64 Filogic 6.18.67 SDK `.apk` packaging. A prior build has positive router field feedback. Revalidate this build on the target with hardware/software flow offloading and NTT MAP-E traffic; keep `nft` available as a fallback.
+- Requires Linux 6.2 or newer (OpenWrt 24.10 / 25.12 / SNAPSHOT).
+- Policy selectors: `PSNAT_ATTR_IFNAME` (`--ifname <dev>`) matches by netdevice name so policies can be installed before `netifd` brings up the device and survive tunnel/PPPoE recreation; `PSNAT_ATTR_IFINDEX` (`--iface <dev>`) tracks an existing interface index and auto-cleans on `NETDEV_UNREGISTER`.
+- `psnat-sync` tracks only its own managed policies in `/var/run/psnat.managed` and will never interfere with policies installed by `luci-app-jp-ipoe`.

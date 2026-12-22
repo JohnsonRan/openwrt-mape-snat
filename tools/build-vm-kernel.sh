@@ -14,7 +14,7 @@ else
 	echo "ERROR: set VM_KERNEL_SHA256 for custom VM_KERNEL_VERSION=$VERSION" >&2
 	exit 1
 fi
-ROOT="${VM_ROOT:-/root/.cache/openwrt-mape-snat/vm-$VERSION}"
+ROOT="${VM_ROOT:-/root/.cache/openwrt-psnat/vm-$VERSION}"
 KDIR="$ROOT/linux-$VERSION"
 TARBALL="$ROOT/linux-$VERSION.tar.xz"
 FRAGMENT="$REPO_DIR/tools/vm-kernel.config"

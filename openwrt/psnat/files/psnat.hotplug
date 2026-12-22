@@ -1,0 +1,8 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+
+case "$ACTION" in
+	ifup|ifupdate|ifdown)
+		[ -n "$INTERFACE" ] && /usr/sbin/psnat-sync iface "$INTERFACE"
+		;;
+esac

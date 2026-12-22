@@ -1,0 +1,256 @@
+msgid ""
+msgstr ""
+"Content-Type: text/plain; charset=UTF-8\n"
+"Language: ja\n"
+
+msgid "PSNAT"
+msgstr "PSNAT"
+
+msgid "Policy & ECMP-aware IPv4 source NAT for PPPoE, DHCP, static WAN, and single-arm bypass routers."
+msgstr "PPPoE・DHCP・静的 WAN・バイパスルーター向けのポリシーおよび ECMP 対応 IPv4 SNAT。"
+
+msgid "General Settings"
+msgstr "一般設定"
+
+msgid "Enable PSNAT Service"
+msgstr "PSNAT サービスを有効にする"
+
+msgid "Apply policies defined below on startup, reload, and interface hotplug events. Does not affect policies managed externally (such as JP IPoE MAP-E)."
+msgstr "起動・リロード・インターフェースのホットプラグ時に以下のポリシーを適用します。外部（JP IPoE MAP-E など）で管理されるポリシーには影響しません。"
+
+msgid "SNAT Policies"
+msgstr "SNAT ポリシー"
+
+msgid "Each policy attaches to an egress interface (WAN or bypass-router LAN). Enable Gateway-Only mode on single-arm bypass routers to avoid affecting local LAN traffic."
+msgstr "各ポリシーは送信インターフェース（WAN またはバイパスルーターの LAN）に適用されます。バイパスルーターでは LAN 内通信への影響を避けるため「バイパスルーター（ゲートウェイ経由のみ）」を有効にしてください。"
+
+msgid "General"
+msgstr "基本"
+
+msgid "Advanced"
+msgstr "詳細"
+
+msgid "Enabled"
+msgstr "有効"
+
+msgid "Network Interface"
+msgstr "ネットワークインターフェース"
+
+msgid "Logical OpenWrt interface (for example wan or lan). Leave blank if specifying a raw device name in Advanced."
+msgstr "OpenWrt の論理インターフェース名（例: wan、lan）。詳細タブでデバイス名を直接指定する場合は空欄にします。"
+
+msgid "Dynamic IP (Masquerade)"
+msgstr "動的 IP（マスカレード）"
+
+msgid "Resolve the outgoing IPv4 address dynamically (recommended for PPPoE, DHCP, and bypass routers). ECMP entries for the old address are automatically flushed on IP change."
+msgstr "送信 IPv4 アドレスを動的に取得します（PPPoE・DHCP・バイパスルーター推奨）。IP 変更時には古いアドレスの ECMP キャッシュを自動消去します。"
+
+msgid "ECMP Optimization"
+msgstr "ECMP 最適化"
+
+msgid "Passively time TCP handshakes and initial UDP replies to high-latency destinations (>= 50 ms) and prefer faster source ports over a 30-minute sliding window."
+msgstr "高遅延宛先（50 ms 以上）への TCP ハンドシェイクおよび UDP 初回応答を受動計測し、30 分のスライディングウィンドウでより高速な送信元ポートを優先します。"
+
+msgid "Bypass Router (Gateway Only)"
+msgstr "バイパスルーター（ゲートウェイ経由のみ）"
+
+msgid "Only process gateway-routed public IPv4 destinations and skip same-subnet LAN and private/CGNAT ranges. Enable this when attaching to br-lan on a single-arm bypass router."
+msgstr "ゲートウェイ経由のグローバル IPv4 宛先のみを対象とし、同一サブネットの LAN およびプライベート/CGNAT 帯域を除外します。バイパスルーターの br-lan に適用する際に有効にしてください。"
+
+msgid "UDP EIM (Full-Cone)"
+msgstr "UDP EIM（Full-Cone）"
+
+msgid "Keep a stable external UDP port per LAN endpoint across destinations (RFC 4787 Endpoint-Independent Mapping)."
+msgstr "同一 LAN 側 UDP エンドポイントに対し、異なる宛先でも同じ外部ポートを維持します（RFC 4787 エンドポイント非依存マッピング）。"
+
+msgid "Raw Device Name"
+msgstr "デバイス名（直接指定）"
+
+msgid "Optional explicit Linux netdevice name (for example pppoe-wan, eth0, or br-lan). Overrides the Network Interface lookup when set."
+msgstr "Linux ネットワークデバイス名（例: pppoe-wan、eth0、br-lan）。指定すると論理インターフェース解決を上書きします。"
+
+msgid "Static Public IPv4"
+msgstr "静的グローバル IPv4"
+
+msgid "Required only when Dynamic IP (Masquerade) is disabled."
+msgstr "「動的 IP（マスカレード）」が無効な場合のみ必要です。"
+
+msgid "Port Ranges"
+msgstr "ポート範囲"
+
+msgid "Allowed outbound source ports (for example 1024-65535 or 4096-4111,8192-8207). Optional in Masquerade mode (defaults to 1024-65535)."
+msgstr "使用する送信元ポート範囲（例: 1024-65535 または 4096-4111,8192-8207）。マスカレード時は省略可能（既定 1024-65535）。"
+
+msgid "Reserved Ports"
+msgstr "予約ポート"
+
+msgid "Ports or ranges to exclude from outbound SNAT (for example ports used by port forwarding)."
+msgstr "送信 SNAT から除外するポートまたは範囲（ポートフォワーディング用など）。"
+
+msgid "Ingress Device Override"
+msgstr "受信計測デバイス（上書き）"
+
+msgid "Optional physical or VLAN device for UDP ECMP measurement under software flow offloading (for example eth0 or eth0.2). Automatically detected for UCI PPPoE interfaces."
+msgstr "ソフトウェアフローオフロード環境で UDP ECMP を計測する物理または VLAN デバイス（例: eth0、eth0.2）。UCI の PPPoE インターフェースでは自動検出されます。"
+
+msgid "Probe Budget"
+msgstr "探索上限"
+
+msgid "Maximum port probes per connection (0 = module default)."
+msgstr "1 接続あたりの最大候補ポート探索回数（0 = モジュール既定値）。"
+
+msgid "Configuration"
+msgstr "設定"
+
+msgid "Status & ECMP"
+msgstr "ステータスと ECMP"
+
+msgid "Auto-refreshes every %d seconds"
+msgstr "%d 秒ごとに自動更新"
+
+msgid "Refresh"
+msgstr "更新"
+
+msgid "Invalid status response"
+msgstr "ステータス応答の解析に失敗しました"
+
+msgid "Kernel module unavailable: %s"
+msgstr "カーネルモジュールが利用できません: %s"
+
+msgid "kmod-psnat not loaded"
+msgstr "kmod-psnat が読み込まれていません"
+
+msgid "Hook Status"
+msgstr "フック状態"
+
+msgid "Active"
+msgstr "有効"
+
+msgid "Idle"
+msgstr "待機中"
+
+msgid "%d active policies"
+msgstr "有効なポリシー: %d 件"
+
+msgid "SNAT Selected"
+msgstr "SNAT 割り当て数"
+
+msgid "Pending hits: %d, Active claims: %d"
+msgstr "保留ヒット: %d、アクティブ予約: %d"
+
+msgid "ECMP Hit Rate"
+msgstr "ECMP ヒット率"
+
+msgid "Hits %d / Explores %d / Fallbacks %d"
+msgstr "ヒット %d / 探索 %d / フォールバック %d"
+
+msgid "ECMP Samples"
+msgstr "ECMP サンプル数"
+
+msgid "Targets: %d, Timeouts: %d"
+msgstr "追跡宛先: %d、タイムアウト: %d"
+
+msgid "UDP EIM"
+msgstr "UDP EIM"
+
+msgid "Active: %d, Misses: %d, Conflicts: %d"
+msgstr "有効: %d、ミス: %d、競合: %d"
+
+msgid "Allocation Errors"
+msgstr "割り当てエラー"
+
+msgid "NAT fail: %d, Exhausted: %d, Budget: %d"
+msgstr "NAT 失敗: %d、枯渇: %d、上限到達: %d"
+
+msgid "Active Kernel Policies"
+msgstr "有効なカーネルポリシー"
+
+msgid "No active kernel policies."
+msgstr "有効なカーネルポリシーはありません。"
+
+msgid "Device"
+msgstr "デバイス"
+
+msgid "Egress IP"
+msgstr "送信 IP"
+
+msgid "Ports"
+msgstr "ポート数"
+
+msgid "Features"
+msgstr "機能"
+
+msgid "Ingress Device"
+msgstr "受信デバイス"
+
+msgid "Masquerade"
+msgstr "マスカレード"
+
+msgid "Gateway Only"
+msgstr "ゲートウェイのみ"
+
+msgid "Dynamic (Masquerade)"
+msgstr "動的（マスカレード）"
+
+msgid "Tracked ECMP Targets (%d)"
+msgstr "追跡中の ECMP 宛先（%d）"
+
+msgid "All Protocols"
+msgstr "すべてのプロトコル"
+
+msgid "Sort by Hits"
+msgstr "ヒット数順"
+
+msgid "Sort by RTT Gain"
+msgstr "遅延改善順"
+
+msgid "No tracked ECMP destinations yet."
+msgstr "追跡中の ECMP 宛先はまだありません。"
+
+msgid "Proto"
+msgstr "プロトコル"
+
+msgid "Destination"
+msgstr "宛先"
+
+msgid "Baseline"
+msgstr "ベースライン"
+
+msgid "Best"
+msgstr "最速"
+
+msgid "Saved"
+msgstr "改善"
+
+msgid "Best Port"
+msgstr "最速ポート"
+
+msgid "Hits"
+msgstr "ヒット数"
+
+msgid "Showing top %d of %d tracked destinations."
+msgstr "上位 %d 件を表示中（全 %d 件）。"
+
+msgid "Failed to apply PSNAT policies."
+msgstr "PSNAT ポリシーの適用に失敗しました。"
+
+msgid "PSNAT policies applied."
+msgstr "PSNAT ポリシーを適用しました。"
+
+msgid "Status helper failed"
+msgstr "ステータス取得ヘルパーが失敗しました"
+
+msgid "Port ranges are required when Dynamic IP (Masquerade) is disabled."
+msgstr "「動的 IP（マスカレード）」が無効な場合はポート範囲の指定が必要です。"
+
+msgid "Policy query failed"
+msgstr "ポリシーの取得に失敗しました"
+
+msgid "Failed to query active kernel policies."
+msgstr "有効なカーネルポリシーの取得に失敗しました。"
+
+msgid "Failed to query tracked ECMP targets."
+msgstr "追跡中の ECMP 宛先の取得に失敗しました。"
+
+msgid "UCI commit failed (%s)."
+msgstr "UCI のコミットに失敗しました（%s）。"

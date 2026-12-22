@@ -1,0 +1,256 @@
+msgid ""
+msgstr ""
+"Content-Type: text/plain; charset=UTF-8\n"
+"Language: zh_Hans\n"
+
+msgid "PSNAT"
+msgstr "PSNAT"
+
+msgid "Policy & ECMP-aware IPv4 source NAT for PPPoE, DHCP, static WAN, and single-arm bypass routers."
+msgstr "面向 PPPoE、DHCP、静态 WAN 及单臂旁路由的策略与 ECMP 感知 IPv4 源地址转换（SNAT）。"
+
+msgid "General Settings"
+msgstr "常规设置"
+
+msgid "Enable PSNAT Service"
+msgstr "启用 PSNAT 服务"
+
+msgid "Apply policies defined below on startup, reload, and interface hotplug events. Does not affect policies managed externally (such as JP IPoE MAP-E)."
+msgstr "在开机、重载及接口热插拔时自动应用下方策略。不影响由外部程序（如 JP IPoE MAP-E）管理的策略。"
+
+msgid "SNAT Policies"
+msgstr "SNAT 策略"
+
+msgid "Each policy attaches to an egress interface (WAN or bypass-router LAN). Enable Gateway-Only mode on single-arm bypass routers to avoid affecting local LAN traffic."
+msgstr "每条策略绑定一个出口接口（WAN 或旁路由 LAN）。单臂旁路由请启用“旁路由（仅网关流量）”模式，避免影响局域网本地通信。"
+
+msgid "General"
+msgstr "常规"
+
+msgid "Advanced"
+msgstr "高级"
+
+msgid "Enabled"
+msgstr "启用"
+
+msgid "Network Interface"
+msgstr "网络接口"
+
+msgid "Logical OpenWrt interface (for example wan or lan). Leave blank if specifying a raw device name in Advanced."
+msgstr "OpenWrt 逻辑接口名（例如 wan 或 lan）。如果在“高级”中填写了原始设备名则可留空。"
+
+msgid "Dynamic IP (Masquerade)"
+msgstr "动态 IP（伪装）"
+
+msgid "Resolve the outgoing IPv4 address dynamically (recommended for PPPoE, DHCP, and bypass routers). ECMP entries for the old address are automatically flushed on IP change."
+msgstr "动态获取出口 IPv4 地址（推荐用于 PPPoE、DHCP 和旁路由）。地址变更时会自动清理旧 IP 对应的 ECMP 缓存。"
+
+msgid "ECMP Optimization"
+msgstr "ECMP 选口优化"
+
+msgid "Passively time TCP handshakes and initial UDP replies to high-latency destinations (>= 50 ms) and prefer faster source ports over a 30-minute sliding window."
+msgstr "被动测量高延迟目标（>= 50 ms）的 TCP 握手与 UDP 首包延迟，在 30 分钟滑动窗口内优先复用更快的源端口。"
+
+msgid "Bypass Router (Gateway Only)"
+msgstr "旁路由（仅网关流量）"
+
+msgid "Only process gateway-routed public IPv4 destinations and skip same-subnet LAN and private/CGNAT ranges. Enable this when attaching to br-lan on a single-arm bypass router."
+msgstr "仅处理经网关转发的公网 IPv4 目标，自动跳过同网段局域网和私有/CGNAT 网段。单臂旁路由绑定 br-lan 时请开启此项。"
+
+msgid "UDP EIM (Full-Cone)"
+msgstr "UDP EIM（Full-Cone）"
+
+msgid "Keep a stable external UDP port per LAN endpoint across destinations (RFC 4787 Endpoint-Independent Mapping)."
+msgstr "为同一局域网 UDP 端点在访问不同目标时尽量保持相同的外部源端口（RFC 4787 端点无关映射）。"
+
+msgid "Raw Device Name"
+msgstr "原始设备名"
+
+msgid "Optional explicit Linux netdevice name (for example pppoe-wan, eth0, or br-lan). Overrides the Network Interface lookup when set."
+msgstr "可选的 Linux 网卡设备名（例如 pppoe-wan、eth0 或 br-lan）。填写后将覆盖“网络接口”查找结果。"
+
+msgid "Static Public IPv4"
+msgstr "静态公网 IPv4"
+
+msgid "Required only when Dynamic IP (Masquerade) is disabled."
+msgstr "仅在关闭“动态 IP（伪装）”时需要填写。"
+
+msgid "Port Ranges"
+msgstr "端口范围"
+
+msgid "Allowed outbound source ports (for example 1024-65535 or 4096-4111,8192-8207). Optional in Masquerade mode (defaults to 1024-65535)."
+msgstr "允许分配的出站源端口范围（例如 1024-65535 或 4096-4111,8192-8207）。伪装模式下可留空（默认 1024-65535）。"
+
+msgid "Reserved Ports"
+msgstr "保留端口"
+
+msgid "Ports or ranges to exclude from outbound SNAT (for example ports used by port forwarding)."
+msgstr "不参与出站 SNAT 分配的端口或范围（例如端口转发占用的端口）。"
+
+msgid "Ingress Device Override"
+msgstr "入站测量设备"
+
+msgid "Optional physical or VLAN device for UDP ECMP measurement under software flow offloading (for example eth0 or eth0.2). Automatically detected for UCI PPPoE interfaces."
+msgstr "开启软件流量卸载时用于 UDP ECMP 入站测量的物理或 VLAN 网卡（例如 eth0 或 eth0.2）。标准 UCI PPPoE 接口会自动识别。"
+
+msgid "Probe Budget"
+msgstr "探测上限"
+
+msgid "Maximum port probes per connection (0 = module default)."
+msgstr "单次建连最多探测的候选端口数（0 表示使用模块默认值）。"
+
+msgid "Configuration"
+msgstr "配置"
+
+msgid "Status & ECMP"
+msgstr "状态与 ECMP"
+
+msgid "Auto-refreshes every %d seconds"
+msgstr "每 %d 秒自动刷新"
+
+msgid "Refresh"
+msgstr "刷新"
+
+msgid "Invalid status response"
+msgstr "状态数据解析失败"
+
+msgid "Kernel module unavailable: %s"
+msgstr "内核模块不可用：%s"
+
+msgid "kmod-psnat not loaded"
+msgstr "kmod-psnat 未加载"
+
+msgid "Hook Status"
+msgstr "钩子状态"
+
+msgid "Active"
+msgstr "运行中"
+
+msgid "Idle"
+msgstr "空闲"
+
+msgid "%d active policies"
+msgstr "%d 条生效策略"
+
+msgid "SNAT Selected"
+msgstr "SNAT 映射次数"
+
+msgid "Pending hits: %d, Active claims: %d"
+msgstr "并发避让：%d，活跃占位：%d"
+
+msgid "ECMP Hit Rate"
+msgstr "ECMP 命中率"
+
+msgid "Hits %d / Explores %d / Fallbacks %d"
+msgstr "命中 %d / 探索 %d / 回退 %d"
+
+msgid "ECMP Samples"
+msgstr "ECMP 采样数"
+
+msgid "Targets: %d, Timeouts: %d"
+msgstr "跟踪目标：%d，超时：%d"
+
+msgid "UDP EIM"
+msgstr "UDP EIM"
+
+msgid "Active: %d, Misses: %d, Conflicts: %d"
+msgstr "活跃：%d，未命中：%d，冲突：%d"
+
+msgid "Allocation Errors"
+msgstr "分配异常"
+
+msgid "NAT fail: %d, Exhausted: %d, Budget: %d"
+msgstr "NAT 失败：%d，端口耗尽：%d，超出探测上限：%d"
+
+msgid "Active Kernel Policies"
+msgstr "当前内核策略"
+
+msgid "No active kernel policies."
+msgstr "当前没有生效的内核策略。"
+
+msgid "Device"
+msgstr "设备"
+
+msgid "Egress IP"
+msgstr "出口 IP"
+
+msgid "Ports"
+msgstr "端口数"
+
+msgid "Features"
+msgstr "功能特性"
+
+msgid "Ingress Device"
+msgstr "入站设备"
+
+msgid "Masquerade"
+msgstr "动态伪装"
+
+msgid "Gateway Only"
+msgstr "仅网关流量"
+
+msgid "Dynamic (Masquerade)"
+msgstr "动态（伪装）"
+
+msgid "Tracked ECMP Targets (%d)"
+msgstr "已跟踪的 ECMP 目标（%d）"
+
+msgid "All Protocols"
+msgstr "全部协议"
+
+msgid "Sort by Hits"
+msgstr "按命中次数排序"
+
+msgid "Sort by RTT Gain"
+msgstr "按延迟优化排序"
+
+msgid "No tracked ECMP destinations yet."
+msgstr "暂无已跟踪的 ECMP 目标。"
+
+msgid "Proto"
+msgstr "协议"
+
+msgid "Destination"
+msgstr "目标地址"
+
+msgid "Baseline"
+msgstr "基线延迟"
+
+msgid "Best"
+msgstr "最优延迟"
+
+msgid "Saved"
+msgstr "优化幅度"
+
+msgid "Best Port"
+msgstr "最优端口"
+
+msgid "Hits"
+msgstr "命中次数"
+
+msgid "Showing top %d of %d tracked destinations."
+msgstr "仅显示前 %d 条（共 %d 个已跟踪目标）。"
+
+msgid "Failed to apply PSNAT policies."
+msgstr "应用 PSNAT 策略失败。"
+
+msgid "PSNAT policies applied."
+msgstr "已应用 PSNAT 策略。"
+
+msgid "Status helper failed"
+msgstr "状态查询脚本执行失败"
+
+msgid "Port ranges are required when Dynamic IP (Masquerade) is disabled."
+msgstr "关闭“动态 IP（伪装）”时必须填写端口范围。"
+
+msgid "Policy query failed"
+msgstr "策略查询失败"
+
+msgid "Failed to query active kernel policies."
+msgstr "查询当前内核策略失败。"
+
+msgid "Failed to query tracked ECMP targets."
+msgstr "查询已跟踪的 ECMP 目标失败。"
+
+msgid "UCI commit failed (%s)."
+msgstr "提交 UCI 配置失败（%s）。"

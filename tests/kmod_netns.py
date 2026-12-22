@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-only
-"""3-namespace (lan -> router -> wan) live kernel test for mape_snat.ko."""
+"""3-namespace (lan -> router -> wan) live kernel test for psnat.ko."""
 from concurrent.futures import ThreadPoolExecutor
 import json
 import os
@@ -12,8 +12,8 @@ import sys
 import threading
 import time
 
-CTL_BIN = os.environ.get("MAPE_SNAT_CTL")
-CTL = str(pathlib.Path(__file__).resolve().parent.parent / "tools" / "mape-snat-ctl.py")
+CTL_BIN = os.environ.get("PSNAT_CTL")
+CTL = str(pathlib.Path(__file__).resolve().parent.parent / "tools" / "psnat-ctl.py")
 
 
 def ctl_argv(*args):
@@ -126,7 +126,7 @@ sel.register(ecmp_hyst, selectors.EVENT_READ, ("ecmp_hyst", None))
 sockets.append(ecmp_hyst)
 
 # Raw IPv6 socket (IPPROTO_IPIP = 4) to emit 4-in-6 encapsulated UDP replies
-# for verifying mape_ecmp_ingress_hook's outer IPv6 + inner IPv4/UDP path.
+# for verifying psnat_ecmp_ingress_hook's outer IPv6 + inner IPv4/UDP path.
 ecmp_4in6 = socket.socket(socket.AF_INET6, socket.SOCK_RAW, 4)
 sockets.append(ecmp_4in6)
 
@@ -141,6 +141,26 @@ def send_delayed_4in6_udp(dst_ip, dst_port, src_ip, src_port, payload, delay_s):
     udp_hdr = struct.pack("!HHHH", src_port, dst_port, udp_len, 0)
     try:
         ecmp_4in6.sendto(ip_hdr + udp_hdr + payload, ("fd00:4106::2", 0))
+    except OSError:
+        pass
+
+def send_delayed_pppoe_udp(ifname, dst_ip, dst_port, src_ip, src_port, payload, delay_s):
+    time.sleep(delay_s)
+    udp_len = 8 + len(payload)
+    ip_len = 20 + udp_len
+    ip_hdr0 = struct.pack("!BBHHHBBH4s4s",
+                          0x45, 0, ip_len, 0x2345, 0, 64, 17, 0,
+                          socket.inet_aton(src_ip), socket.inet_aton(dst_ip))
+    ip_hdr = ip_hdr0[:10] + struct.pack("!H", checksum(ip_hdr0)) + ip_hdr0[12:]
+    udp_hdr = struct.pack("!HHHH", src_port, dst_port, udp_len, 0)
+    ppp_ip = struct.pack("!H", 0x0021) + ip_hdr + udp_hdr + payload
+    pppoe_hdr = struct.pack("!BBHH", 0x11, 0x00, 1, len(ppp_ip))
+    eth_hdr = struct.pack("!6s6sH", b"\xff\xff\xff\xff\xff\xff", b"\x02\x00\x00\x00\x00\x01", 0x8864)
+    try:
+        pkt_sock = socket.socket(socket.AF_PACKET, socket.SOCK_RAW)
+        pkt_sock.bind((ifname, 0))
+        pkt_sock.send(eth_hdr + pppoe_hdr + ppp_ip)
+        pkt_sock.close()
     except OSError:
         pass
 
@@ -189,6 +209,12 @@ while True:
                 threading.Thread(
                     target=send_delayed_4in6_udp,
                     args=(peer[0], peer[1], "198.51.100.1", 9210, reply, 0.065),
+                    daemon=True,
+                ).start()
+            elif data.startswith(b"pppoe"):
+                threading.Thread(
+                    target=send_delayed_pppoe_udp,
+                    args=("veth-w-pppoe", peer[0], peer[1], "198.51.100.1", 9210, reply, 0.065),
                     daemon=True,
                 ).start()
             else:
@@ -445,7 +471,7 @@ fid = m.GenlClient().get_family_id()
 # A fresh socket: an earlier large recv would grow the first batch to 32 KiB.
 c = m.GenlClient()
 seq = 1
-genl = struct.pack("=BBH", m.MAPE_CMD_GET_POLICY, m.MAPE_SNAT_GENL_VERSION, 0)
+genl = struct.pack("=BBH", m.PSNAT_CMD_GET_POLICY, m.PSNAT_GENL_VERSION, 0)
 c.sock.sendall(struct.pack("=IHHII", 20, fid, m.NLM_F_REQUEST | m.NLM_F_DUMP,
                            seq, c.pid) + genl)
 names, intr, done, first = [], False, False, True
@@ -462,7 +488,7 @@ while not done:
         if typ in (m.NLMSG_DONE, m.NLMSG_ERROR):
             done = True
             break
-        name = m.parse_nlas(body[4:]).get(m.MAPE_ATTR_IFNAME, b"")
+        name = m.parse_nlas(body[4:]).get(m.PSNAT_ATTR_IFNAME, b"")
         names.append(name.rstrip(b"\0").decode())
     # The first batch (~4 KiB) is built at sendmsg; later batches and DONE
     # are built on recv, so a change here lands mid-dump.
@@ -478,8 +504,8 @@ def main():
         probe = subprocess.run(ctl_argv("stats"),
                                capture_output=True, text=True)
         if probe.returncode == 2:
-            print("SKIP: mape_snat Generic Netlink family is not loaded on this kernel; "
-                  "run on a disposable test VM/router kernel with mape_snat.ko inserted.")
+            print("SKIP: psnat Generic Netlink family is not loaded on this kernel; "
+                  "run on a disposable test VM/router kernel with psnat.ko inserted.")
             return 0
         os.execvp("unshare", ["unshare", "--net", "--mount", sys.executable, __file__, "--isolated"])
 
@@ -726,7 +752,7 @@ table ip fw4_sim {
         pol_name = json.loads(out)
         check(pol_name.get("ifname") == "veth-mape" and pol_name["port_count"] == 2, pol_name)
 
-        def setup_mape_link():
+        def setup_psnat_link():
             netns_exec("ns_router", ["ip", "link", "add", "veth-mape", "type", "veth", "peer", "name", "veth-w-mape"])
             netns_exec("ns_router", ["ip", "link", "set", "veth-w-mape", "netns", "ns_wan"])
             netns_exec("ns_router", ["ip", "addr", "add", "100.64.0.2/24", "dev", "veth-mape"])
@@ -736,7 +762,7 @@ table ip fw4_sim {
             netns_exec("ns_wan", ["ip", "link", "set", "veth-w-mape", "up"])
             netns_exec("ns_wan", ["ip", "route", "replace", "192.0.2.0/24", "via", "100.64.0.2", "dev", "veth-w-mape"])
 
-        setup_mape_link()
+        setup_psnat_link()
         u1 = lan_call({"op": "udp_burst", "n": 1, "host": "198.51.100.1", "port": 9201})[0]
         check(u1["ok"] and u1["ip"] == "192.0.2.1" and u1["port"] in {3000, 3001}, u1)
 
@@ -745,7 +771,7 @@ table ip fw4_sim {
         rc, out, err = run_ctl("ns_router", "get", "--ifname", "veth-mape")
         check(rc == 0 and json.loads(out).get("ifname") == "veth-mape", (rc, out, err))
 
-        setup_mape_link()
+        setup_psnat_link()
         u2 = lan_call({"op": "udp_burst", "n": 1, "host": "198.51.100.1", "port": 9201})[0]
         check(u2["ok"] and u2["ip"] == "192.0.2.1" and u2["port"] in {3000, 3001}, u2)
 
@@ -799,7 +825,7 @@ table ip fw4_sim {
         # 10. Opt-in UDP Endpoint-Independent Mapping (--eim): CLI round-trip,
         # multi-destination port reuse, hot reservation migration, saturation
         # fallback without artificial exhaustion, and non-UDP isolation.
-        setup_mape_link()
+        setup_psnat_link()
         rc, out, err = run_ctl("ns_router", "set", "--ifname", "veth-mape",
                                "--ip", "192.0.2.1", "--ports", "6000-6063", "--eim")
         check(rc == 0 and json.loads(out).get("eim_udp") is True, (rc, out, err))
@@ -1262,6 +1288,90 @@ table ip fw4_sim {
         check(read_stats()["ecmp_dsts_active"] == 0, read_stats())
         rc, out, err = run_ctl("ns_router", "ecmp")
         check(rc == 0 and json.loads(out) == [], (rc, out, err))
+
+        # --- Masquerade (dynamic IPv4), --gateway-only, inetaddr flush, and PPPoE ingress ---
+        # Create a dedicated ingress veth pair to verify explicit --ingress-dev + ETH_P_PPP_SES.
+        run_cmd(["ip", "link", "add", "veth-pppoe-in", "type", "veth", "peer", "name", "veth-w-pppoe"])
+        run_cmd(["ip", "link", "set", "veth-pppoe-in", "netns", "ns_router"])
+        run_cmd(["ip", "link", "set", "veth-w-pppoe", "netns", "ns_wan"])
+        netns_exec("ns_router", ["ip", "link", "set", "veth-pppoe-in", "up"])
+        netns_exec("ns_wan", ["ip", "link", "set", "veth-w-pppoe", "up"])
+
+        rc, out, err = run_ctl("ns_router", "set", "--ifname", "veth-mape",
+                               "--masquerade", "--gateway-only", "--eim", "--ecmp",
+                               "--ingress-dev", "veth-pppoe-in")
+        check(rc == 0, err)
+        rc, out, err = run_ctl("ns_router", "get", "--ifname", "veth-mape")
+        check(rc == 0, err)
+        mpol = json.loads(out)
+        check(mpol["masquerade"] and mpol["gateway_only"] and mpol["eim_udp"] and
+              mpol["ecmp"] and mpol["port_count"] == 64512 and
+              mpol.get("ingress_dev") == "veth-pppoe-in", mpol)
+
+        # 1) --gateway-only must skip on-link (100.64.0.1) AND gateway-routed RFC1918 (192.168.99.1).
+        netns_exec("ns_router", ["ip", "route", "add", "192.168.99.0/24", "via", "100.64.0.1", "dev", "veth-mape"])
+        sel_pre_gw = read_stats()["selected"]
+        lan_call({"op": "udp_probe_once", "host": "100.64.0.1", "port": 9200, "timeout": 0.15})
+        lan_call({"op": "udp_probe_once", "host": "192.168.99.1", "port": 9200, "timeout": 0.15})
+        check(read_stats()["selected"] == sel_pre_gw,
+              f"gateway_only wrongly matched non-gateway or RFC1918 destination: {read_stats()}")
+
+        # 2) Routed public destination 198.51.100.1:9210 must SNAT dynamically to veth-mape's
+        #    IPv4 (100.64.0.2), and a PPPoE-framed (ETH_P_PPP_SES) UDP reply arriving on
+        #    --ingress-dev veth-pppoe-in must be measured and recorded under public_ip=100.64.0.2.
+        samp_pppoe = read_stats()["ecmp_samples"]
+        sel_pre_pub = read_stats()["selected"]
+        lan_call({"op": "udp_probe_once", "host": "198.51.100.1", "port": 9210,
+                  "payload": "pppoe", "count": 2, "timeout": 0.3})
+        check(read_stats()["selected"] == sel_pre_pub + 1,
+              f"masquerade+gateway_only did not map routed public UDP flow: {read_stats()}")
+        check(read_stats()["ecmp_samples"] >= samp_pppoe + 1,
+              f"PPPoE ETH_P_PPP_SES ingress hook did not time UDP reply: {read_stats()}")
+        rc, out, err = run_ctl("ns_router", "ecmp")
+        check(rc == 0, err)
+        pppoe_rows = [r for r in json.loads(out)
+                      if r["proto"] == "udp" and r["dst_ip"] == "198.51.100.1" and r["dst_port"] == 9210]
+        check(len(pppoe_rows) == 1 and pppoe_rows[0]["public_ip"] == "100.64.0.2", pppoe_rows)
+
+        # 3) Active UDP+EIM socket across IPv4 replacement:
+        #    establish on 100.64.0.2 -> remove 100.64.0.2 (verify strict drop without borrowing
+        #    LAN IP, plus ECMP/EIM/conntrack cleanup) -> add 100.64.0.3 -> same LAN UDP source
+        #    port must re-map cleanly to 100.64.0.3 (not stay stuck on dead 100.64.0.2).
+        pre_masq_udp = lan_call({
+            "op": "udp_eim", "source": 42001, "timeout": 1.0,
+            "targets": [["198.51.100.1", 9200]],
+        })
+        check(pre_masq_udp[0]["ok"] and pre_masq_udp[0]["ip"] == "100.64.0.2", pre_masq_udp)
+        check(read_stats()["eim_active"] >= 1, read_stats())
+
+        netns_exec("ns_router", ["ip", "addr", "del", "100.64.0.2/24", "dev", "veth-mape"])
+        check(read_stats()["ecmp_dsts_active"] == 0,
+              f"inetaddr NETDEV_DOWN did not flush masquerade ECMP entries: {read_stats()}")
+        check(read_stats()["eim_active"] == 0,
+              f"inetaddr NETDEV_DOWN did not flush masquerade EIM entries: {read_stats()}")
+
+        # Wait for nf_nat_masquerade async conntrack cleanup work to retire the stale tuple.
+        time.sleep(0.25)
+
+        # Re-add route onlink while veth-mape has NO IPv4: must NF_DROP, never borrow veth-lan IP.
+        netns_exec("ns_router", ["ip", "route", "replace", "198.51.100.0/24", "via", "100.64.0.1", "dev", "veth-mape", "onlink"])
+        sel_no_ip = read_stats()["selected"]
+        no_ip_res = lan_call({
+            "op": "udp_eim", "source": 42002, "timeout": 0.25,
+            "targets": [["198.51.100.1", 9200]],
+        })
+        check(not no_ip_res[0]["ok"] and read_stats()["selected"] == sel_no_ip,
+              f"masquerade without egress IPv4 leaked or borrowed another IP: {no_ip_res}")
+
+        # Assign new IPv4 100.64.0.3/24 and verify the SAME LAN UDP port (42001) recovers immediately.
+        netns_exec("ns_router", ["ip", "addr", "add", "100.64.0.3/24", "dev", "veth-mape"])
+        netns_exec("ns_router", ["ip", "route", "replace", "198.51.100.0/24", "via", "100.64.0.1", "dev", "veth-mape"])
+        post_masq_udp = lan_call({
+            "op": "udp_eim", "source": 42001, "timeout": 1.0,
+            "targets": [["198.51.100.1", 9200]],
+        })
+        check(post_masq_udp[0]["ok"] and post_masq_udp[0]["ip"] == "100.64.0.3",
+              f"active UDP socket stayed stuck on old IP after IPv4 replacement: {post_masq_udp}")
 
         rc, _, err = run_ctl("ns_router", "del", "--ifname", "veth-mape")
         check(rc == 0, err)

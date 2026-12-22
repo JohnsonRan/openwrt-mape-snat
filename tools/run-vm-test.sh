@@ -1,12 +1,12 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-2.0-only
-# Build mape_probe.ko and mape_snat.ko against a disposable VM kernel, then
+# Build psnat_probe.ko and psnat.ko against a disposable VM kernel, then
 # run live kernel tests inside a 4-vCPU KVM virtme-ng VM (never on the host).
 set -eu
 
 REPO_DIR="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
-VM_KDIR="${VM_KDIR:-/root/.cache/openwrt-mape-snat/vm-6.18.67/linux-6.18.67}"
-STAGE="${VM_STAGE:-/root/.cache/openwrt-mape-snat/vm-stage}"
+VM_KDIR="${VM_KDIR:-/root/.cache/openwrt-psnat/vm-6.18.67/linux-6.18.67}"
+STAGE="${VM_STAGE:-/root/.cache/openwrt-psnat/vm-stage}"
 CPUS="${VM_CPUS:-4}"
 MEM="${VM_MEM:-1G}"
 
@@ -18,11 +18,11 @@ fi
 rm -rf -- "$STAGE"
 mkdir -p "$STAGE/kernel" "$STAGE/tests" "$STAGE/tools"
 cp "$REPO_DIR/Makefile" "$STAGE/"
-cp "$REPO_DIR/kernel/Kbuild" "$REPO_DIR/kernel/mape_probe.c" \
-   "$REPO_DIR/kernel/mape_snat.c" "$REPO_DIR/kernel/mape_snat_uapi.h" \
+cp "$REPO_DIR/kernel/Kbuild" "$REPO_DIR/kernel/psnat_probe.c" \
+   "$REPO_DIR/kernel/psnat.c" "$REPO_DIR/kernel/psnat_uapi.h" \
    "$REPO_DIR/kernel/selector.h" "$STAGE/kernel/"
 cp "$REPO_DIR/tests/kmod_netns.py" "$STAGE/tests/"
-cp "$REPO_DIR/tools/mape-snat-ctl.py" "$REPO_DIR/tools/mape-snat-ctl.c" "$STAGE/tools/"
+cp "$REPO_DIR/tools/psnat-ctl.py" "$REPO_DIR/tools/psnat-ctl.c" "$STAGE/tools/"
 # Optional: a luci-app-jp-ipoe checkout whose live backend-switch test also runs.
 if [ -n "${JP_IPOE_DIR:-}" ]; then
 	if ! grep -q '^CONFIG_NFT_NUMGEN=y' "$VM_KDIR/.config"; then
@@ -45,28 +45,28 @@ uname -a
 nproc
 dmesg -C
 
-if insmod build/probe/mape_probe.ko 2>/dev/null; then
-	echo "ERROR: mape_probe.ko unexpectedly succeeded insmod" >&2
+if insmod build/probe/psnat_probe.ko 2>/dev/null; then
+	echo "ERROR: psnat_probe.ko unexpectedly succeeded insmod" >&2
 	exit 1
 fi
-echo "PASS: mape_probe.ko rejected insmod with EOPNOTSUPP as designed"
+echo "PASS: psnat_probe.ko rejected insmod with EOPNOTSUPP as designed"
 
-insmod build/probe/mape_snat.ko
-lsmod | grep -w mape_snat
+insmod build/probe/psnat.ko
+lsmod | grep -w psnat
 
 export PYTHONDONTWRITEBYTECODE=1
 echo "=== RUN 1: kmod_netns (Python CTL) ==="
 python3 tests/kmod_netns.py
-echo "=== RUN 2: kmod_netns (C mape-snat-ctl, netns exit/reinit) ==="
-MAPE_SNAT_CTL="./build/mape-snat-ctl" python3 tests/kmod_netns.py
+echo "=== RUN 2: kmod_netns (C psnat-ctl, netns exit/reinit) ==="
+PSNAT_CTL="./build/psnat-ctl" python3 tests/kmod_netns.py
 if [ -d jp-ipoe ]; then
 	echo "=== RUN 3: jp-ipoe nft <-> kmod backend switch ==="
-	python3 jp-ipoe/tests/snat-backend-switch.py --ctl ./build/mape-snat-ctl
+	python3 jp-ipoe/tests/snat-backend-switch.py --ctl ./build/psnat-ctl
 fi
 
-rmmod mape_snat
-insmod build/probe/mape_snat.ko
-rmmod mape_snat
+rmmod psnat
+insmod build/probe/psnat.ko
+rmmod psnat
 echo "PASS: rmmod -> insmod -> rmmod clean"
 
 echo "=== DMESG CHECK ==="

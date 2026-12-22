@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * Policy dump handling in the C mape-snat-ctl, driven by scripted Netlink
+ * Policy dump handling in the C psnat-ctl, driven by scripted Netlink
  * replies: NLMSG_DONE errors, NLM_F_DUMP_INTR retry and retry exhaustion.
  */
 #define _DEFAULT_SOURCE
@@ -30,13 +30,13 @@ static ssize_t mock_recv(int fd, void *buf, size_t len, int flags);
 #define sendto mock_sendto
 #define recv mock_recv
 #define main ctl_main
-#include "../tools/mape-snat-ctl.c"
+#include "../tools/psnat-ctl.c"
 #undef main
 #undef recv
 #undef sendto
 
 enum scenario {
-	CLEAN, CLEAN_EIM, CLEAN_ECMP, NO_FLAGS, SHORT_BUDGET, DONE_EIO, INTR_ONCE, INTR_ALWAYS,
+	CLEAN, CLEAN_EIM, CLEAN_ECMP, CLEAN_MASQ_GW, NO_FLAGS, SHORT_BUDGET, DONE_EIO, INTR_ONCE, INTR_ALWAYS,
 	TRUNCATED, MALFORMED,
 };
 
@@ -82,7 +82,7 @@ static ssize_t mock_recv(int fd, void *buf, size_t len, int flags)
 {
 	uint8_t pol[256];
 	struct nla_buf ab = { .data = pol + GENL_HDRLEN, .cap = sizeof(pol) - GENL_HDRLEN };
-	struct genlmsghdr gh = { .cmd = MAPE_CMD_GET_POLICY, .version = MAPE_SNAT_GENL_VERSION };
+	struct genlmsghdr gh = { .cmd = PSNAT_CMD_GET_POLICY, .version = PSNAT_GENL_VERSION };
 	uint16_t intr = 0;
 	int32_t done_err = 0;
 	size_t n = 0;
@@ -101,23 +101,26 @@ static ssize_t mock_recv(int fd, void *buf, size_t len, int flags)
 		done_err = -EIO;
 
 	memcpy(pol, &gh, sizeof(gh));
-	assert(nla_put_string(&ab, MAPE_ATTR_IFNAME, "wan") == 0);
-	assert(nla_put_u32(&ab, MAPE_ATTR_PUBLIC_IP, htonl(0xc0000201)) == 0);
-	assert(nla_put_u32(&ab, MAPE_ATTR_PORT_COUNT, 2) == 0);
+	assert(nla_put_string(&ab, PSNAT_ATTR_IFNAME, "wan") == 0);
+	assert(nla_put_u32(&ab, PSNAT_ATTR_PUBLIC_IP, htonl(0xc0000201)) == 0);
+	assert(nla_put_u32(&ab, PSNAT_ATTR_PORT_COUNT, 2) == 0);
 	if (scenario == SHORT_BUDGET) {
 		uint16_t budget = 2;
 
-		assert(nla_put(&ab, MAPE_ATTR_BUDGET, &budget, sizeof(budget)) == 0);
+		assert(nla_put(&ab, PSNAT_ATTR_BUDGET, &budget, sizeof(budget)) == 0);
 	} else {
-		assert(nla_put_u32(&ab, MAPE_ATTR_BUDGET, 2) == 0);
+		assert(nla_put_u32(&ab, PSNAT_ATTR_BUDGET, 2) == 0);
 	}
-	assert(nla_put_u32(&ab, MAPE_ATTR_STRIDE, 1) == 0);
+	assert(nla_put_u32(&ab, PSNAT_ATTR_STRIDE, 1) == 0);
 	if (scenario != NO_FLAGS) {
-		uint32_t f = scenario == CLEAN_EIM ? MAPE_POLICY_F_EIM_UDP :
-			     scenario == CLEAN_ECMP ? (MAPE_POLICY_F_EIM_UDP | MAPE_POLICY_F_ECMP) : 0;
+		uint32_t f = scenario == CLEAN_EIM ? PSNAT_POLICY_F_EIM_UDP :
+			     scenario == CLEAN_ECMP ? (PSNAT_POLICY_F_EIM_UDP | PSNAT_POLICY_F_ECMP) :
+			     scenario == CLEAN_MASQ_GW ? (PSNAT_POLICY_F_ECMP | PSNAT_POLICY_F_MASQUERADE | PSNAT_POLICY_F_GATEWAY_ONLY) : 0;
 
-		assert(nla_put_u32(&ab, MAPE_ATTR_FLAGS, f) == 0);
+		assert(nla_put_u32(&ab, PSNAT_ATTR_FLAGS, f) == 0);
 	}
+	if (scenario == CLEAN_MASQ_GW)
+		assert(nla_put_string(&ab, PSNAT_ATTR_INGRESS_IFNAME, "eth0") == 0);
 
 	n += put_msg((uint8_t *)buf + n, 0x20, NLM_F_MULTI | intr, pol, GENL_HDRLEN + ab.len);
 	n += put_msg((uint8_t *)buf + n, NLMSG_DONE, NLM_F_MULTI | intr,
@@ -135,7 +138,7 @@ static ssize_t mock_recv(int fd, void *buf, size_t len, int flags)
 
 /* Run `get` (dump, JSON); return its exit code and how many policies it printed. */
 static int run_get(enum scenario s, int *printed, bool *saw_eim_true, bool *saw_eim_false,
-		   bool *saw_ecmp_true, bool *saw_ecmp_false)
+		   bool *saw_ecmp_true, bool *saw_ecmp_false, char *text_out, size_t text_cap)
 {
 	struct genl_client c = { .fd = -1, .pid = 1 };
 	FILE *out = tmpfile();
@@ -164,6 +167,8 @@ static int run_get(enum scenario s, int *printed, bool *saw_eim_true, bool *saw_
 
 	rewind(out);
 	assert(fread(text, 1, sizeof(text) - 1, out) < sizeof(text) - 1);
+	if (text_out && text_cap > 0)
+		snprintf(text_out, text_cap, "%s", text);
 	*printed = 0;
 	for (p = text; (p = strstr(p, "\"ifname\":\"wan\"")); p++)
 		(*printed)++;
@@ -189,37 +194,45 @@ int main(void)
 {
 	int printed;
 	bool eim_true = false, eim_false = false, ecmp_true = false, ecmp_false = false;
+	char buf[4096];
 
-	assert(run_get(CLEAN, &printed, &eim_true, &eim_false, &ecmp_true, &ecmp_false) == 0 &&
+	assert(run_get(CLEAN, &printed, &eim_true, &eim_false, &ecmp_true, &ecmp_false, NULL, 0) == 0 &&
 	       sends == 1 && printed == 1 && !eim_true && eim_false && !ecmp_true && ecmp_false);
-	puts("PASS: clean dump with zero MAPE_ATTR_FLAGS reports eim_udp false and ecmp false");
+	puts("PASS: clean dump with zero PSNAT_ATTR_FLAGS reports eim_udp false and ecmp false");
 
-	assert(run_get(CLEAN_EIM, &printed, &eim_true, &eim_false, &ecmp_true, &ecmp_false) == 0 &&
+	assert(run_get(CLEAN_EIM, &printed, &eim_true, &eim_false, &ecmp_true, &ecmp_false, NULL, 0) == 0 &&
 	       sends == 1 && printed == 1 && eim_true && !eim_false && !ecmp_true && ecmp_false);
-	puts("PASS: clean dump with MAPE_POLICY_F_EIM_UDP reports eim_udp true");
+	puts("PASS: clean dump with PSNAT_POLICY_F_EIM_UDP reports eim_udp true");
 
-	assert(run_get(CLEAN_ECMP, &printed, &eim_true, &eim_false, &ecmp_true, &ecmp_false) == 0 &&
+	assert(run_get(CLEAN_ECMP, &printed, &eim_true, &eim_false, &ecmp_true, &ecmp_false, NULL, 0) == 0 &&
 	       sends == 1 && printed == 1 && eim_true && !eim_false && ecmp_true && !ecmp_false);
-	puts("PASS: clean dump with MAPE_POLICY_F_EIM_UDP|ECMP reports both true");
+	puts("PASS: clean dump with PSNAT_POLICY_F_EIM_UDP|ECMP reports both true");
 
-	assert(run_get(NO_FLAGS, &printed, NULL, NULL, NULL, NULL) != 0 && sends == 1 && printed == 0);
-	assert(run_get(SHORT_BUDGET, &printed, NULL, NULL, NULL, NULL) != 0 && sends == 1 && printed == 0);
+	assert(run_get(CLEAN_MASQ_GW, &printed, &eim_true, &eim_false, &ecmp_true, &ecmp_false, buf, sizeof(buf)) == 0 &&
+	       sends == 1 && printed == 1 && ecmp_true &&
+	       strstr(buf, "\"masquerade\":true") != NULL &&
+	       strstr(buf, "\"gateway_only\":true") != NULL &&
+	       strstr(buf, "\"ingress_dev\":\"eth0\"") != NULL);
+	puts("PASS: clean dump reports masquerade, gateway_only and ingress_dev");
+
+	assert(run_get(NO_FLAGS, &printed, NULL, NULL, NULL, NULL, NULL, 0) != 0 && sends == 1 && printed == 0);
+	assert(run_get(SHORT_BUDGET, &printed, NULL, NULL, NULL, NULL, NULL, 0) != 0 && sends == 1 && printed == 0);
 	puts("PASS: a policy with a missing or short attribute fails the dump, not skipped");
 
-	assert(run_get(DONE_EIO, &printed, NULL, NULL, NULL, NULL) != 0 && sends == 1 && printed == 0);
+	assert(run_get(DONE_EIO, &printed, NULL, NULL, NULL, NULL, NULL, 0) != 0 && sends == 1 && printed == 0);
 	puts("PASS: NLMSG_DONE carrying -EIO fails the dump instead of printing it");
 
-	assert(run_get(INTR_ONCE, &printed, NULL, NULL, NULL, NULL) == 0 && sends == 2 && printed == 1);
+	assert(run_get(INTR_ONCE, &printed, NULL, NULL, NULL, NULL, NULL, 0) == 0 && sends == 2 && printed == 1);
 	puts("PASS: NLM_F_DUMP_INTR discards the listing and the retry prints it once");
 
-	assert(run_get(INTR_ALWAYS, &printed, NULL, NULL, NULL, NULL) != 0 && sends == DUMP_RETRIES && printed == 0);
+	assert(run_get(INTR_ALWAYS, &printed, NULL, NULL, NULL, NULL, NULL, 0) != 0 && sends == DUMP_RETRIES && printed == 0);
 	puts("PASS: persistent NLM_F_DUMP_INTR fails after the retry limit");
 
-	assert(run_get(TRUNCATED, &printed, NULL, NULL, NULL, NULL) != 0 && sends == 1 && recvs == 1 &&
+	assert(run_get(TRUNCATED, &printed, NULL, NULL, NULL, NULL, NULL, 0) != 0 && sends == 1 && recvs == 1 &&
 	       printed == 0);
 	puts("PASS: a datagram larger than the buffer fails instead of waiting for the rest");
 
-	assert(run_get(MALFORMED, &printed, NULL, NULL, NULL, NULL) != 0 && sends == 1 && recvs == 1 &&
+	assert(run_get(MALFORMED, &printed, NULL, NULL, NULL, NULL, NULL, 0) != 0 && sends == 1 && recvs == 1 &&
 	       printed == 0);
 	puts("PASS: a message overrunning its datagram fails instead of waiting for the rest");
 	return 0;

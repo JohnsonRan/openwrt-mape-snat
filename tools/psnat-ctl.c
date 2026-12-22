@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-/* Zero-dependency Generic Netlink client for the mape_snat kernel module. */
+/* Zero-dependency Generic Netlink client for the psnat kernel module. */
 #define _DEFAULT_SOURCE
 
 #include <arpa/inet.h>
@@ -17,11 +17,11 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
-#include "mape_snat_uapi.h"
+#include "psnat_uapi.h"
 
 #define CTL_BUF_CAP 131072U
 #define DUMP_RETRIES 5
-#define MAX_POLICY_ATTRS (MAPE_ATTR_MAX + 1)
+#define MAX_POLICY_ATTRS (PSNAT_ATTR_MAX + 1)
 
 struct nla_buf {
 	uint8_t *data;
@@ -45,7 +45,9 @@ struct genl_client {
 
 struct policy_record {
 	bool has_ifname;
+	bool has_ingress;
 	char ifname[IFNAMSIZ];
+	char ingress_ifname[IFNAMSIZ];
 	uint32_t ifindex;
 	uint32_t public_ip;
 	uint32_t port_count;
@@ -59,29 +61,29 @@ static const struct {
 	int attr;
 	const char *name;
 } stat_defs[] = {
-	{ MAPE_ATTR_STAT_SELECTED, "selected" },
-	{ MAPE_ATTR_STAT_PENDING_HITS, "pending_hits" },
-	{ MAPE_ATTR_STAT_RECHECK_HITS, "recheck_hits" },
-	{ MAPE_ATTR_STAT_EXHAUSTED, "exhausted" },
-	{ MAPE_ATTR_STAT_BUDGET_MISS, "budget_miss" },
-	{ MAPE_ATTR_STAT_CLAIM_OVERFLOW, "claim_overflow" },
-	{ MAPE_ATTR_STAT_CLAIMS_REAPED, "claims_reaped" },
-	{ MAPE_ATTR_STAT_NAT_FAIL, "nat_fail" },
-	{ MAPE_ATTR_STAT_ICMP_MAPPED, "icmp_mapped" },
-	{ MAPE_ATTR_STAT_ACTIVE_CLAIMS, "active_claims" },
-	{ MAPE_ATTR_STAT_EXTENDED, "extended" },
-	{ MAPE_ATTR_STAT_HOOK_REGISTERED, "hook_registered" },
-	{ MAPE_ATTR_STAT_EIM_HITS, "eim_hits" },
-	{ MAPE_ATTR_STAT_EIM_MISSES, "eim_misses" },
-	{ MAPE_ATTR_STAT_EIM_CONFLICTS, "eim_conflicts" },
-	{ MAPE_ATTR_STAT_EIM_ACTIVE, "eim_active" },
-	{ MAPE_ATTR_STAT_EIM_EVICTIONS, "eim_evictions" },
-	{ MAPE_ATTR_STAT_ECMP_HITS, "ecmp_hits" },
-	{ MAPE_ATTR_STAT_ECMP_EXPLORES, "ecmp_explores" },
-	{ MAPE_ATTR_STAT_ECMP_FALLBACKS, "ecmp_fallbacks" },
-	{ MAPE_ATTR_STAT_ECMP_SAMPLES, "ecmp_samples" },
-	{ MAPE_ATTR_STAT_ECMP_TIMEOUTS, "ecmp_timeouts" },
-	{ MAPE_ATTR_STAT_ECMP_DSTS_ACTIVE, "ecmp_dsts_active" },
+	{ PSNAT_ATTR_STAT_SELECTED, "selected" },
+	{ PSNAT_ATTR_STAT_PENDING_HITS, "pending_hits" },
+	{ PSNAT_ATTR_STAT_RECHECK_HITS, "recheck_hits" },
+	{ PSNAT_ATTR_STAT_EXHAUSTED, "exhausted" },
+	{ PSNAT_ATTR_STAT_BUDGET_MISS, "budget_miss" },
+	{ PSNAT_ATTR_STAT_CLAIM_OVERFLOW, "claim_overflow" },
+	{ PSNAT_ATTR_STAT_CLAIMS_REAPED, "claims_reaped" },
+	{ PSNAT_ATTR_STAT_NAT_FAIL, "nat_fail" },
+	{ PSNAT_ATTR_STAT_ICMP_MAPPED, "icmp_mapped" },
+	{ PSNAT_ATTR_STAT_ACTIVE_CLAIMS, "active_claims" },
+	{ PSNAT_ATTR_STAT_EXTENDED, "extended" },
+	{ PSNAT_ATTR_STAT_HOOK_REGISTERED, "hook_registered" },
+	{ PSNAT_ATTR_STAT_EIM_HITS, "eim_hits" },
+	{ PSNAT_ATTR_STAT_EIM_MISSES, "eim_misses" },
+	{ PSNAT_ATTR_STAT_EIM_CONFLICTS, "eim_conflicts" },
+	{ PSNAT_ATTR_STAT_EIM_ACTIVE, "eim_active" },
+	{ PSNAT_ATTR_STAT_EIM_EVICTIONS, "eim_evictions" },
+	{ PSNAT_ATTR_STAT_ECMP_HITS, "ecmp_hits" },
+	{ PSNAT_ATTR_STAT_ECMP_EXPLORES, "ecmp_explores" },
+	{ PSNAT_ATTR_STAT_ECMP_FALLBACKS, "ecmp_fallbacks" },
+	{ PSNAT_ATTR_STAT_ECMP_SAMPLES, "ecmp_samples" },
+	{ PSNAT_ATTR_STAT_ECMP_TIMEOUTS, "ecmp_timeouts" },
+	{ PSNAT_ATTR_STAT_ECMP_DSTS_ACTIVE, "ecmp_dsts_active" },
 };
 
 #define STAT_COUNT (sizeof(stat_defs) / sizeof(stat_defs[0]))
@@ -433,23 +435,23 @@ static int resolve_family_id(struct genl_client *c, uint16_t *fid_out)
 	struct family_ctx ctx = { 0 };
 	int nl_err = 0;
 
-	if (nla_put_string(&ab, CTRL_ATTR_FAMILY_NAME, MAPE_SNAT_GENL_NAME) != 0)
+	if (nla_put_string(&ab, CTRL_ATTR_FAMILY_NAME, PSNAT_GENL_NAME) != 0)
 		return 1;
 
 	if (genl_request(c, GENL_ID_CTRL, NLM_F_REQUEST, CTRL_CMD_GETFAMILY, 1,
 			 ab.data, ab.len, on_get_family, &ctx, &nl_err) != 0) {
 		if (nl_err == ENOENT) {
 			fprintf(stderr, "ERROR: Generic Netlink family '%s' not loaded (%s)\n",
-				MAPE_SNAT_GENL_NAME, strerror(nl_err));
+				PSNAT_GENL_NAME, strerror(nl_err));
 			return 2;
 		}
 		fprintf(stderr, "ERROR: failed to resolve Generic Netlink family '%s': %s\n",
-			MAPE_SNAT_GENL_NAME, nl_err ? strerror(nl_err) : "request error");
+			PSNAT_GENL_NAME, nl_err ? strerror(nl_err) : "request error");
 		return 1;
 	}
 	if (!ctx.found) {
 		fprintf(stderr, "ERROR: Generic Netlink family '%s' not registered\n",
-			MAPE_SNAT_GENL_NAME);
+			PSNAT_GENL_NAME);
 		return 2;
 	}
 
@@ -475,7 +477,7 @@ static int parse_u16_decimal(const char *s, size_t len, uint16_t *out)
 	return 0;
 }
 
-static int mark_port_spec(const char *spec, uint8_t bits[MAPE_SNAT_BITMAP_BYTES])
+static int mark_port_spec(const char *spec, uint8_t bits[PSNAT_BITMAP_BYTES])
 {
 	const char *p = spec;
 
@@ -524,7 +526,7 @@ static int mark_port_spec(const char *spec, uint8_t bits[MAPE_SNAT_BITMAP_BYTES]
 		}
 
 		for (uint32_t port = lo; port <= hi; port++)
-			mape_port_set(bits, port);
+			psnat_port_set(bits, port);
 	}
 	return 0;
 }
@@ -559,7 +561,7 @@ static int pack_selector(struct nla_buf *ab, const char *iface, const char *ifna
 	if (ifname) {
 		if (validate_ifname(ifname) != 0)
 			return -1;
-		if (nla_put_string(ab, MAPE_ATTR_IFNAME, ifname) != 0)
+		if (nla_put_string(ab, PSNAT_ATTR_IFNAME, ifname) != 0)
 			return -1;
 		if (ifindex_out)
 			*ifindex_out = 0;
@@ -571,7 +573,7 @@ static int pack_selector(struct nla_buf *ab, const char *iface, const char *ifna
 		fprintf(stderr, "ERROR: unknown interface '%s': %s\n", iface, strerror(errno));
 		return -1;
 	}
-	if (nla_put_u32(ab, MAPE_ATTR_IFINDEX, (uint32_t)idx) != 0)
+	if (nla_put_u32(ab, PSNAT_ATTR_IFINDEX, (uint32_t)idx) != 0)
 		return -1;
 	if (ifindex_out)
 		*ifindex_out = (uint32_t)idx;
@@ -588,35 +590,44 @@ static int on_get_policy(uint8_t cmd, const struct nla_view *attrs, void *arg)
 {
 	struct policy_list *list = arg;
 	struct policy_record rec = { 0 };
-	bool detail = cmd == MAPE_CMD_GET_POLICY_DETAIL;
+	bool detail = cmd == PSNAT_CMD_GET_POLICY_DETAIL;
 
 	/* Module and client ship together: a missing field is a bad reply. */
-	if (!attr_has_len(&attrs[MAPE_ATTR_PUBLIC_IP], sizeof(uint32_t)) ||
-	    !attr_has_len(&attrs[MAPE_ATTR_PORT_COUNT], sizeof(uint32_t)) ||
-	    !attr_has_len(&attrs[MAPE_ATTR_BUDGET], sizeof(uint32_t)) ||
-	    !attr_has_len(&attrs[MAPE_ATTR_STRIDE], sizeof(uint32_t)) ||
-	    !attr_has_len(&attrs[MAPE_ATTR_FLAGS], sizeof(uint32_t)) ||
-	    (detail && !attr_has_len(&attrs[MAPE_ATTR_PORT_BITMAP], MAPE_SNAT_BITMAP_BYTES)))
+	if (!attr_has_len(&attrs[PSNAT_ATTR_PUBLIC_IP], sizeof(uint32_t)) ||
+	    !attr_has_len(&attrs[PSNAT_ATTR_PORT_COUNT], sizeof(uint32_t)) ||
+	    !attr_has_len(&attrs[PSNAT_ATTR_BUDGET], sizeof(uint32_t)) ||
+	    !attr_has_len(&attrs[PSNAT_ATTR_STRIDE], sizeof(uint32_t)) ||
+	    !attr_has_len(&attrs[PSNAT_ATTR_FLAGS], sizeof(uint32_t)) ||
+	    (detail && !attr_has_len(&attrs[PSNAT_ATTR_PORT_BITMAP], PSNAT_BITMAP_BYTES)))
 		return EBADMSG;
 
-	if (attrs[MAPE_ATTR_IFNAME].present) {
+	if (attrs[PSNAT_ATTR_IFNAME].present) {
 		rec.has_ifname = true;
-		read_str(&attrs[MAPE_ATTR_IFNAME], rec.ifname, sizeof(rec.ifname));
-	} else if (attr_has_len(&attrs[MAPE_ATTR_IFINDEX], sizeof(uint32_t))) {
-		rec.ifindex = read_u32(&attrs[MAPE_ATTR_IFINDEX]);
+		read_str(&attrs[PSNAT_ATTR_IFNAME], rec.ifname, sizeof(rec.ifname));
+	} else if (attr_has_len(&attrs[PSNAT_ATTR_IFINDEX], sizeof(uint32_t))) {
+		rec.ifindex = read_u32(&attrs[PSNAT_ATTR_IFINDEX]);
 		if (!if_indextoname(rec.ifindex, rec.ifname))
 			snprintf(rec.ifname, sizeof(rec.ifname), "ifindex:%u", rec.ifindex);
 	} else {
 		return EBADMSG;
 	}
 
-	rec.public_ip = read_u32(&attrs[MAPE_ATTR_PUBLIC_IP]);
-	rec.port_count = read_u32(&attrs[MAPE_ATTR_PORT_COUNT]);
-	rec.budget = read_u32(&attrs[MAPE_ATTR_BUDGET]);
-	rec.stride = read_u32(&attrs[MAPE_ATTR_STRIDE]);
-	rec.flags = read_u32(&attrs[MAPE_ATTR_FLAGS]);
+	rec.public_ip = read_u32(&attrs[PSNAT_ATTR_PUBLIC_IP]);
+	rec.port_count = read_u32(&attrs[PSNAT_ATTR_PORT_COUNT]);
+	rec.budget = read_u32(&attrs[PSNAT_ATTR_BUDGET]);
+	rec.stride = read_u32(&attrs[PSNAT_ATTR_STRIDE]);
+	rec.flags = read_u32(&attrs[PSNAT_ATTR_FLAGS]);
+	if (attrs[PSNAT_ATTR_INGRESS_IFNAME].present) {
+		if (attrs[PSNAT_ATTR_INGRESS_IFNAME].len < 2 ||
+		    attrs[PSNAT_ATTR_INGRESS_IFNAME].len > IFNAMSIZ ||
+		    attrs[PSNAT_ATTR_INGRESS_IFNAME].data[attrs[PSNAT_ATTR_INGRESS_IFNAME].len - 1] != '\0')
+			return EBADMSG;
+		rec.has_ingress = true;
+		read_str(&attrs[PSNAT_ATTR_INGRESS_IFNAME], rec.ingress_ifname,
+			 sizeof(rec.ingress_ifname));
+	}
 	if (detail)
-		rec.bits = attrs[MAPE_ATTR_PORT_BITMAP].data;
+		rec.bits = attrs[PSNAT_ATTR_PORT_BITMAP].data;
 
 	if (list->count == list->cap) {
 		size_t next_cap = list->cap ? list->cap * 2 : 8;
@@ -636,11 +647,11 @@ static void print_ranges(const uint8_t *bits)
 	bool first = true;
 
 	for (unsigned int p = 1; p <= 65535; p++) {
-		if (!mape_port_test(bits, p))
+		if (!psnat_port_test(bits, p))
 			continue;
 		unsigned int lo = p;
 
-		while (p < 65535 && mape_port_test(bits, p + 1))
+		while (p < 65535 && psnat_port_test(bits, p + 1))
 			p++;
 		printf("%s%u", first ? "" : ",", lo);
 		if (p > lo)
@@ -667,10 +678,16 @@ static void print_policy_json(const struct policy_record *rec)
 	}
 	printf(",\"public_ip\":");
 	print_json_string(ip_buf);
-	printf(",\"port_count\":%u,\"budget\":%u,\"stride\":%u,\"eim_udp\":%s,\"ecmp\":%s",
+	printf(",\"port_count\":%u,\"budget\":%u,\"stride\":%u,\"eim_udp\":%s,\"ecmp\":%s,\"masquerade\":%s,\"gateway_only\":%s",
 	       rec->port_count, rec->budget, rec->stride,
-	       (rec->flags & MAPE_POLICY_F_EIM_UDP) ? "true" : "false",
-	       (rec->flags & MAPE_POLICY_F_ECMP) ? "true" : "false");
+	       (rec->flags & PSNAT_POLICY_F_EIM_UDP) ? "true" : "false",
+	       (rec->flags & PSNAT_POLICY_F_ECMP) ? "true" : "false",
+	       (rec->flags & PSNAT_POLICY_F_MASQUERADE) ? "true" : "false",
+	       (rec->flags & PSNAT_POLICY_F_GATEWAY_ONLY) ? "true" : "false");
+	if (rec->has_ingress) {
+		printf(",\"ingress_dev\":");
+		print_json_string(rec->ingress_ifname);
+	}
 	if (rec->bits) {
 		printf(",\"port_ranges\":\"");
 		print_ranges(rec->bits);
@@ -683,22 +700,33 @@ static void print_policy_text(const struct policy_record *rec)
 {
 	struct in_addr in = { .s_addr = rec->public_ip };
 	char ip_buf[INET_ADDRSTRLEN];
+	const char *ip_disp;
 
-	if (!inet_ntop(AF_INET, &in, ip_buf, sizeof(ip_buf)))
-		snprintf(ip_buf, sizeof(ip_buf), "0.0.0.0");
+	if (rec->flags & PSNAT_POLICY_F_MASQUERADE) {
+		ip_disp = "masquerade";
+	} else {
+		if (!inet_ntop(AF_INET, &in, ip_buf, sizeof(ip_buf)))
+			snprintf(ip_buf, sizeof(ip_buf), "0.0.0.0");
+		ip_disp = ip_buf;
+	}
 
 	if (rec->has_ifname) {
-		printf("%s (ifname): ip=%s ports=%u budget=%u stride=%u eim=%s ecmp=%s\n",
-		       rec->ifname, ip_buf, rec->port_count, rec->budget, rec->stride,
-		       (rec->flags & MAPE_POLICY_F_EIM_UDP) ? "udp" : "off",
-		       (rec->flags & MAPE_POLICY_F_ECMP) ? "on" : "off");
+		printf("%s (ifname): ip=%s ports=%u budget=%u stride=%u eim=%s ecmp=%s",
+		       rec->ifname, ip_disp, rec->port_count, rec->budget, rec->stride,
+		       (rec->flags & PSNAT_POLICY_F_EIM_UDP) ? "udp" : "off",
+		       (rec->flags & PSNAT_POLICY_F_ECMP) ? "on" : "off");
 	} else {
-		printf("%s (ifindex=%u): ip=%s ports=%u budget=%u stride=%u eim=%s ecmp=%s\n",
-		       rec->ifname, rec->ifindex, ip_buf,
+		printf("%s (ifindex=%u): ip=%s ports=%u budget=%u stride=%u eim=%s ecmp=%s",
+		       rec->ifname, rec->ifindex, ip_disp,
 		       rec->port_count, rec->budget, rec->stride,
-		       (rec->flags & MAPE_POLICY_F_EIM_UDP) ? "udp" : "off",
-		       (rec->flags & MAPE_POLICY_F_ECMP) ? "on" : "off");
+		       (rec->flags & PSNAT_POLICY_F_EIM_UDP) ? "udp" : "off",
+		       (rec->flags & PSNAT_POLICY_F_ECMP) ? "on" : "off");
 	}
+	if (rec->flags & PSNAT_POLICY_F_GATEWAY_ONLY)
+		printf(" gateway=only");
+	if (rec->has_ingress)
+		printf(" ingress=%s", rec->ingress_ifname);
+	putchar('\n');
 	if (rec->bits) {
 		printf("port_ranges=");
 		print_ranges(rec->bits);
@@ -730,48 +758,76 @@ static int on_get_stats(uint8_t cmd, const struct nla_view *attrs, void *arg)
 static int cmd_set(struct genl_client *ctl, uint16_t fid, bool json,
 		   const char *iface, const char *ifname, const char *ip_str,
 		   const char *ports_spec, const char *reserve_spec,
-		   uint32_t budget, uint32_t flags)
+		   const char *ingress_dev, uint32_t budget, uint32_t flags)
 {
-	uint8_t ports[MAPE_SNAT_BITMAP_BYTES] = { 0 };
-	uint8_t reserved[MAPE_SNAT_BITMAP_BYTES] = { 0 };
-	uint8_t ab_buf[MAPE_SNAT_BITMAP_BYTES + 128];
+	uint8_t ports[PSNAT_BITMAP_BYTES] = { 0 };
+	uint8_t reserved[PSNAT_BITMAP_BYTES] = { 0 };
+	uint8_t ab_buf[PSNAT_BITMAP_BYTES + 256];
 	struct nla_buf ab = { .data = ab_buf, .cap = sizeof(ab_buf), .len = 0 };
-	struct in_addr addr;
+	struct in_addr addr = { 0 };
 	unsigned int count = 0;
 	uint32_t ifindex = 0;
+	bool is_masq = (flags & PSNAT_POLICY_F_MASQUERADE) != 0;
+	bool send_bitmap = true;
 	int nl_err = 0;
 
-	if (!ip_str || !ports_spec) {
-		fprintf(stderr, "ERROR: set requires --ip and --ports\n");
-		return 1;
+	if (is_masq) {
+		if (ip_str) {
+			fprintf(stderr, "ERROR: --masquerade cannot be combined with --ip\n");
+			return 1;
+		}
+	} else {
+		if (!ip_str || !ports_spec) {
+			fprintf(stderr, "ERROR: set requires --ip and --ports (or --masquerade)\n");
+			return 1;
+		}
+		if (inet_pton(AF_INET, ip_str, &addr) != 1 || addr.s_addr == 0) {
+			fprintf(stderr, "ERROR: invalid public IPv4 address '%s'\n", ip_str);
+			return 1;
+		}
 	}
-	if (inet_pton(AF_INET, ip_str, &addr) != 1 || addr.s_addr == 0) {
-		fprintf(stderr, "ERROR: invalid public IPv4 address '%s'\n", ip_str);
-		return 1;
-	}
-	if (mark_port_spec(ports_spec, ports) != 0 ||
-	    (reserve_spec && mark_port_spec(reserve_spec, reserved) != 0))
+
+	if (ingress_dev && validate_ifname(ingress_dev) != 0)
 		return 1;
 
-	for (size_t i = 0; i < sizeof(ports); i++) {
-		ports[i] &= (uint8_t)~reserved[i];
-		for (unsigned int b = ports[i]; b; b &= b - 1)
-			count++;
+	if (!ports_spec) {
+		if (reserve_spec) {
+			for (uint32_t port = PSNAT_DEFAULT_PORT_MIN;
+			     port <= PSNAT_DEFAULT_PORT_MAX; port++)
+				psnat_port_set(ports, port);
+		} else {
+			send_bitmap = false;
+			count = PSNAT_DEFAULT_PORT_MAX - PSNAT_DEFAULT_PORT_MIN + 1;
+		}
+	} else {
+		if (mark_port_spec(ports_spec, ports) != 0)
+			return 1;
 	}
-	if (count == 0) {
-		fprintf(stderr, "ERROR: no usable ports left after reservations\n");
-		return 1;
+
+	if (send_bitmap) {
+		if (reserve_spec && mark_port_spec(reserve_spec, reserved) != 0)
+			return 1;
+		for (size_t i = 0; i < sizeof(ports); i++) {
+			ports[i] &= (uint8_t)~reserved[i];
+			for (unsigned int b = ports[i]; b; b &= b - 1)
+				count++;
+		}
+		if (count == 0) {
+			fprintf(stderr, "ERROR: no usable ports left after reservations\n");
+			return 1;
+		}
 	}
 
 	if (pack_selector(&ab, iface, ifname, &ifindex) != 0 ||
-	    nla_put(&ab, MAPE_ATTR_PUBLIC_IP, &addr.s_addr, sizeof(addr.s_addr)) != 0 ||
-	    nla_put(&ab, MAPE_ATTR_PORT_BITMAP, ports, sizeof(ports)) != 0 ||
-	    (budget > 0 && nla_put_u32(&ab, MAPE_ATTR_BUDGET, budget) != 0) ||
-	    (flags && nla_put_u32(&ab, MAPE_ATTR_FLAGS, flags) != 0))
+	    (!is_masq && nla_put(&ab, PSNAT_ATTR_PUBLIC_IP, &addr.s_addr, sizeof(addr.s_addr)) != 0) ||
+	    (send_bitmap && nla_put(&ab, PSNAT_ATTR_PORT_BITMAP, ports, sizeof(ports)) != 0) ||
+	    (ingress_dev && nla_put_string(&ab, PSNAT_ATTR_INGRESS_IFNAME, ingress_dev) != 0) ||
+	    (budget > 0 && nla_put_u32(&ab, PSNAT_ATTR_BUDGET, budget) != 0) ||
+	    (flags && nla_put_u32(&ab, PSNAT_ATTR_FLAGS, flags) != 0))
 		return 1;
 
-	if (genl_request(ctl, fid, NLM_F_REQUEST | NLM_F_ACK, MAPE_CMD_SET_POLICY,
-			 MAPE_SNAT_GENL_VERSION, ab.data, ab.len, NULL, NULL, &nl_err) != 0) {
+	if (genl_request(ctl, fid, NLM_F_REQUEST | NLM_F_ACK, PSNAT_CMD_SET_POLICY,
+			 PSNAT_GENL_VERSION, ab.data, ab.len, NULL, NULL, &nl_err) != 0) {
 		fprintf(stderr, "ERROR: SET_POLICY failed: %s\n",
 			nl_err ? strerror(nl_err) : "netlink error");
 		return 1;
@@ -789,19 +845,34 @@ static int cmd_set(struct genl_client *ctl, uint16_t fid, bool json,
 			printf(",\"ifindex\":%u", ifindex);
 		}
 		printf(",\"public_ip\":");
-		print_json_string(ip_str);
-		printf(",\"port_count\":%u,\"eim_udp\":%s,\"ecmp\":%s}\n", count,
-		       (flags & MAPE_POLICY_F_EIM_UDP) ? "true" : "false",
-		       (flags & MAPE_POLICY_F_ECMP) ? "true" : "false");
-	} else if (ifname) {
-		printf("set %s (ifname) ip=%s ports=%u%s%s\n", ifname, ip_str, count,
-		       (flags & MAPE_POLICY_F_EIM_UDP) ? " eim=udp" : "",
-		       (flags & MAPE_POLICY_F_ECMP) ? " ecmp=on" : "");
+		print_json_string(is_masq ? "0.0.0.0" : ip_str);
+		printf(",\"port_count\":%u,\"eim_udp\":%s,\"ecmp\":%s,\"masquerade\":%s,\"gateway_only\":%s",
+		       count,
+		       (flags & PSNAT_POLICY_F_EIM_UDP) ? "true" : "false",
+		       (flags & PSNAT_POLICY_F_ECMP) ? "true" : "false",
+		       is_masq ? "true" : "false",
+		       (flags & PSNAT_POLICY_F_GATEWAY_ONLY) ? "true" : "false");
+		if (ingress_dev) {
+			printf(",\"ingress_dev\":");
+			print_json_string(ingress_dev);
+		}
+		printf("}\n");
 	} else {
-		printf("set %s (ifindex=%u) ip=%s ports=%u%s%s\n", iface, ifindex,
-		       ip_str, count,
-		       (flags & MAPE_POLICY_F_EIM_UDP) ? " eim=udp" : "",
-		       (flags & MAPE_POLICY_F_ECMP) ? " ecmp=on" : "");
+		const char *ip_disp = is_masq ? "masquerade" : ip_str;
+
+		if (ifname)
+			printf("set %s (ifname) ip=%s ports=%u", ifname, ip_disp, count);
+		else
+			printf("set %s (ifindex=%u) ip=%s ports=%u", iface, ifindex, ip_disp, count);
+		if (flags & PSNAT_POLICY_F_EIM_UDP)
+			printf(" eim=udp");
+		if (flags & PSNAT_POLICY_F_ECMP)
+			printf(" ecmp=on");
+		if (flags & PSNAT_POLICY_F_GATEWAY_ONLY)
+			printf(" gateway=only");
+		if (ingress_dev)
+			printf(" ingress=%s", ingress_dev);
+		putchar('\n');
 	}
 	return 0;
 }
@@ -817,8 +888,8 @@ static int cmd_del(struct genl_client *ctl, uint16_t fid, bool json,
 	if (pack_selector(&ab, iface, ifname, &ifindex) != 0)
 		return 1;
 
-	if (genl_request(ctl, fid, NLM_F_REQUEST | NLM_F_ACK, MAPE_CMD_DEL_POLICY,
-			 MAPE_SNAT_GENL_VERSION, ab.data, ab.len, NULL, NULL, &nl_err) != 0) {
+	if (genl_request(ctl, fid, NLM_F_REQUEST | NLM_F_ACK, PSNAT_CMD_DEL_POLICY,
+			 PSNAT_GENL_VERSION, ab.data, ab.len, NULL, NULL, &nl_err) != 0) {
 		fprintf(stderr, "ERROR: DEL_POLICY failed: %s\n",
 			nl_err ? strerror(nl_err) : "netlink error");
 		return 1;
@@ -861,11 +932,11 @@ static int cmd_get(struct genl_client *ctl, uint16_t fid, bool json,
 		flags |= NLM_F_DUMP;
 	}
 
-	uint8_t cmd = show_ports ? MAPE_CMD_GET_POLICY_DETAIL : MAPE_CMD_GET_POLICY;
+	uint8_t cmd = show_ports ? PSNAT_CMD_GET_POLICY_DETAIL : PSNAT_CMD_GET_POLICY;
 
 	for (int attempt = 0;; attempt++) {
 		if (genl_request(ctl, fid, flags, cmd,
-				 MAPE_SNAT_GENL_VERSION, ab.data, ab.len,
+				 PSNAT_GENL_VERSION, ab.data, ab.len,
 				 on_get_policy, &list, &nl_err) == 0)
 			break;
 		/* Policies changed mid-dump: discard the partial list and retry. */
@@ -918,8 +989,8 @@ static int cmd_stats(struct genl_client *ctl, uint16_t fid, bool json)
 	struct stats_ctx ctx = { 0 };
 	int nl_err = 0;
 
-	if (genl_request(ctl, fid, NLM_F_REQUEST, MAPE_CMD_GET_STATS,
-			 MAPE_SNAT_GENL_VERSION, NULL, 0,
+	if (genl_request(ctl, fid, NLM_F_REQUEST, PSNAT_CMD_GET_STATS,
+			 PSNAT_GENL_VERSION, NULL, 0,
 			 on_get_stats, &ctx, &nl_err) != 0 || !ctx.received) {
 		fprintf(stderr, "ERROR: GET_STATS failed: %s\n",
 			nl_err ? strerror(nl_err) : "netlink error");
@@ -940,6 +1011,7 @@ static int cmd_stats(struct genl_client *ctl, uint16_t fid, bool json)
 struct ecmp_record {
 	uint8_t proto;
 	uint32_t dst_ip;
+	uint32_t public_ip;
 	uint16_t dst_port;
 	uint32_t baseline_us;
 	uint32_t best_us;
@@ -969,24 +1041,26 @@ static int on_dump_ecmp(uint8_t cmd, const struct nla_view *attrs, void *arg)
 	struct ecmp_record rec = { 0 };
 
 	(void)cmd;
-	if (!attr_has_len(&attrs[MAPE_ATTR_ECMP_PROTO], sizeof(uint8_t)) ||
-	    !attr_has_len(&attrs[MAPE_ATTR_ECMP_DST_IP], sizeof(uint32_t)) ||
-	    !attr_has_len(&attrs[MAPE_ATTR_ECMP_DST_PORT], sizeof(uint16_t)) ||
-	    !attr_has_len(&attrs[MAPE_ATTR_ECMP_BASELINE_US], sizeof(uint32_t)) ||
-	    !attr_has_len(&attrs[MAPE_ATTR_ECMP_BEST_US], sizeof(uint32_t)) ||
-	    !attr_has_len(&attrs[MAPE_ATTR_ECMP_BEST_PORT], sizeof(uint16_t)) ||
-	    !attr_has_len(&attrs[MAPE_ATTR_ECMP_PORT_COUNT], sizeof(uint32_t)) ||
-	    !attr_has_len(&attrs[MAPE_ATTR_ECMP_HITS], sizeof(uint64_t)))
+	if (!attr_has_len(&attrs[PSNAT_ATTR_ECMP_PROTO], sizeof(uint8_t)) ||
+	    !attr_has_len(&attrs[PSNAT_ATTR_ECMP_DST_IP], sizeof(uint32_t)) ||
+	    !attr_has_len(&attrs[PSNAT_ATTR_ECMP_PUBLIC_IP], sizeof(uint32_t)) ||
+	    !attr_has_len(&attrs[PSNAT_ATTR_ECMP_DST_PORT], sizeof(uint16_t)) ||
+	    !attr_has_len(&attrs[PSNAT_ATTR_ECMP_BASELINE_US], sizeof(uint32_t)) ||
+	    !attr_has_len(&attrs[PSNAT_ATTR_ECMP_BEST_US], sizeof(uint32_t)) ||
+	    !attr_has_len(&attrs[PSNAT_ATTR_ECMP_BEST_PORT], sizeof(uint16_t)) ||
+	    !attr_has_len(&attrs[PSNAT_ATTR_ECMP_PORT_COUNT], sizeof(uint32_t)) ||
+	    !attr_has_len(&attrs[PSNAT_ATTR_ECMP_HITS], sizeof(uint64_t)))
 		return EBADMSG;
 
-	rec.proto = read_u8(&attrs[MAPE_ATTR_ECMP_PROTO]);
-	rec.dst_ip = read_u32(&attrs[MAPE_ATTR_ECMP_DST_IP]);
-	rec.dst_port = read_u16(&attrs[MAPE_ATTR_ECMP_DST_PORT]);
-	rec.baseline_us = read_u32(&attrs[MAPE_ATTR_ECMP_BASELINE_US]);
-	rec.best_us = read_u32(&attrs[MAPE_ATTR_ECMP_BEST_US]);
-	rec.best_port = read_u16(&attrs[MAPE_ATTR_ECMP_BEST_PORT]);
-	rec.port_count = read_u32(&attrs[MAPE_ATTR_ECMP_PORT_COUNT]);
-	rec.hits = read_u64(&attrs[MAPE_ATTR_ECMP_HITS]);
+	rec.proto = read_u8(&attrs[PSNAT_ATTR_ECMP_PROTO]);
+	rec.dst_ip = read_u32(&attrs[PSNAT_ATTR_ECMP_DST_IP]);
+	rec.public_ip = read_u32(&attrs[PSNAT_ATTR_ECMP_PUBLIC_IP]);
+	rec.dst_port = read_u16(&attrs[PSNAT_ATTR_ECMP_DST_PORT]);
+	rec.baseline_us = read_u32(&attrs[PSNAT_ATTR_ECMP_BASELINE_US]);
+	rec.best_us = read_u32(&attrs[PSNAT_ATTR_ECMP_BEST_US]);
+	rec.best_port = read_u16(&attrs[PSNAT_ATTR_ECMP_BEST_PORT]);
+	rec.port_count = read_u32(&attrs[PSNAT_ATTR_ECMP_PORT_COUNT]);
+	rec.hits = read_u64(&attrs[PSNAT_ATTR_ECMP_HITS]);
 
 	if (list->count == list->cap) {
 		size_t next_cap = list->cap ? list->cap * 2 : 16;
@@ -1001,14 +1075,28 @@ static int on_dump_ecmp(uint8_t cmd, const struct nla_view *attrs, void *arg)
 	return 0;
 }
 
-static int cmd_ecmp(struct genl_client *ctl, uint16_t fid, bool json)
+static int cmp_ecmp_record(const void *a, const void *b)
+{
+	const struct ecmp_record *ra = a;
+	const struct ecmp_record *rb = b;
+
+	if (rb->hits != ra->hits)
+		return rb->hits > ra->hits ? 1 : -1;
+	if (rb->port_count != ra->port_count)
+		return rb->port_count > ra->port_count ? 1 : -1;
+	if (ra->best_us != rb->best_us)
+		return ra->best_us < rb->best_us ? -1 : 1;
+	return 0;
+}
+
+static int cmd_ecmp(struct genl_client *ctl, uint16_t fid, bool json, uint32_t limit)
 {
 	struct ecmp_list list = { 0 };
 	int nl_err = 0;
 
 	for (int attempt = 0;; attempt++) {
-		if (genl_request(ctl, fid, NLM_F_REQUEST | NLM_F_DUMP, MAPE_CMD_DUMP_ECMP,
-				 MAPE_SNAT_GENL_VERSION, NULL, 0,
+		if (genl_request(ctl, fid, NLM_F_REQUEST | NLM_F_DUMP, PSNAT_CMD_DUMP_ECMP,
+				 PSNAT_GENL_VERSION, NULL, 0,
 				 on_dump_ecmp, &list, &nl_err) == 0)
 			break;
 		if (nl_err == EAGAIN && attempt + 1 < DUMP_RETRIES) {
@@ -1023,39 +1111,61 @@ static int cmd_ecmp(struct genl_client *ctl, uint16_t fid, bool json)
 		return 1;
 	}
 
+	size_t out_count = list.count;
+
+	if (limit > 0 && list.count > limit) {
+		qsort(list.items, list.count, sizeof(*list.items), cmp_ecmp_record);
+		out_count = limit;
+	}
+
 	if (json) {
 		putchar('[');
-		for (size_t i = 0; i < list.count; i++) {
+		for (size_t i = 0; i < out_count; i++) {
 			struct ecmp_record *r = &list.items[i];
 			struct in_addr in = { .s_addr = r->dst_ip };
+			struct in_addr pin = { .s_addr = r->public_ip };
 			char ip_buf[INET_ADDRSTRLEN];
+			char pub_buf[INET_ADDRSTRLEN];
 
 			if (!inet_ntop(AF_INET, &in, ip_buf, sizeof(ip_buf)))
 				snprintf(ip_buf, sizeof(ip_buf), "0.0.0.0");
+			if (!inet_ntop(AF_INET, &pin, pub_buf, sizeof(pub_buf)))
+				snprintf(pub_buf, sizeof(pub_buf), "0.0.0.0");
 			if (i > 0)
 				putchar(',');
 			printf("{\"proto\":\"%s\",\"dst_ip\":", ecmp_proto_name(r->proto));
 			print_json_string(ip_buf);
-			printf(",\"dst_port\":%u,\"baseline_us\":%u,\"best_us\":%u,"
+			printf(",\"dst_port\":%u,\"public_ip\":", r->dst_port);
+			print_json_string(pub_buf);
+			printf(",\"baseline_us\":%u,\"best_us\":%u,"
 			       "\"best_port\":%u,\"port_count\":%u,\"hits\":%" PRIu64 "}",
-			       r->dst_port, r->baseline_us, r->best_us,
+			       r->baseline_us, r->best_us,
 			       r->best_port, r->port_count, r->hits);
 		}
 		printf("]\n");
-	} else if (list.count == 0) {
+	} else if (out_count == 0) {
 		printf("(no tracked ECMP targets)\n");
 	} else {
-		for (size_t i = 0; i < list.count; i++) {
+		for (size_t i = 0; i < out_count; i++) {
 			struct ecmp_record *r = &list.items[i];
 			struct in_addr in = { .s_addr = r->dst_ip };
+			struct in_addr pin = { .s_addr = r->public_ip };
 			char ip_buf[INET_ADDRSTRLEN];
+			char pub_buf[INET_ADDRSTRLEN];
 
 			if (!inet_ntop(AF_INET, &in, ip_buf, sizeof(ip_buf)))
 				snprintf(ip_buf, sizeof(ip_buf), "0.0.0.0");
-			printf("%s %s:%u baseline=%.1fms best=%.1fms best_port=%u ports=%u hits=%" PRIu64 "\n",
-			       ecmp_proto_name(r->proto), ip_buf, r->dst_port,
-			       r->baseline_us / 1000.0, r->best_us / 1000.0,
-			       r->best_port, r->port_count, r->hits);
+			if (!inet_ntop(AF_INET, &pin, pub_buf, sizeof(pub_buf)))
+				snprintf(pub_buf, sizeof(pub_buf), "0.0.0.0");
+			if (r->best_port)
+				printf("%s %s:%u src=%s baseline=%.1fms best=%.1fms best_port=%u ports=%u hits=%" PRIu64 "\n",
+				       ecmp_proto_name(r->proto), ip_buf, r->dst_port, pub_buf,
+				       r->baseline_us / 1000.0, r->best_us / 1000.0,
+				       r->best_port, r->port_count, r->hits);
+			else
+				printf("%s %s:%u src=%s baseline=%.1fms best=- best_port=0 ports=%u hits=%" PRIu64 "\n",
+				       ecmp_proto_name(r->proto), ip_buf, r->dst_port, pub_buf,
+				       r->baseline_us / 1000.0, r->port_count, r->hits);
 		}
 	}
 
@@ -1067,11 +1177,11 @@ static void usage(FILE *fp)
 {
 	fprintf(fp,
 		"Usage:\n"
-		"  mape-snat-ctl [--json] set (--ifname NAME | --iface NAME) --ip IP --ports RANGES [--reserve RANGES] [--budget N] [--eim] [--ecmp]\n"
-		"  mape-snat-ctl [--json] del (--ifname NAME | --iface NAME)\n"
-		"  mape-snat-ctl [--json] get [--ifname NAME | --iface NAME] [--show-ports]\n"
-		"  mape-snat-ctl [--json] stats\n"
-		"  mape-snat-ctl [--json] ecmp\n");
+		"  psnat-ctl [--json] set (--ifname NAME | --iface NAME) (--ip IP --ports RANGES | --masquerade [--ports RANGES]) [--reserve RANGES] [--budget N] [--ingress-dev NAME] [--eim] [--ecmp] [--gateway-only]\n"
+		"  psnat-ctl [--json] del (--ifname NAME | --iface NAME)\n"
+		"  psnat-ctl [--json] get [--ifname NAME | --iface NAME] [--show-ports]\n"
+		"  psnat-ctl [--json] stats\n"
+		"  psnat-ctl [--json] ecmp [--limit N]\n");
 }
 
 static const char *next_arg(int argc, char **argv, int *i, const char *opt)
@@ -1087,13 +1197,15 @@ static const char *next_arg(int argc, char **argv, int *i, const char *opt)
 int main(int argc, char **argv)
 {
 	bool json = false, show_ports = false, eim = false, ecmp = false;
+	bool masquerade = false, gateway_only = false;
 	const char *cmd = NULL;
 	const char *iface = NULL;
 	const char *ifname = NULL;
 	const char *ip = NULL;
 	const char *ports = NULL;
 	const char *reserve = NULL;
-	uint32_t budget = 0;
+	const char *ingress_dev = NULL;
+	uint32_t budget = 0, limit = 0;
 	int i = 1;
 
 	while (i < argc) {
@@ -1125,6 +1237,10 @@ int main(int argc, char **argv)
 			eim = true;
 		} else if (strcmp(a, "--ecmp") == 0) {
 			ecmp = true;
+		} else if (strcmp(a, "--masquerade") == 0) {
+			masquerade = true;
+		} else if (strcmp(a, "--gateway-only") == 0) {
+			gateway_only = true;
 		} else if (strcmp(a, "--iface") == 0) {
 			iface = next_arg(argc, argv, &i, a);
 			if (!iface)
@@ -1145,6 +1261,10 @@ int main(int argc, char **argv)
 			reserve = next_arg(argc, argv, &i, a);
 			if (!reserve)
 				return 1;
+		} else if (strcmp(a, "--ingress-dev") == 0) {
+			ingress_dev = next_arg(argc, argv, &i, a);
+			if (!ingress_dev)
+				return 1;
 		} else if (strcmp(a, "--budget") == 0) {
 			const char *val = next_arg(argc, argv, &i, a);
 			char *end = NULL;
@@ -1160,6 +1280,21 @@ int main(int argc, char **argv)
 				return 1;
 			}
 			budget = (uint32_t)parsed;
+		} else if (strcmp(a, "--limit") == 0) {
+			const char *val = next_arg(argc, argv, &i, a);
+			char *end = NULL;
+			unsigned long parsed;
+
+			if (!val)
+				return 1;
+			errno = 0;
+			parsed = strtoul(val, &end, 10);
+			if (errno || !*val || strspn(val, "0123456789") != strlen(val) ||
+			    *end || parsed > UINT32_MAX) {
+				fprintf(stderr, "ERROR: invalid --limit '%s'\n", val);
+				return 1;
+			}
+			limit = (uint32_t)parsed;
 		} else if (strcmp(a, "-h") == 0 || strcmp(a, "--help") == 0) {
 			usage(stdout);
 			return 0;
@@ -1173,8 +1308,18 @@ int main(int argc, char **argv)
 		fprintf(stderr, "ERROR: --show-ports requires get with a single selector\n");
 		return 1;
 	}
-	if ((eim || ecmp) && strcmp(cmd, "set") != 0) {
-		fprintf(stderr, "ERROR: --eim and --ecmp are only valid with set\n");
+	if (limit > 0 && strcmp(cmd, "ecmp") != 0) {
+		fprintf(stderr, "ERROR: --limit is only valid with ecmp\n");
+		return 1;
+	}
+	if ((eim || ecmp || masquerade || gateway_only || ingress_dev ||
+	     ip || ports || reserve || budget > 0) &&
+	    strcmp(cmd, "set") != 0) {
+		fprintf(stderr, "ERROR: policy options are only valid with set\n");
+		return 1;
+	}
+	if (ingress_dev && !ecmp) {
+		fprintf(stderr, "ERROR: --ingress-dev requires --ecmp\n");
 		return 1;
 	}
 
@@ -1192,11 +1337,13 @@ int main(int argc, char **argv)
 	}
 
 	if (strcmp(cmd, "set") == 0) {
-		uint32_t flags = (eim ? MAPE_POLICY_F_EIM_UDP : 0) |
-				 (ecmp ? MAPE_POLICY_F_ECMP : 0);
+		uint32_t flags = (eim ? PSNAT_POLICY_F_EIM_UDP : 0) |
+				 (ecmp ? PSNAT_POLICY_F_ECMP : 0) |
+				 (masquerade ? PSNAT_POLICY_F_MASQUERADE : 0) |
+				 (gateway_only ? PSNAT_POLICY_F_GATEWAY_ONLY : 0);
 
 		rc = cmd_set(&ctl, fid, json, iface, ifname, ip, ports, reserve,
-			     budget, flags);
+			     ingress_dev, budget, flags);
 	} else if (strcmp(cmd, "del") == 0)
 		rc = cmd_del(&ctl, fid, json, iface, ifname);
 	else if (strcmp(cmd, "get") == 0)
@@ -1204,7 +1351,7 @@ int main(int argc, char **argv)
 	else if (strcmp(cmd, "stats") == 0)
 		rc = cmd_stats(&ctl, fid, json);
 	else if (strcmp(cmd, "ecmp") == 0)
-		rc = cmd_ecmp(&ctl, fid, json);
+		rc = cmd_ecmp(&ctl, fid, json, limit);
 	else {
 		fprintf(stderr, "ERROR: unknown command '%s'\n", cmd);
 		usage(stderr);

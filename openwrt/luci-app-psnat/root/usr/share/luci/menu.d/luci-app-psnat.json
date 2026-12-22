@@ -1,0 +1,14 @@
+{
+	"admin/network/psnat": {
+		"title": "PSNAT",
+		"order": 91,
+		"action": {
+			"type": "view",
+			"path": "psnat/overview"
+		},
+		"depends": {
+			"acl": [ "luci-app-psnat" ],
+			"uci": { "psnat": true }
+		}
+	}
+}

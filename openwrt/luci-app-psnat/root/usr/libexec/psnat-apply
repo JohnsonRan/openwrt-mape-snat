@@ -1,0 +1,4 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Narrow LuCI write wrapper: only permits applying /etc/config/psnat.
+exec /usr/sbin/psnat-sync apply
