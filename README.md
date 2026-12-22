@@ -71,29 +71,36 @@ Passing `--ecmp` to `set` enables passive TCP+UDP ECMP-aware port selection
 timestamps on the SNAT hook, measures TCP `SYN` → `SYN-ACK` RTT on
 `NF_INET_PRE_ROUTING`, and measures UDP first-reply RTT (covering QUIC/HTTP3,
 WireGuard, DTLS, etc.) on a per-policy `NF_NETDEV_INGRESS` hook at priority
-`-1` (ahead of `fw4` flowtable ingress at priority `0`, with `NF_INET_PRE_ROUTING`
-as fallback; both fast-exit on an empty inflight counter so bulk traffic adds no
-hash/lock overhead). High-latency destinations (`RTT >= 50 ms`, excluding
-retransmits) are auto-admitted independently per `(proto, dst_ip, dst_port)`
-into a bounded 2,048-destination table with cold-first eviction protecting
-warmed targets and `< 25 ms` hysteresis de-admission for local destinations
-admitted on a transient spike (Top-32 ports per destination, 30-minute port TTL
-with 5-minute stale-RTT snap, 60-minute destination idle TTL, per-port `α = 1/2`
-and asymmetric explore-baseline EWMA tracking upward RTT shifts faster, 2.5 s
-timeout with decaying 60 s per-fail cooldown). Once warmed (`>= 4` ports),
-destinations keep exploiting remaining good ports even if fewer than 4 remain
-fresh (temporarily increasing explore from 20% to 33% to replenish), rotating
-across up to 4 near-best ports (within 5 ms of the best) to keep fast ports
-refreshed and spread `TIME_WAIT`, and preferring up to 16 clean candidates
-within baseline plus drift slack (`max(6.25%, 5 ms)`), immediately falling back
-to the standard selector if candidates are busy or reserved. When combined with
-`--eim`, existing UDP EIM bindings always take priority to preserve RFC 4787
-endpoint-independent mapping, while brand-new UDP sockets prefer free
-(`port_use == 0`) ECMP candidates and anchor them into EIM. Disabling or
-deleting the last `--ecmp` policy unregisters all ECMP hooks and drains tracked
-targets. `stats` reports `ecmp_hits`, `ecmp_explores`, `ecmp_fallbacks`,
-`ecmp_samples`, `ecmp_timeouts`, and `ecmp_dsts_active`; `mape-snat-ctl ecmp`
-dumps live tracked destinations (`proto`, `baseline` vs `best` RTT).
+`-1` (ahead of `fw4` flowtable ingress at priority `0`, attached to both the
+policy device for plain IPv4 and, for `ARPHRD_TUNNEL6` MAP-E tunnels, the
+underlying uplink device(s) for outer IPv6 `IPPROTO_IPIP` 4-in-6 flowtable
+acceleration; `NF_INET_PRE_ROUTING` remains the fallback for non-zero conntrack
+zones or kernels without `CONFIG_NETFILTER_INGRESS`; ingress hooks fast-exit on
+an empty `udp_inflight_active` counter so bulk traffic adds no hash/lock
+overhead). Note that pre-conntrack ingress timing covers default conntrack zone
+0 and cannot observe hardware-offloaded replies that bypass software ingress.
+High-latency destinations (`RTT >= 50 ms`, excluding retransmits) are
+auto-admitted independently per `(proto, dst_ip, dst_port)` into a bounded
+2,048-destination table with cold-first eviction protecting warmed targets and
+`< 25 ms` hysteresis de-admission for local destinations admitted on a
+transient spike (Top-32 ports per destination, 30-minute port TTL with 5-minute
+stale-RTT snap, 60-minute destination idle TTL, per-port `α = 1/2` and
+asymmetric explore-baseline EWMA tracking upward RTT shifts faster, 2.5 s
+timeout with escalating `fails * 60 s` cooldown that clears only on a real
+reply). Once warmed (`>= 4` healthy ports), destinations keep exploiting
+remaining good ports even if fewer than 4 remain fresh (temporarily raising
+explore from 20% to 33% to replenish), rotating across up to 4 near-best ports
+(within 5 ms of the best) to keep fast ports refreshed and spread `TIME_WAIT`,
+and preferring up to 16 policy-eligible candidates within baseline plus drift
+slack (`max(6.25%, 5 ms)`), immediately falling back to the standard selector
+if candidates are busy or reserved. When combined with `--eim`, existing UDP
+EIM bindings always take priority to preserve RFC 4787 endpoint-independent
+mapping, while brand-new UDP sockets prefer free (`port_use == 0`) ECMP
+candidates and anchor them into EIM. Disabling or deleting the last `--ecmp`
+policy unregisters all ECMP hooks and drains tracked targets. `stats` reports
+`ecmp_hits`, `ecmp_explores`, `ecmp_fallbacks`, `ecmp_samples`,
+`ecmp_timeouts`, and `ecmp_dsts_active`; `mape-snat-ctl ecmp` dumps live
+tracked destinations (`proto`, `baseline` vs `best` RTT).
 
 Without a positive `--budget`, the module tries 64 candidates first, then
 continues up to 1,024 total when the per-policy rate limit permits. A positive

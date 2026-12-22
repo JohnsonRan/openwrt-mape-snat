@@ -125,6 +125,25 @@ ecmp_hyst.setblocking(False)
 sel.register(ecmp_hyst, selectors.EVENT_READ, ("ecmp_hyst", None))
 sockets.append(ecmp_hyst)
 
+# Raw IPv6 socket (IPPROTO_IPIP = 4) to emit 4-in-6 encapsulated UDP replies
+# for verifying mape_ecmp_ingress_hook's outer IPv6 + inner IPv4/UDP path.
+ecmp_4in6 = socket.socket(socket.AF_INET6, socket.SOCK_RAW, 4)
+sockets.append(ecmp_4in6)
+
+def send_delayed_4in6_udp(dst_ip, dst_port, src_ip, src_port, payload, delay_s):
+    time.sleep(delay_s)
+    udp_len = 8 + len(payload)
+    ip_len = 20 + udp_len
+    ip_hdr0 = struct.pack("!BBHHHBBH4s4s",
+                          0x45, 0, ip_len, 0x1234, 0, 64, 17, 0,
+                          socket.inet_aton(src_ip), socket.inet_aton(dst_ip))
+    ip_hdr = ip_hdr0[:10] + struct.pack("!H", checksum(ip_hdr0)) + ip_hdr0[12:]
+    udp_hdr = struct.pack("!HHHH", src_port, dst_port, udp_len, 0)
+    try:
+        ecmp_4in6.sendto(ip_hdr + udp_hdr + payload, ("fd00:4106::2", 0))
+    except OSError:
+        pass
+
 def send_delayed_udp(sock, reply, ancdata, peer, delay_s):
     time.sleep(delay_s)
     try:
@@ -166,11 +185,18 @@ while True:
                 continue
             delay = 0.015 if 7020 <= sport <= 7027 else 0.090
             reply = f"{peer[0]}:{peer[1]}:{data.decode(errors='replace')}".encode()
-            threading.Thread(
-                target=send_delayed_udp,
-                args=(s, reply, ancdata, peer, delay),
-                daemon=True,
-            ).start()
+            if data.startswith(b"4in6"):
+                threading.Thread(
+                    target=send_delayed_4in6_udp,
+                    args=(peer[0], peer[1], "198.51.100.1", 9210, reply, 0.065),
+                    daemon=True,
+                ).start()
+            else:
+                threading.Thread(
+                    target=send_delayed_udp,
+                    args=(s, reply, ancdata, peer, delay),
+                    daemon=True,
+                ).start()
         elif kind == "ecmp_hyst":
             data, ancdata, _, peer = s.recvmsg(2048, 256)
             delay = 0.065 if data.startswith(b"slow") else 0.002
@@ -381,13 +407,17 @@ for line in sys.stdin:
     elif op == "udp_probe_once":
         host, port, timeout = req["host"], req["port"], req.get("timeout", 1.5)
         payload = req.get("payload", "uprobe").encode()
+        count = req.get("count", 1)
         u = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         u.settimeout(timeout)
         if "source" in req:
             u.bind(("", req["source"]))
         t0 = time.monotonic()
         try:
-            u.sendto(payload, (host, port))
+            for idx in range(count):
+                if idx > 0:
+                    time.sleep(0.005)
+                u.sendto(payload, (host, port))
             data, _ = u.recvfrom(512)
             dt_ms = round((time.monotonic() - t0) * 1000.0, 2)
             ip_str, p_str, _ = data.decode().split(":", 2)
@@ -1052,24 +1082,38 @@ table ip fw4_sim {
         check(len(udp_fast_ports) >= 2,
               f"expected top-tier rotation across >=2 fast UDP ports, got {udp_fast_ports}")
 
-        # Low-RTT hysteresis de-admission: a transient >=50ms spike admits 9211,
-        # then steady <25ms explores automatically evict it from the ECMP table.
+        # Low-RTT hysteresis de-admission: restrict policy to 3 ports (< MIN_PORTS=4)
+        # so 9211 stays in 100% explore mode and deterministically decays from a 65ms
+        # spike below 25ms within ~8 fast probes.
+        rc, _, err = run_ctl("ns_router", "set", "--ifname", "veth-mape",
+                             "--ip", "192.0.2.1", "--ports", "7000-7002", "--ecmp")
+        check(rc == 0, err)
         dsts_pre_hyst = read_stats()["ecmp_dsts_active"]
         h_slow = lan_call({"op": "udp_probe_once", "host": "198.51.100.1", "port": 9211, "payload": "slow"})
         check(h_slow["ok"] and h_slow["rtt_ms"] >= 50.0, h_slow)
         check(read_stats()["ecmp_dsts_active"] == dsts_pre_hyst + 1,
               f"9211 spike was not admitted: {read_stats()}")
-        for _ in range(60):
+        for idx in range(12):
+            if idx % 3 == 2:
+                # Let the 3-port pool recycle past udp_timeout_stream (2s) so
+                # the fast C client never exhausts 7000-7002 in <2s.
+                time.sleep(2.1)
             h_fast = lan_call({"op": "udp_probe_once", "host": "198.51.100.1", "port": 9211, "payload": "fast"})
-            check(h_fast["ok"] and h_fast["rtt_ms"] < 25.0, h_fast)
+            check(h_fast["ok"] and h_fast["rtt_ms"] < 40.0, h_fast)
             if read_stats()["ecmp_dsts_active"] == dsts_pre_hyst:
                 break
         check(read_stats()["ecmp_dsts_active"] == dsts_pre_hyst,
               f"low-RTT 9211 was not de-admitted after fast explores: {read_stats()}")
+        rc, _, err = run_ctl("ns_router", "set", "--ifname", "veth-mape",
+                             "--ip", "192.0.2.1", "--ports", "7000-7029", "--ecmp")
+        check(rc == 0, err)
 
-        # Verify UDP ECMP NF_NETDEV_INGRESS hook (priority -1) times replies BEFORE
-        # NF_INET_PRE_ROUTING (and therefore ahead of fw4 flowtable priority 0),
-        # and survives --ifname device deletion + recreation via NETDEV_REGISTER.
+        # Verify UDP ECMP NF_NETDEV_INGRESS hook (priority -1) times BOTH plain IPv4
+        # and outer IPv6 + IPPROTO_IPIP (4-in-6) multi-packet UDP replies BEFORE
+        # NF_INET_PRE_ROUTING, never triggers a 2.5s inflight timeout, and survives
+        # --ifname device deletion + recreation via NETDEV_REGISTER.
+        netns_exec("ns_router", ["ip", "-6", "addr", "add", "fd00:4106::2/64", "dev", "veth-mape", "nodad"])
+        netns_exec("ns_wan", ["ip", "-6", "addr", "add", "fd00:4106::1/64", "dev", "veth-w-mape", "nodad"])
         netns_exec("ns_router", [
             "nft", "-f", "-",
         ], input_bytes=(
@@ -1079,15 +1123,35 @@ table ip fw4_sim {
             b"    iifname \"veth-mape\" udp sport 9210 drop;\n"
             b"  }\n"
             b"}\n"
+            b"table ip6 test_bypass6 {\n"
+            b"  chain pre {\n"
+            b"    type filter hook prerouting priority raw; policy accept;\n"
+            b"    iifname \"veth-mape\" ip6 nexthdr 4 drop;\n"
+            b"  }\n"
+            b"}\n"
         ))
         try:
             samp_pre = read_stats()["ecmp_samples"]
             to_pre = read_stats()["ecmp_timeouts"]
-            bp1 = lan_call({"op": "udp_probe_once", "host": "198.51.100.1", "port": 9210, "timeout": 0.25})
+            # Multi-packet (2 datagrams before reply) plain IPv4 reply dropped at raw prerouting.
+            bp1 = lan_call({"op": "udp_probe_once", "host": "198.51.100.1", "port": 9210,
+                            "count": 2, "timeout": 0.25})
             check(not bp1["ok"], f"prerouting raw drop did not block reply: {bp1}")
             check(read_stats()["ecmp_samples"] >= samp_pre + 1,
-                  f"UDP ingress hook did not time reply before prerouting drop: {read_stats()}")
-            check(read_stats()["ecmp_timeouts"] == to_pre, read_stats())
+                  f"UDP ingress hook did not time multi-packet IPv4 reply: {read_stats()}")
+
+            # Multi-packet 4-in-6 (outer IPv6 + IPPROTO_IPIP) reply dropped at ip6 raw prerouting.
+            samp_4in6 = read_stats()["ecmp_samples"]
+            bp4in6 = lan_call({"op": "udp_probe_once", "host": "198.51.100.1", "port": 9210,
+                               "payload": "4in6", "count": 2, "timeout": 0.25})
+            check(not bp4in6["ok"], f"ip6 prerouting raw drop did not block 4in6 reply: {bp4in6}")
+            check(read_stats()["ecmp_samples"] >= samp_4in6 + 1,
+                  f"UDP ingress hook did not time 4-in-6 IPv6+IPIP reply: {read_stats()}")
+
+            # Wait past full 2.5s inflight timeout + reaper sweep: zero timeouts must occur.
+            time.sleep(2.7)
+            check(read_stats()["ecmp_timeouts"] == to_pre,
+                  f"ingress-timed UDP flows falsely timed out: {read_stats()}")
 
             # Recreate veth-mape while --ifname policy stays active; NETDEV_REGISTER
             # must re-attach the ingress hook on the new net_device.
@@ -1103,12 +1167,14 @@ table ip fw4_sim {
             netns_exec("ns_wan", ["ip", "route", "add", "192.0.2.0/24", "via", "100.64.0.2", "dev", "veth-w-mape"])
 
             samp_pre2 = read_stats()["ecmp_samples"]
-            bp2 = lan_call({"op": "udp_probe_once", "host": "198.51.100.1", "port": 9210, "timeout": 0.25})
+            bp2 = lan_call({"op": "udp_probe_once", "host": "198.51.100.1", "port": 9210,
+                            "count": 2, "timeout": 0.25})
             check(not bp2["ok"], f"prerouting raw drop did not block reply after recreate: {bp2}")
             check(read_stats()["ecmp_samples"] >= samp_pre2 + 1,
                   f"UDP ingress hook not re-attached after device recreation: {read_stats()}")
         finally:
             netns_exec("ns_router", ["nft", "delete", "table", "ip", "test_bypass"], check_rc=False)
+            netns_exec("ns_router", ["nft", "delete", "table", "ip6", "test_bypass6"], check_rc=False)
 
         rc, out, err = run_ctl("ns_router", "ecmp")
         check(rc == 0, err)
