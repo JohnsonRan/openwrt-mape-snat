@@ -14,7 +14,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include "mape_snat_uapi.h"
+#include "psnat_uapi.h"
 #include "selector.h"
 
 enum {
@@ -489,7 +489,7 @@ static uint16_t eim_publish(struct eim_table *eim, const struct eim_key *key,
 			eim_slot_add_anchor(slot, ct, now, to_put, &n_put);
 			*anchored = true;
 		} else if (force_update &&
-			   (!allowed_bits || !mape_port_test(allowed_bits, slot->public_port))) {
+			   (!allowed_bits || !psnat_port_test(allowed_bits, slot->public_port))) {
 			eim_slot_clear_locked(eim, slot, to_put, &n_put);
 			slot->key = *key;
 			slot->public_port = port;
@@ -498,7 +498,7 @@ static uint16_t eim_publish(struct eim_table *eim, const struct eim_key *key,
 			atomic_fetch_add(&eim->active, 1);
 			eim_slot_add_anchor(slot, ct, now, to_put, &n_put);
 			*anchored = true;
-		} else if (allowed_bits && mape_port_test(allowed_bits, slot->public_port)) {
+		} else if (allowed_bits && psnat_port_test(allowed_bits, slot->public_port)) {
 			slot->last_used = now;
 			result = slot->public_port;
 		}
@@ -637,14 +637,14 @@ static uint16_t simulate_flow(struct claim_table *claims, struct eim_table *eim,
 	};
 	unsigned short port = 0;
 	uint16_t cached = 0;
-	enum mape_result rc = MAPE_BUDGET;
+	enum psnat_result rc = PSNAT_BUDGET;
 	bool hit = false, conflict = false, force_update = false, anchored = false;
 
 	if (eim_lookup(eim, &ek, now, &cached)) {
-		if (mape_port_test(port_bits, cached)) {
+		if (psnat_port_test(port_bits, cached)) {
 			if (!try_claim(cached, &ctx)) {
 				port = cached;
-				rc = MAPE_FOUND;
+				rc = PSNAT_FOUND;
 				hit = true;
 			} else {
 				ctx.skip_port1 = cached;
@@ -655,23 +655,23 @@ static uint16_t simulate_flow(struct claim_table *claims, struct eim_table *eim,
 		}
 	}
 
-	if (rc != MAPE_FOUND) {
+	if (rc != PSNAT_FOUND) {
 		unsigned int start = atomic_fetch_add(ticket, 1) % count;
 
 		ctx.eim_filter = EIM_FREE_ONLY;
 		ctx.eim_skipped = 0;
-		rc = mape_select_order(ports, order, count, start, count, try_claim, &ctx, &port);
-		if (rc != MAPE_FOUND && ctx.eim_skipped) {
+		rc = psnat_select_order(ports, order, count, start, count, try_claim, &ctx, &port);
+		if (rc != PSNAT_FOUND && ctx.eim_skipped) {
 			if (ctx.probes_used >= ctx.probe_limit) {
 				ctx.budget_capped = true;
 			} else {
 				ctx.eim_filter = EIM_USED_ONLY;
-				rc = mape_select_order(ports, order, count, start, count, try_claim, &ctx, &port);
+				rc = psnat_select_order(ports, order, count, start, count, try_claim, &ctx, &port);
 			}
 		}
 		ctx.eim_filter = EIM_ANY;
 	}
-	assert(rc == MAPE_FOUND);
+	assert(rc == PSNAT_FOUND);
 	assert(ctx.probes_used <= count);
 
 	if (!hit && !conflict) {
@@ -711,16 +711,16 @@ static void test_pass1_pass2_migration_and_conflict(void)
 	struct eim_table eim;
 	struct tuple_db db = { .lock = PTHREAD_MUTEX_INITIALIZER };
 	unsigned short ports[2] = { 5000, 5002 }, order[2];
-	uint8_t bits[MAPE_SNAT_BITMAP_BYTES] = { 0 };
+	uint8_t bits[PSNAT_BITMAP_BYTES] = { 0 };
 	atomic_uint ticket = 0;
 	struct mock_ct *c1, *c2, *c3, *c4, *c5, *c6;
 	bool hit;
 
 	claim_table_init(&claims, 1);
 	eim_table_init(&eim, 2);
-	assert(mape_build_hybrid_order(order, 2, 16) == 2);
-	mape_port_set(bits, 5000);
-	mape_port_set(bits, 5002);
+	assert(psnat_build_hybrid_order(order, 2, 16) == 2);
+	psnat_port_set(bits, 5000);
+	psnat_port_set(bits, 5002);
 
 	/* Pass 1 gives client 1 and client 2 distinct EIM ports. */
 	uint16_t p1 = simulate_flow(&claims, &eim, &db, ports, order, 2, bits, &ticket, 0x0a000002u, 30001, 0, 10, &c1, &hit);
@@ -750,7 +750,7 @@ static void test_pass1_pass2_migration_and_conflict(void)
 	 * It must keep its claim without replacing or anchoring the winner.
 	 */
 	memset(bits, 0, sizeof(bits));
-	mape_port_set(bits, p2);
+	psnat_port_set(bits, p2);
 	assert(eim_publish(&eim, &k1, p2, c3, 13, false, bits, &dummy_anc) == p2);
 	assert(!dummy_anc && eim_lookup(&eim, &k1, 13, &chk) && chk == p1);
 
@@ -950,7 +950,7 @@ static void test_concurrent_eim_storm(void)
 	struct eim_table eim;
 	struct tuple_db db = { .lock = PTHREAD_MUTEX_INITIALIZER };
 	unsigned short ports[128], order[128];
-	uint8_t bits[MAPE_SNAT_BITMAP_BYTES] = { 0 };
+	uint8_t bits[PSNAT_BITMAP_BYTES] = { 0 };
 	struct storm_arg args[WORKERS] = { 0 };
 	pthread_t threads[WORKERS];
 	pthread_barrier_t barrier;
@@ -958,10 +958,10 @@ static void test_concurrent_eim_storm(void)
 
 	claim_table_init(&claims, 0x1111u);
 	eim_table_init(&eim, 0x2222u);
-	assert(mape_build_hybrid_order(order, 128, 16) == 128);
+	assert(psnat_build_hybrid_order(order, 128, 16) == 128);
 	for (unsigned int i = 0; i < 128; i++) {
 		ports[i] = (unsigned short)(21000 + i);
-		mape_port_set(bits, ports[i]);
+		psnat_port_set(bits, ports[i]);
 	}
 
 	assert(pthread_barrier_init(&barrier, NULL, WORKERS) == 0);
@@ -1032,7 +1032,7 @@ static void test_concurrent_same_key_race(void)
 	struct eim_table eim;
 	struct tuple_db db = { .lock = PTHREAD_MUTEX_INITIALIZER };
 	unsigned short ports[64], order[64];
-	uint8_t bits[MAPE_SNAT_BITMAP_BYTES] = { 0 };
+	uint8_t bits[PSNAT_BITMAP_BYTES] = { 0 };
 	struct race_same_key_arg args[2] = { 0 };
 	pthread_t threads[2];
 	pthread_barrier_t barrier;
@@ -1040,10 +1040,10 @@ static void test_concurrent_same_key_race(void)
 
 	claim_table_init(&claims, 0x3333u);
 	eim_table_init(&eim, 0x4444u);
-	assert(mape_build_hybrid_order(order, 64, 16) == 64);
+	assert(psnat_build_hybrid_order(order, 64, 16) == 64);
 	for (unsigned int i = 0; i < 64; i++) {
 		ports[i] = (unsigned short)(22000 + i);
-		mape_port_set(bits, ports[i]);
+		psnat_port_set(bits, ports[i]);
 	}
 
 	assert(pthread_barrier_init(&barrier, NULL, 2) == 0);
@@ -1083,16 +1083,16 @@ static void test_eim_budget_cap(void)
 	struct eim_table eim;
 	struct tuple_db db = { .lock = PTHREAD_MUTEX_INITIALIZER };
 	unsigned short ports[65], order[65], port = 0;
-	uint8_t bits[MAPE_SNAT_BITMAP_BYTES] = { 0 };
+	uint8_t bits[PSNAT_BITMAP_BYTES] = { 0 };
 	struct mock_ct *ct = ct_alloc();
-	enum mape_result rc;
+	enum psnat_result rc;
 
 	claim_table_init(&claims, 0x5555u);
 	eim_table_init(&eim, 0x6666u);
-	assert(mape_build_hybrid_order(order, 65, 16) == 65);
+	assert(psnat_build_hybrid_order(order, 65, 16) == 65);
 	for (unsigned int i = 0; i < 65; i++) {
 		ports[i] = (unsigned short)(23000 + i);
-		mape_port_set(bits, ports[i]);
+		psnat_port_set(bits, ports[i]);
 		db.taken[0][ports[i]] = true;
 		if (i < 30)
 			atomic_store(&eim.port_use[ports[i]], 1);
@@ -1110,15 +1110,15 @@ static void test_eim_budget_cap(void)
 		.eim_filter = EIM_FREE_ONLY,
 		.probe_limit = 64,
 	};
-	rc = mape_select_order(ports, order, 65, 0, 64, try_claim, &ctx, &port);
-	assert(rc == MAPE_BUDGET && ctx.eim_skipped > 0);
+	rc = psnat_select_order(ports, order, 65, 0, 64, try_claim, &ctx, &port);
+	assert(rc == PSNAT_BUDGET && ctx.eim_skipped > 0);
 	ctx.eim_filter = EIM_USED_ONLY;
-	rc = mape_select_order(ports, order, 65, 0, 64, try_claim, &ctx, &port);
-	assert(rc == MAPE_BUDGET && ctx.probes_used == 64);
+	rc = psnat_select_order(ports, order, 65, 0, 64, try_claim, &ctx, &port);
+	assert(rc == PSNAT_BUDGET && ctx.probes_used == 64);
 
 	/* Cached conflict consumes 1 probe from budget 1; remaining ports are not tried. */
 	unsigned short order2[2];
-	assert(mape_build_hybrid_order(order2, 2, 16) == 2);
+	assert(psnat_build_hybrid_order(order2, 2, 16) == 2);
 	db.taken[0][ports[1]] = false;
 	memset(&ctx, 0, sizeof(ctx));
 	ctx.claims = &claims;
@@ -1130,12 +1130,12 @@ static void test_eim_budget_cap(void)
 	assert(try_claim(ports[0], &ctx) == 1);
 	ctx.skip_port1 = ports[0];
 	ctx.eim_filter = EIM_FREE_ONLY;
-	rc = mape_select_order(ports, order2, 2, 0, 1, try_claim, &ctx, &port);
-	if (rc != MAPE_FOUND && ctx.eim_skipped && ctx.probes_used >= ctx.probe_limit)
+	rc = psnat_select_order(ports, order2, 2, 0, 1, try_claim, &ctx, &port);
+	if (rc != PSNAT_FOUND && ctx.eim_skipped && ctx.probes_used >= ctx.probe_limit)
 		ctx.budget_capped = true;
-	if (rc != MAPE_FOUND && ctx.budget_capped)
-		rc = MAPE_BUDGET;
-	assert(rc == MAPE_BUDGET && ctx.probes_used == 1);
+	if (rc != PSNAT_FOUND && ctx.budget_capped)
+		rc = PSNAT_BUDGET;
+	assert(rc == PSNAT_BUDGET && ctx.probes_used == 1);
 
 	/* With budget 2 on a 2-port pool, skip_port1 lets the 2nd probe find ports[1]. */
 	memset(&ctx, 0, sizeof(ctx));
@@ -1148,12 +1148,12 @@ static void test_eim_budget_cap(void)
 	assert(try_claim(ports[0], &ctx) == 1);
 	ctx.skip_port1 = ports[0];
 	ctx.eim_filter = EIM_FREE_ONLY;
-	rc = mape_select_order(ports, order2, 2, 0, 2, try_claim, &ctx, &port);
-	if (rc != MAPE_FOUND && ctx.eim_skipped) {
+	rc = psnat_select_order(ports, order2, 2, 0, 2, try_claim, &ctx, &port);
+	if (rc != PSNAT_FOUND && ctx.eim_skipped) {
 		ctx.eim_filter = EIM_USED_ONLY;
-		rc = mape_select_order(ports, order2, 2, 0, 2, try_claim, &ctx, &port);
+		rc = psnat_select_order(ports, order2, 2, 0, 2, try_claim, &ctx, &port);
 	}
-	assert(rc == MAPE_FOUND && port == ports[1] && ctx.probes_used == 2);
+	assert(rc == PSNAT_FOUND && port == ports[1] && ctx.probes_used == 2);
 
 	for (unsigned int i = 0; i < 30; i++)
 		atomic_store(&eim.port_use[ports[i]], 0);

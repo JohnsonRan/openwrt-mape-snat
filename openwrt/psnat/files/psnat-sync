@@ -1,0 +1,443 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Synchronize /etc/config/psnat policies with kmod-psnat without interfering
+# with externally managed policies (such as luci-app-jp-ipoe's map-* devices).
+
+. /lib/functions.sh
+. /lib/functions/network.sh
+
+STATE_DIR="/var/run"
+STATE_FILE="$STATE_DIR/psnat.managed"
+ACTIVE_FILE="$STATE_DIR/psnat.active"
+LOCK_FILE="$STATE_DIR/psnat.lock"
+
+log_msg() {
+	logger -t psnat "$*" 2>/dev/null || true
+}
+
+log_err() {
+	logger -t psnat -p daemon.err "$*" 2>/dev/null || true
+	printf 'ERROR: %s\n' "$*" >&2
+}
+
+is_in_list() {
+	local needle="$1" file="$2"
+	[ -f "$file" ] && grep -Fxq "$needle" "$file" 2>/dev/null
+}
+
+append_line() {
+	local val="$1" file="$2"
+	printf '%s\n' "$val" >> "$file" || {
+		log_err "failed writing state file $file"
+		return 1
+	}
+	return 0
+}
+
+dev_is_map_namespace() {
+	case "$1" in
+		map-*) return 0 ;;
+		*) return 1 ;;
+	esac
+}
+
+# Inspect live policies: 0 found (ifname or ifindex), 1 absent, 2 error.
+live_policy_state() {
+	local dev="$1" policies rc
+	policies="$(psnat-ctl --json get 2>/dev/null)"
+	rc=$?
+	[ "$rc" -eq 2 ] && return 1
+	[ "$rc" -eq 0 ] || return 2
+	if printf '%s\n' "$policies" | grep -Fq "\"ifname\":\"$dev\""; then
+		return 0
+	fi
+	if printf '%s\n' "$policies" | grep -Fq "\"iface\":\"$dev\""; then
+		return 0
+	fi
+	return 1
+}
+
+# Check for a shadowing external ifindex policy on the same device:
+# 0 conflict, 1 none, 2 error.
+live_ifindex_conflict() {
+	local dev="$1" policies rc
+	policies="$(psnat-ctl --json get 2>/dev/null)"
+	rc=$?
+	[ "$rc" -eq 2 ] && return 1
+	[ "$rc" -eq 0 ] || return 2
+	printf '%s\n' "$policies" | grep -Fq "\"iface\":\"$dev\""
+}
+
+# Check whether our ifname policy is still present: 0 present, 1 absent, 2 error.
+live_ifname_present() {
+	local dev="$1" policies rc
+	policies="$(psnat-ctl --json get 2>/dev/null)"
+	rc=$?
+	[ "$rc" -eq 2 ] && return 1
+	[ "$rc" -eq 0 ] || return 2
+	printf '%s\n' "$policies" | grep -Fq "\"ifname\":\"$dev\""
+}
+
+remove_managed_dev() {
+	local dev="$1" rc
+	live_ifname_present "$dev"
+	rc=$?
+	case "$rc" in
+		1) return 0 ;;
+		2)
+			log_err "cannot verify kernel policy state for $dev"
+			return 1
+			;;
+	esac
+	if psnat-ctl del --ifname "$dev" >/dev/null 2>&1; then
+		return 0
+	fi
+	live_ifname_present "$dev"
+	[ $? -eq 1 ] && return 0
+	log_err "failed to remove kernel policy for $dev"
+	return 1
+}
+
+resolve_policy_dev() {
+	local iface="$1" raw_dev="$2"
+	local dev="" proto=""
+
+	if [ -n "$raw_dev" ]; then
+		printf '%s' "$raw_dev"
+		return 0
+	fi
+	[ -n "$iface" ] || return 1
+
+	network_flush_cache
+	if network_get_device dev "$iface" && [ -n "$dev" ]; then
+		printf '%s' "$dev"
+		return 0
+	fi
+
+	proto="$(uci -q get "network.$iface.proto")"
+	case "$proto" in
+		pppoe)
+			dev="$(uci -q get "network.$iface.pppname")"
+			[ -n "$dev" ] || dev="pppoe-$iface"
+			printf '%s' "$dev"
+			return 0
+			;;
+		*)
+			dev="$(uci -q get "network.$iface.device")"
+			[ -n "$dev" ] || dev="$(uci -q get "network.$iface.ifname")"
+			if [ -n "$dev" ]; then
+				printf '%s' "$dev"
+				return 0
+			fi
+			;;
+	esac
+	return 1
+}
+
+resolve_ingress_dev() {
+	local iface="$1" explicit="$2" dev="$3"
+	local proto="" lower=""
+
+	if [ -n "$explicit" ]; then
+		printf '%s' "$explicit"
+		return 0
+	fi
+	[ -n "$iface" ] || return 0
+
+	proto="$(uci -q get "network.$iface.proto")"
+	if [ "$proto" = "pppoe" ]; then
+		lower="$(uci -q get "network.$iface.device")"
+		[ -n "$lower" ] || lower="$(uci -q get "network.$iface.ifname")"
+		if [ -n "$lower" ] && [ "$lower" != "$dev" ]; then
+			printf '%s' "$lower"
+		fi
+	fi
+}
+
+apply_one_policy() {
+	local sec="$1"
+	local enabled interface device masquerade public_ip ports reserve budget
+	local eim_udp ecmp gateway_only ingress_dev
+	local dev resolved_ingress rc err_out
+
+	config_get_bool enabled "$sec" enabled 1
+	[ "$enabled" = 1 ] || return 0
+
+	config_get interface "$sec" interface ""
+	config_get device "$sec" device ""
+	config_get_bool masquerade "$sec" masquerade 1
+	config_get public_ip "$sec" public_ip ""
+	config_get ports "$sec" ports ""
+	config_get reserve "$sec" reserve ""
+	config_get budget "$sec" budget ""
+	config_get_bool eim_udp "$sec" eim_udp 0
+	config_get_bool ecmp "$sec" ecmp 1
+	config_get_bool gateway_only "$sec" gateway_only 0
+	config_get ingress_dev "$sec" ingress_dev ""
+
+	dev="$(resolve_policy_dev "$interface" "$device")" || {
+		log_err "policy '$sec': unable to resolve network device (interface='$interface' device='$device')"
+		APPLY_ERRORS=$((APPLY_ERRORS + 1))
+		return 0
+	}
+
+	if dev_is_map_namespace "$dev"; then
+		log_err "policy '$sec': refusing MAP-E device '$dev' (managed by luci-app-jp-ipoe)"
+		APPLY_ERRORS=$((APPLY_ERRORS + 1))
+		return 0
+	fi
+
+	if is_in_list "$dev" "$TMP_DESIRED"; then
+		log_err "policy '$sec': duplicate policy for device '$dev'"
+		APPLY_ERRORS=$((APPLY_ERRORS + 1))
+		return 0
+	fi
+
+	append_line "$dev" "$TMP_DESIRED" || {
+		APPLY_ERRORS=$((APPLY_ERRORS + 1))
+		return 0
+	}
+
+	# Always reject a shadowing external ifindex policy on this device.
+	live_ifindex_conflict "$dev"
+	rc=$?
+	if [ "$rc" -eq 0 ]; then
+		log_err "policy '$sec': device '$dev' has a conflicting external ifindex kernel policy"
+		APPLY_ERRORS=$((APPLY_ERRORS + 1))
+		return 0
+	elif [ "$rc" -eq 2 ]; then
+		log_err "policy '$sec': failed to inspect existing kernel policies for '$dev'"
+		APPLY_ERRORS=$((APPLY_ERRORS + 1))
+		return 0
+	fi
+
+	# Refuse to overwrite an existing ifname policy that psnat-sync does not own.
+	if ! is_in_list "$dev" "$STATE_FILE"; then
+		live_policy_state "$dev"
+		rc=$?
+		if [ "$rc" -eq 0 ]; then
+			log_err "policy '$sec': device '$dev' already has an externally managed kernel policy"
+			APPLY_ERRORS=$((APPLY_ERRORS + 1))
+			return 0
+		elif [ "$rc" -eq 2 ]; then
+			log_err "policy '$sec': failed to inspect existing kernel policies for '$dev'"
+			APPLY_ERRORS=$((APPLY_ERRORS + 1))
+			return 0
+		fi
+	fi
+
+	set -- set --ifname "$dev"
+	if [ "$masquerade" = 1 ]; then
+		set -- "$@" --masquerade
+	else
+		if [ -z "$public_ip" ] || [ -z "$ports" ]; then
+			log_err "policy '$sec': static mode requires both public_ip and ports"
+			APPLY_ERRORS=$((APPLY_ERRORS + 1))
+			return 0
+		fi
+		set -- "$@" --ip "$public_ip"
+	fi
+	[ -n "$ports" ] && set -- "$@" --ports "$ports"
+	[ -n "$reserve" ] && set -- "$@" --reserve "$reserve"
+	[ -n "$budget" ] && [ "$budget" != "0" ] && set -- "$@" --budget "$budget"
+	[ "$eim_udp" = 1 ] && set -- "$@" --eim
+	[ "$ecmp" = 1 ] && set -- "$@" --ecmp
+	[ "$gateway_only" = 1 ] && set -- "$@" --gateway-only
+
+	if [ "$ecmp" = 1 ]; then
+		resolved_ingress="$(resolve_ingress_dev "$interface" "$ingress_dev" "$dev")"
+		[ -n "$resolved_ingress" ] && set -- "$@" --ingress-dev "$resolved_ingress"
+	fi
+
+	if err_out="$(psnat-ctl "$@" 2>&1 >/dev/null)"; then
+		append_line "$dev" "$TMP_NEXT" || {
+			STATE_WRITE_FAILED=1
+			APPLY_ERRORS=$((APPLY_ERRORS + 1))
+		}
+		log_msg "applied policy '$sec' on $dev"
+	else
+		log_err "policy '$sec': psnat-ctl failed for $dev${err_out:+ ($err_out)}"
+		APPLY_ERRORS=$((APPLY_ERRORS + 1))
+	fi
+}
+
+commit_state_file() {
+	local src="$1" sorted="$STATE_DIR/psnat.managed.new.$$"
+	if [ -s "$src" ]; then
+		sort -u "$src" > "$sorted" && mv -f "$sorted" "$STATE_FILE" || {
+			rm -f "$sorted"
+			log_err "failed to update $STATE_FILE"
+			return 1
+		}
+	else
+		rm -f "$STATE_FILE" || {
+			log_err "failed to clear $STATE_FILE"
+			return 1
+		}
+	fi
+	return 0
+}
+
+do_apply() {
+	local global_enabled=1 old_dev
+
+	command -v psnat-ctl >/dev/null 2>&1 || {
+		log_err "psnat-ctl not found"
+		return 1
+	}
+	if ! psnat-ctl stats >/dev/null 2>&1; then
+		log_err "kmod-psnat is not loaded"
+		return 1
+	fi
+
+	mkdir -p "$STATE_DIR" || {
+		log_err "cannot create $STATE_DIR"
+		return 1
+	}
+	TMP_DESIRED="$STATE_DIR/psnat.desired.$$"
+	TMP_NEXT="$STATE_DIR/psnat.next.$$"
+	: > "$TMP_DESIRED" && : > "$TMP_NEXT" || {
+		rm -f "$TMP_DESIRED" "$TMP_NEXT"
+		log_err "cannot initialize temporary state files"
+		return 1
+	}
+	APPLY_ERRORS=0
+	STATE_WRITE_FAILED=0
+
+	if ! config_load psnat; then
+		rm -f "$TMP_DESIRED" "$TMP_NEXT"
+		log_err "failed to load /etc/config/psnat"
+		return 1
+	fi
+	config_get_bool global_enabled globals enabled 1
+	if [ "$global_enabled" = 1 ]; then
+		config_foreach apply_one_policy policy
+	fi
+
+	# If any policy failed resolution, validation, or installation, preserve all
+	# previously managed policies instead of destructively deleting them.
+	if [ -f "$STATE_FILE" ]; then
+		while IFS= read -r old_dev; do
+			[ -n "$old_dev" ] || continue
+			if [ "$APPLY_ERRORS" -gt 0 ] || is_in_list "$old_dev" "$TMP_DESIRED"; then
+				append_line "$old_dev" "$TMP_NEXT" || {
+					STATE_WRITE_FAILED=1
+					APPLY_ERRORS=$((APPLY_ERRORS + 1))
+				}
+				continue
+			fi
+			if ! remove_managed_dev "$old_dev"; then
+				append_line "$old_dev" "$TMP_NEXT" || STATE_WRITE_FAILED=1
+				APPLY_ERRORS=$((APPLY_ERRORS + 1))
+			fi
+		done < "$STATE_FILE"
+	fi
+
+	if [ "$STATE_WRITE_FAILED" -ne 0 ]; then
+		log_err "preserving existing $STATE_FILE after temporary state write failure"
+		APPLY_ERRORS=$((APPLY_ERRORS + 1))
+	elif ! commit_state_file "$TMP_NEXT"; then
+		APPLY_ERRORS=$((APPLY_ERRORS + 1))
+	fi
+	rm -f "$TMP_DESIRED" "$TMP_NEXT"
+
+	if [ "$global_enabled" = 1 ]; then
+		: > "$ACTIVE_FILE" || APPLY_ERRORS=$((APPLY_ERRORS + 1))
+	else
+		rm -f "$ACTIVE_FILE"
+	fi
+	[ "$APPLY_ERRORS" -eq 0 ]
+}
+
+do_stop() {
+	local old_dev stop_errors=0
+	TMP_NEXT="$STATE_DIR/psnat.stop.$$"
+	STATE_WRITE_FAILED=0
+
+	rm -f "$ACTIVE_FILE"
+	[ -f "$STATE_FILE" ] || return 0
+	: > "$TMP_NEXT" || {
+		log_err "cannot create temporary state file"
+		return 1
+	}
+
+	while IFS= read -r old_dev; do
+		[ -n "$old_dev" ] || continue
+		if ! remove_managed_dev "$old_dev"; then
+			append_line "$old_dev" "$TMP_NEXT" || STATE_WRITE_FAILED=1
+			stop_errors=$((stop_errors + 1))
+		fi
+	done < "$STATE_FILE"
+
+	if [ "$STATE_WRITE_FAILED" -ne 0 ]; then
+		log_err "preserving existing $STATE_FILE after temporary state write failure"
+		stop_errors=$((stop_errors + 1))
+	elif ! commit_state_file "$TMP_NEXT"; then
+		stop_errors=$((stop_errors + 1))
+	fi
+	rm -f "$TMP_NEXT"
+	[ "$stop_errors" -eq 0 ]
+}
+
+do_iface() {
+	[ -f "$ACTIVE_FILE" ] || return 0
+	iface_is_configured "$1" || return 0
+	do_apply
+}
+
+iface_is_configured() {
+	local target="$1"
+	MATCHED_IFACE=0
+	_check_iface() {
+		local sec="$1" en iface
+		config_get_bool en "$sec" enabled 1
+		[ "$en" = 1 ] || return 0
+		config_get iface "$sec" interface ""
+		[ "$iface" = "$target" ] && MATCHED_IFACE=1
+	}
+	config_load psnat || return 1
+	config_foreach _check_iface policy
+	[ "$MATCHED_IFACE" = 1 ]
+}
+
+# Kernel-backed mutual exclusion using BusyBox-compatible `flock -n` (no `-w`).
+run_locked() {
+	local waited=0
+	command -v flock >/dev/null 2>&1 || {
+		log_err "flock not found"
+		return 1
+	}
+	mkdir -p "$STATE_DIR" || {
+		log_err "cannot create $STATE_DIR"
+		return 1
+	}
+	(
+		while ! flock -n 9; do
+			waited=$((waited + 1))
+			if [ "$waited" -ge 15 ]; then
+				log_err "timed out waiting for lock ($LOCK_FILE)"
+				exit 1
+			fi
+			sleep 1
+		done
+		"$@"
+	) 9>"$LOCK_FILE"
+}
+
+case "${1:-}" in
+	apply|start|reload)
+		run_locked do_apply
+		;;
+	stop)
+		run_locked do_stop
+		;;
+	iface)
+		[ -n "${2:-}" ] || exit 0
+		[ -f "$ACTIVE_FILE" ] || exit 0
+		run_locked do_iface "$2"
+		;;
+	*)
+		printf 'Usage: %s {apply|stop|iface <name>}\n' "$0" >&2
+		exit 1
+		;;
+esac

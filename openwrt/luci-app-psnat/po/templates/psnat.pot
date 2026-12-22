@@ -1,0 +1,254 @@
+msgid ""
+msgstr "Content-Type: text/plain; charset=UTF-8\n"
+
+msgid "PSNAT"
+msgstr ""
+
+msgid "Policy & ECMP-aware IPv4 source NAT for PPPoE, DHCP, static WAN, and single-arm bypass routers."
+msgstr ""
+
+msgid "General Settings"
+msgstr ""
+
+msgid "Enable PSNAT Service"
+msgstr ""
+
+msgid "Apply policies defined below on startup, reload, and interface hotplug events. Does not affect policies managed externally (such as JP IPoE MAP-E)."
+msgstr ""
+
+msgid "SNAT Policies"
+msgstr ""
+
+msgid "Each policy attaches to an egress interface (WAN or bypass-router LAN). Enable Gateway-Only mode on single-arm bypass routers to avoid affecting local LAN traffic."
+msgstr ""
+
+msgid "General"
+msgstr ""
+
+msgid "Advanced"
+msgstr ""
+
+msgid "Enabled"
+msgstr ""
+
+msgid "Network Interface"
+msgstr ""
+
+msgid "Logical OpenWrt interface (for example wan or lan). Leave blank if specifying a raw device name in Advanced."
+msgstr ""
+
+msgid "Dynamic IP (Masquerade)"
+msgstr ""
+
+msgid "Resolve the outgoing IPv4 address dynamically (recommended for PPPoE, DHCP, and bypass routers). ECMP entries for the old address are automatically flushed on IP change."
+msgstr ""
+
+msgid "ECMP Optimization"
+msgstr ""
+
+msgid "Passively time TCP handshakes and initial UDP replies to high-latency destinations (>= 50 ms) and prefer faster source ports over a 30-minute sliding window."
+msgstr ""
+
+msgid "Bypass Router (Gateway Only)"
+msgstr ""
+
+msgid "Only process gateway-routed public IPv4 destinations and skip same-subnet LAN and private/CGNAT ranges. Enable this when attaching to br-lan on a single-arm bypass router."
+msgstr ""
+
+msgid "UDP EIM (Full-Cone)"
+msgstr ""
+
+msgid "Keep a stable external UDP port per LAN endpoint across destinations (RFC 4787 Endpoint-Independent Mapping)."
+msgstr ""
+
+msgid "Raw Device Name"
+msgstr ""
+
+msgid "Optional explicit Linux netdevice name (for example pppoe-wan, eth0, or br-lan). Overrides the Network Interface lookup when set."
+msgstr ""
+
+msgid "Static Public IPv4"
+msgstr ""
+
+msgid "Required only when Dynamic IP (Masquerade) is disabled."
+msgstr ""
+
+msgid "Port Ranges"
+msgstr ""
+
+msgid "Allowed outbound source ports (for example 1024-65535 or 4096-4111,8192-8207). Optional in Masquerade mode (defaults to 1024-65535)."
+msgstr ""
+
+msgid "Reserved Ports"
+msgstr ""
+
+msgid "Ports or ranges to exclude from outbound SNAT (for example ports used by port forwarding)."
+msgstr ""
+
+msgid "Ingress Device Override"
+msgstr ""
+
+msgid "Optional physical or VLAN device for UDP ECMP measurement under software flow offloading (for example eth0 or eth0.2). Automatically detected for UCI PPPoE interfaces."
+msgstr ""
+
+msgid "Probe Budget"
+msgstr ""
+
+msgid "Maximum port probes per connection (0 = module default)."
+msgstr ""
+
+msgid "Configuration"
+msgstr ""
+
+msgid "Status & ECMP"
+msgstr ""
+
+msgid "Auto-refreshes every %d seconds"
+msgstr ""
+
+msgid "Refresh"
+msgstr ""
+
+msgid "Invalid status response"
+msgstr ""
+
+msgid "Kernel module unavailable: %s"
+msgstr ""
+
+msgid "kmod-psnat not loaded"
+msgstr ""
+
+msgid "Hook Status"
+msgstr ""
+
+msgid "Active"
+msgstr ""
+
+msgid "Idle"
+msgstr ""
+
+msgid "%d active policies"
+msgstr ""
+
+msgid "SNAT Selected"
+msgstr ""
+
+msgid "Pending hits: %d, Active claims: %d"
+msgstr ""
+
+msgid "ECMP Hit Rate"
+msgstr ""
+
+msgid "Hits %d / Explores %d / Fallbacks %d"
+msgstr ""
+
+msgid "ECMP Samples"
+msgstr ""
+
+msgid "Targets: %d, Timeouts: %d"
+msgstr ""
+
+msgid "UDP EIM"
+msgstr ""
+
+msgid "Active: %d, Misses: %d, Conflicts: %d"
+msgstr ""
+
+msgid "Allocation Errors"
+msgstr ""
+
+msgid "NAT fail: %d, Exhausted: %d, Budget: %d"
+msgstr ""
+
+msgid "Active Kernel Policies"
+msgstr ""
+
+msgid "No active kernel policies."
+msgstr ""
+
+msgid "Device"
+msgstr ""
+
+msgid "Egress IP"
+msgstr ""
+
+msgid "Ports"
+msgstr ""
+
+msgid "Features"
+msgstr ""
+
+msgid "Ingress Device"
+msgstr ""
+
+msgid "Masquerade"
+msgstr ""
+
+msgid "Gateway Only"
+msgstr ""
+
+msgid "Dynamic (Masquerade)"
+msgstr ""
+
+msgid "Tracked ECMP Targets (%d)"
+msgstr ""
+
+msgid "All Protocols"
+msgstr ""
+
+msgid "Sort by Hits"
+msgstr ""
+
+msgid "Sort by RTT Gain"
+msgstr ""
+
+msgid "No tracked ECMP destinations yet."
+msgstr ""
+
+msgid "Proto"
+msgstr ""
+
+msgid "Destination"
+msgstr ""
+
+msgid "Baseline"
+msgstr ""
+
+msgid "Best"
+msgstr ""
+
+msgid "Saved"
+msgstr ""
+
+msgid "Best Port"
+msgstr ""
+
+msgid "Hits"
+msgstr ""
+
+msgid "Showing top %d of %d tracked destinations."
+msgstr ""
+
+msgid "Failed to apply PSNAT policies."
+msgstr ""
+
+msgid "PSNAT policies applied."
+msgstr ""
+
+msgid "Status helper failed"
+msgstr ""
+
+msgid "Port ranges are required when Dynamic IP (Masquerade) is disabled."
+msgstr ""
+
+msgid "Policy query failed"
+msgstr ""
+
+msgid "Failed to query active kernel policies."
+msgstr ""
+
+msgid "Failed to query tracked ECMP targets."
+msgstr ""
+
+msgid "UCI commit failed (%s)."
+msgstr ""

@@ -28,7 +28,7 @@ struct worker {
 	struct batch *batch;
 	unsigned int seed;
 	unsigned short selected;
-	enum mape_result result;
+	enum psnat_result result;
 };
 
 static int unavailable(unsigned short port, void *ctx)
@@ -52,7 +52,7 @@ static void *run(void *ctx)
 		start = (unsigned int)rand_r(&w->seed) % N;
 	else if (b->mode != SAME_START)
 		start = (start + atomic_fetch_add(&b->ticket, 1)) % N;
-	w->result = mape_select(b->ports, N, start, mape_stride(N), BUDGET,
+	w->result = psnat_select(b->ports, N, start, psnat_stride(N), BUDGET,
 				unavailable, b, &w->selected);
 	return NULL;
 }
@@ -70,7 +70,7 @@ static void experiment(enum mode mode, unsigned int occupied)
 	/* 13 * 619 mod 1004 == 15: workers 0 and 15 converge on slot 15
 	 * despite distinct tickets when the first 13 stride slots are busy. */
 	for (unsigned int i = 0; i < occupied; i++) {
-		unsigned int slot = occupied == 13 ? i * mape_stride(N) % N : i;
+		unsigned int slot = occupied == 13 ? i * psnat_stride(N) % N : i;
 		b.used[b.ports[slot]] = 1;
 	}
 	for (unsigned int i = 0; i < WORKERS; i++) {
@@ -81,11 +81,11 @@ static void experiment(enum mode mode, unsigned int occupied)
 	for (unsigned int i = 0; i < WORKERS; i++) {
 		assert(!pthread_join(threads[i], NULL));
 		unsigned int p = workers[i].selected;
-		if (workers[i].result == MAPE_BUDGET) {
+		if (workers[i].result == PSNAT_BUDGET) {
 			misses++;
 			continue;
 		}
-		assert(workers[i].result == MAPE_FOUND && p && p <= N && !b.used[p]);
+		assert(workers[i].result == PSNAT_FOUND && p && p <= N && !b.used[p]);
 		if (seen[p]++)
 			ties++;
 		else

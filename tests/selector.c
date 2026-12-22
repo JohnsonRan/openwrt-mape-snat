@@ -3,7 +3,7 @@
 #include <stdio.h>
 #include <string.h>
 #include "selector.h"
-#include "mape_snat_uapi.h"
+#include "psnat_uapi.h"
 
 struct fixture {
 	unsigned char used[65536];
@@ -37,23 +37,23 @@ static void small_sets(void)
 			for (unsigned int budget = 0; budget <= n + 1; budget++) {
 				f.probes = 0;
 				selected = 0;
-				enum mape_result rc = mape_select(ports, n, start, 1,
+				enum psnat_result rc = psnat_select(ports, n, start, 1,
 					budget, busy, &f, &selected);
 
 				assert(f.probes <= budget && f.probes <= n);
 				if (skip < n && skip < budget) {
-					assert(rc == MAPE_FOUND);
+					assert(rc == PSNAT_FOUND);
 					assert(selected == ports[(start + skip) % n]);
 					assert(f.probes == skip + 1);
 				} else {
-					assert(rc == (budget < n ? MAPE_BUDGET : MAPE_EXHAUSTED));
+					assert(rc == (budget < n ? PSNAT_BUDGET : PSNAT_EXHAUSTED));
 					assert(selected == 0);
 				}
 			}
 		}
 	}
-	assert(mape_select(ports, n, n, 1, 1, busy, &f, &selected) == MAPE_INVALID);
-	assert(mape_select(ports, 0, 0, 1, 1, busy, &f, &selected) == MAPE_INVALID);
+	assert(psnat_select(ports, n, n, 1, 1, busy, &f, &selected) == PSNAT_INVALID);
+	assert(psnat_select(ports, 0, 0, 1, 1, busy, &f, &selected) == PSNAT_INVALID);
 	puts("PASS: exhaustive sparse-set masks, wrap, budget and exhaustion");
 }
 
@@ -72,11 +72,11 @@ static void map_fixture(void)
 	assert(n == 1004);
 
 	/* Two lookups before either confirmation see the same free tuple. */
-	assert(mape_select(ports, n, 0, 1, 32, busy, &f, &port) == MAPE_FOUND);
-	assert(mape_select(ports, n, 0, 1, 32, busy, &f, &other) == MAPE_FOUND);
+	assert(psnat_select(ports, n, 0, 1, 32, busy, &f, &port) == PSNAT_FOUND);
+	assert(psnat_select(ports, n, 0, 1, 32, busy, &f, &other) == PSNAT_FOUND);
 	assert(port == 1250 && other == port);
 	f.used[port] = 1;
-	assert(mape_select(ports, n, 0, 1, 32, busy, &f, &other) == MAPE_FOUND);
+	assert(psnat_select(ports, n, 0, 1, 32, busy, &f, &other) == PSNAT_FOUND);
 	assert(other == 1252);
 	puts("PASS: visible collision skips to 1252; simultaneous lookups can still tie");
 
@@ -84,19 +84,19 @@ static void map_fixture(void)
 		f.used[ports[i]] = 1;
 	f.used[ports[32]] = 0;
 	f.probes = 0;
-	assert(mape_select(ports, n, 0, 1, 32, busy, &f, &port) == MAPE_BUDGET);
+	assert(psnat_select(ports, n, 0, 1, 32, busy, &f, &port) == PSNAT_BUDGET);
 	assert(f.probes == 32);
-	assert(mape_select(ports, n, 0, 1, n, busy, &f, &port) == MAPE_FOUND);
+	assert(psnat_select(ports, n, 0, 1, n, busy, &f, &port) == PSNAT_FOUND);
 	assert(port == ports[32]);
 	puts("PASS: 32-probe limit can miss the only free port (index 32)");
 
 	memset(&f, 0, sizeof(f));
 	for (unsigned int i = 0; i < n; i++) {
-		assert(mape_select(ports, n, 0, 1, n, busy, &f, &port) == MAPE_FOUND);
+		assert(psnat_select(ports, n, 0, 1, n, busy, &f, &port) == PSNAT_FOUND);
 		assert(port == ports[i] && !f.used[port]);
 		f.used[port] = 1;
 	}
-	assert(mape_select(ports, n, 0, 1, n, busy, &f, &port) == MAPE_EXHAUSTED);
+	assert(psnat_select(ports, n, 0, 1, n, busy, &f, &port) == PSNAT_EXHAUSTED);
 	printf("PASS: serial full scan, %u legal ports; %u probes including exhaustion\n",
 	       n, f.probes);
 }
@@ -107,9 +107,9 @@ static void dispersed(void)
 	struct fixture f = { 0 };
 	unsigned short port;
 
-	assert(!mape_stride(0) && !mape_stride(65536));
+	assert(!psnat_stride(0) && !psnat_stride(65536));
 	for (unsigned int n = 1; n <= 65535; n++) {
-		unsigned int step = mape_stride(n), a = n, b = step;
+		unsigned int step = psnat_stride(n), a = n, b = step;
 
 		assert(step && step <= n);
 		while (b) {
@@ -122,16 +122,16 @@ static void dispersed(void)
 		f.used[n] = 1;
 	}
 	for (unsigned int n = 1; n <= 65535; n = n < 1004 ? 1004 : n * 2 + 1) {
-		unsigned int step = mape_stride(n);
+		unsigned int step = psnat_stride(n);
 		unsigned int last = (n - 1 + n - step) % n;
 
 		f.used[ports[last]] = 0;
 		f.probes = 0;
-		assert(mape_select(ports, n, n - 1, step, n - 1, busy, &f, &port)
-		       == MAPE_BUDGET);
+		assert(psnat_select(ports, n, n - 1, step, n - 1, busy, &f, &port)
+		       == PSNAT_BUDGET);
 		assert(f.probes == n - 1);
-		assert(mape_select(ports, n, n - 1, step, n, busy, &f, &port)
-		       == MAPE_FOUND);
+		assert(psnat_select(ports, n, n - 1, step, n, busy, &f, &port)
+		       == PSNAT_FOUND);
 		assert(port == ports[last]);
 		f.used[port] = 1;
 	}
@@ -149,14 +149,14 @@ static void hybrid_order_tests(void)
 	unsigned int misses = 0;
 	unsigned short port;
 
-	assert(mape_build_hybrid_order(NULL, 10, 16) == 0);
-	assert(mape_build_hybrid_order(order, 0, 16) == 0);
-	assert(mape_build_hybrid_order(order, 65536, 16) == 0);
+	assert(psnat_build_hybrid_order(NULL, 10, 16) == 0);
+	assert(psnat_build_hybrid_order(order, 0, 16) == 0);
+	assert(psnat_build_hybrid_order(order, 65536, 16) == 0);
 
 	for (unsigned int s = 0; s < sizeof(sizes) / sizeof(*sizes); s++) {
 		unsigned int n = sizes[s];
 
-		assert(mape_build_hybrid_order(order, n, 16) == n);
+		assert(psnat_build_hybrid_order(order, n, 16) == n);
 		memset(seen, 0, n);
 		for (unsigned int i = 0; i < n; i++) {
 			assert(order[i] < n);
@@ -164,7 +164,7 @@ static void hybrid_order_tests(void)
 		}
 	}
 
-	assert(mape_build_hybrid_order(order, 1004, 16) == 1004);
+	assert(psnat_build_hybrid_order(order, 1004, 16) == 1004);
 	for (unsigned int i = 0; i < 1004; i++)
 		ports[i] = (unsigned short)(i + 1000);
 
@@ -173,20 +173,20 @@ static void hybrid_order_tests(void)
 	for (unsigned int i = 0; i < 904; i++)
 		f.used[ports[i]] = 1;
 	for (unsigned int start = 0; start < 1004; start++)
-		misses += mape_select_order(ports, order, 1004, start, 32,
-					    busy, &f, &port) != MAPE_FOUND;
+		misses += psnat_select_order(ports, order, 1004, start, 32,
+					    busy, &f, &port) != PSNAT_FOUND;
 	assert(misses == 0);
 
 	/* Stride-619 cluster: dispersed misses 873/1004 at budget 32, hybrid 0. */
 	memset(&f, 0, sizeof(f));
 	for (unsigned int i = 0; i < 904; i++)
-		f.used[ports[(i * mape_stride(1004)) % 1004]] = 1;
+		f.used[ports[(i * psnat_stride(1004)) % 1004]] = 1;
 	for (unsigned int start = 0; start < 1004; start++)
-		misses += mape_select_order(ports, order, 1004, start, 32,
-					    busy, &f, &port) != MAPE_FOUND;
+		misses += psnat_select_order(ports, order, 1004, start, 32,
+					    busy, &f, &port) != PSNAT_FOUND;
 	assert(misses == 0);
 
-	/* Budget / exhaustion / invalid input boundaries on mape_select_order. */
+	/* Budget / exhaustion / invalid input boundaries on psnat_select_order. */
 	for (unsigned int i = 0; i < 1004; i++)
 		f.used[ports[i]] = 1;
 	/* The slow path resumes at probe 65, never re-checking the prefix. */
@@ -194,33 +194,33 @@ static void hybrid_order_tests(void)
 	unsigned int extended = 0;
 	for (unsigned int start = 0; start < 1004; start++) {
 		f.probes = 0;
-		enum mape_result rc = mape_select_order(ports, order, 1004, start,
-							MAPE_SNAT_FAST_PROBES, busy, &f, &port);
-		if (rc == MAPE_BUDGET) {
-			assert(f.probes == MAPE_SNAT_FAST_PROBES);
+		enum psnat_result rc = psnat_select_order(ports, order, 1004, start,
+							PSNAT_FAST_PROBES, busy, &f, &port);
+		if (rc == PSNAT_BUDGET) {
+			assert(f.probes == PSNAT_FAST_PROBES);
 			extended++;
-			rc = mape_select_order_from(ports, order, 1004, start,
-						    MAPE_SNAT_FAST_PROBES, MAPE_SNAT_DEFAULT_BUDGET,
+			rc = psnat_select_order_from(ports, order, 1004, start,
+						    PSNAT_FAST_PROBES, PSNAT_DEFAULT_BUDGET,
 						    busy, &f, &port);
 		}
-		assert(rc == MAPE_FOUND && port == ports[1003] && f.probes <= 1004);
+		assert(rc == PSNAT_FOUND && port == ports[1003] && f.probes <= 1004);
 	}
-	assert(extended == 1004 - MAPE_SNAT_FAST_PROBES);
+	assert(extended == 1004 - PSNAT_FAST_PROBES);
 	f.used[ports[1003]] = 1;
 	puts("PASS: 1004 starts with one free port, 940 rescued by bounded continuation");
-	assert(mape_select_order(ports, order, 1004, 0, 32, busy, &f, &port) == MAPE_BUDGET);
-	assert(mape_select_order(ports, order, 1004, 0, 1004, busy, &f, &port) == MAPE_EXHAUSTED);
+	assert(psnat_select_order(ports, order, 1004, 0, 32, busy, &f, &port) == PSNAT_BUDGET);
+	assert(psnat_select_order(ports, order, 1004, 0, 1004, busy, &f, &port) == PSNAT_EXHAUSTED);
 	f.used[ports[order[1003]]] = 0;
-	assert(mape_select_order(ports, order, 1004, 0, 1004, busy, &f, &port) == MAPE_FOUND);
+	assert(psnat_select_order(ports, order, 1004, 0, 1004, busy, &f, &port) == PSNAT_FOUND);
 	assert(port == ports[order[1003]]);
 
-	assert(mape_build_hybrid_order(bad_order, 8, 16) == 8);
+	assert(psnat_build_hybrid_order(bad_order, 8, 16) == 8);
 	bad_order[0] = 8;
-	assert(mape_select_order(ports, bad_order, 8, 0, 8, busy, &f, &port) == MAPE_INVALID);
+	assert(psnat_select_order(ports, bad_order, 8, 0, 8, busy, &f, &port) == PSNAT_INVALID);
 	ports[0] = 0;
-	assert(mape_select_order(ports, order, 8, 0, 8, busy, &f, &port) == MAPE_INVALID);
-	assert(mape_select_order(NULL, order, 8, 0, 8, busy, &f, &port) == MAPE_INVALID);
-	assert(mape_select_order(ports, NULL, 8, 0, 8, busy, &f, &port) == MAPE_INVALID);
+	assert(psnat_select_order(ports, order, 8, 0, 8, busy, &f, &port) == PSNAT_INVALID);
+	assert(psnat_select_order(NULL, order, 8, 0, 8, busy, &f, &port) == PSNAT_INVALID);
+	assert(psnat_select_order(ports, NULL, 8, 0, 8, busy, &f, &port) == PSNAT_INVALID);
 	puts("PASS: hybrid permutation builder and order-based selection");
 }
 

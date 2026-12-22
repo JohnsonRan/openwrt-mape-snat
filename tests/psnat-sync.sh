@@ -1,0 +1,215 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Mocked POSIX shell regression tests for openwrt/psnat/files/psnat-sync.
+set -eu
+
+REPO_DIR="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
+SYNC_SRC="$REPO_DIR/openwrt/psnat/files/psnat-sync"
+TMP="$(mktemp -d)"
+trap 'rm -rf "$TMP"' EXIT
+
+fail() {
+	printf 'FAIL: %s\n' "$*" >&2
+	exit 1
+}
+
+# Build a runnable copy of psnat-sync pointing at mock OpenWrt libs & state dir.
+mkdir -p "$TMP/bin" "$TMP/lib/functions" "$TMP/run"
+
+cat > "$TMP/lib/functions.sh" <<'EOF'
+config_load() {
+	[ -f "$MOCK_UCI_SH" ] || return 1
+	. "$MOCK_UCI_SH"
+}
+config_get() {
+	eval "$1=\"\${UCI_${2}_${3}:-$4}\""
+}
+config_get_bool() {
+	local val
+	eval "val=\"\${UCI_${2}_${3}:-$4}\""
+	case "$val" in
+		1|on|true|yes|enabled) eval "$1=1" ;;
+		*) eval "$1=0" ;;
+	esac
+}
+config_foreach() {
+	local fn="$1" type="$2" sec
+	for sec in $UCI_SECTIONS; do
+		"$fn" "$sec"
+	done
+}
+EOF
+
+cat > "$TMP/lib/functions/network.sh" <<'EOF'
+network_flush_cache() { :; }
+network_get_device() {
+	eval "local v=\"\${NET_DEV_${2}:-}\""
+	[ -n "$v" ] || return 1
+	eval "$1=\"\$v\""
+	return 0
+}
+EOF
+
+cat > "$TMP/bin/uci" <<'EOF'
+#!/bin/sh
+[ "$1" = "-q" ] && shift
+[ "$1" = "get" ] && shift
+key="$(printf '%s' "$1" | tr '.' '_')"
+eval "val=\"\${UCI_RAW_${key}:-}\""
+[ -n "$val" ] || exit 1
+printf '%s\n' "$val"
+EOF
+chmod +x "$TMP/bin/uci"
+
+cat > "$TMP/bin/psnat-ctl" <<'EOF'
+#!/bin/sh
+printf '%s\n' "$*" >> "$MOCK_CTL_LOG"
+case "$*" in
+	"stats")
+		[ "${MOCK_KMOD_LOADED:-1}" = 1 ] || exit 2
+		echo "selected=0"
+		exit 0
+		;;
+	"--json get")
+		[ "${MOCK_KMOD_LOADED:-1}" = 1 ] || exit 2
+		cat "$MOCK_LIVE_JSON"
+		exit 0
+		;;
+	"set "*)
+		[ "${MOCK_SET_FAIL:-0}" = 1 ] && { echo "simulated set failure" >&2; exit 1; }
+		dev=""
+		prev=""
+		for a in "$@"; do
+			[ "$prev" = "--ifname" ] && dev="$a"
+			prev="$a"
+		done
+		if ! grep -Fq "\"ifname\":\"$dev\"" "$MOCK_LIVE_JSON"; then
+			printf '{"ifname":"%s"}\n' "$dev" >> "$MOCK_LIVE_JSON"
+		fi
+		exit 0
+		;;
+	"del "*)
+		[ "${MOCK_DEL_FAIL:-0}" = 1 ] && exit 1
+		dev=""
+		prev=""
+		for a in "$@"; do
+			[ "$prev" = "--ifname" ] && dev="$a"
+			prev="$a"
+		done
+		grep -Fv "\"ifname\":\"$dev\"" "$MOCK_LIVE_JSON" > "$MOCK_LIVE_JSON.tmp" || true
+		mv "$MOCK_LIVE_JSON.tmp" "$MOCK_LIVE_JSON"
+		exit 0
+		;;
+esac
+exit 1
+EOF
+chmod +x "$TMP/bin/psnat-ctl"
+
+sed -e "s|^\\. /lib/functions.sh|. $TMP/lib/functions.sh|" \
+    -e "s|^\\. /lib/functions/network.sh|. $TMP/lib/functions/network.sh|" \
+    -e "s|^STATE_DIR=\"/var/run\"|STATE_DIR=\"$TMP/run\"|" \
+    "$SYNC_SRC" > "$TMP/psnat-sync"
+chmod +x "$TMP/psnat-sync"
+
+export PATH="$TMP/bin:$PATH"
+export MOCK_UCI_SH="$TMP/uci.sh"
+export MOCK_CTL_LOG="$TMP/ctl.log"
+export MOCK_LIVE_JSON="$TMP/live.json"
+: > "$MOCK_CTL_LOG"
+: > "$MOCK_LIVE_JSON"
+
+# Test 1: Missing 'enabled' defaults to enabled=1; PPPoE auto-detects ingress-dev;
+# masquerade=1 ignores leftover stale public_ip.
+cat > "$MOCK_UCI_SH" <<'EOF'
+UCI_globals_enabled=1
+UCI_SECTIONS="wan"
+UCI_wan_interface="wan"
+UCI_wan_masquerade="1"
+UCI_wan_public_ip="198.51.100.99"
+UCI_wan_ecmp="1"
+NET_DEV_wan="pppoe-wan"
+export UCI_RAW_network_wan_proto="pppoe"
+export UCI_RAW_network_wan_device="eth0.2"
+EOF
+"$TMP/psnat-sync" apply || fail "test1-apply"
+grep -Fq 'set --ifname pppoe-wan --masquerade --ecmp --ingress-dev eth0.2' "$MOCK_CTL_LOG" || fail "test1-cmd"
+grep -Fxq 'pppoe-wan' "$TMP/run/psnat.managed" || fail "test1-state"
+[ -f "$TMP/run/psnat.active" ] || fail "test1-active"
+echo "PASS: default enabled=1, PPPoE auto ingress-dev, masquerade ignores stale public_ip"
+
+# Test 2: Failed replacement MUST preserve existing managed policy and return nonzero.
+: > "$MOCK_CTL_LOG"
+MOCK_SET_FAIL=1 "$TMP/psnat-sync" apply && fail "test2-should-fail"
+grep -Fq 'del --ifname pppoe-wan' "$MOCK_CTL_LOG" && fail "test2-deleted-working-policy"
+grep -Fxq 'pppoe-wan' "$TMP/run/psnat.managed" || fail "test2-lost-ownership"
+echo "PASS: failed replacement preserves working managed policy and exits nonzero"
+
+# Test 3: Refuse MAP-E map-* namespace, external ifname policies, and external ifindex policies;
+# also verify unresolved device preserves previously managed working policy.
+printf '{"ifname":"map-wan6mape"}\n{"ifname":"eth1"}\n{"ifindex":9,"iface":"eth2"}\n' >> "$MOCK_LIVE_JSON"
+cat > "$MOCK_UCI_SH" <<'EOF'
+UCI_globals_enabled=1
+UCI_SECTIONS="wan badmap badext badidx"
+UCI_wan_interface="wan"
+UCI_wan_masquerade="1"
+UCI_wan_ecmp="1"
+UCI_badmap_device="map-wan6mape"
+UCI_badmap_masquerade="1"
+UCI_badext_device="eth1"
+UCI_badext_masquerade="1"
+UCI_badidx_device="eth2"
+UCI_badidx_masquerade="1"
+NET_DEV_wan="pppoe-wan"
+EOF
+: > "$MOCK_CTL_LOG"
+"$TMP/psnat-sync" apply && fail "test3-should-fail"
+grep -Fq 'set --ifname map-wan6mape' "$MOCK_CTL_LOG" && fail "test3-touched-mape"
+grep -Fq 'set --ifname eth1' "$MOCK_CTL_LOG" && fail "test3-touched-external"
+grep -Fq 'set --ifname eth2' "$MOCK_CTL_LOG" && fail "test3-touched-ifindex"
+grep -Fxq 'pppoe-wan' "$TMP/run/psnat.managed" || fail "test3-lost-wan"
+grep -Fxq 'eth1' "$TMP/run/psnat.managed" && fail "test3-stole-external"
+grep -Fxq 'eth2' "$TMP/run/psnat.managed" && fail "test3-stole-ifindex"
+echo "PASS: refuses map-* namespace, external ifname and external ifindex policies"
+
+# Test 3b: Temporary device resolution failure must NOT delete working pppoe-wan policy.
+cat > "$MOCK_UCI_SH" <<'EOF'
+UCI_globals_enabled=1
+UCI_SECTIONS="wan"
+UCI_wan_interface="missing_iface"
+UCI_wan_masquerade="1"
+UCI_wan_ecmp="1"
+EOF
+: > "$MOCK_CTL_LOG"
+"$TMP/psnat-sync" apply && fail "test3b-should-fail"
+grep -Fq 'del --ifname pppoe-wan' "$MOCK_CTL_LOG" && fail "test3b-deleted-on-resolve-error"
+grep -Fxq 'pppoe-wan' "$TMP/run/psnat.managed" || fail "test3b-lost-state"
+echo "PASS: device resolution failure preserves previously managed working policy"
+
+# Test 4: Stop removes only our managed policy and preserves external policies;
+# failed delete retains ownership state; hotplug stays inert after stop.
+: > "$MOCK_CTL_LOG"
+MOCK_DEL_FAIL=1 "$TMP/psnat-sync" stop && fail "test4-del-fail-should-fail"
+grep -Fxq 'pppoe-wan' "$TMP/run/psnat.managed" || fail "test4-forgot-failed-del"
+
+: > "$MOCK_CTL_LOG"
+"$TMP/psnat-sync" stop || fail "test4-stop"
+[ ! -f "$TMP/run/psnat.managed" ] || fail "test4-state-remained"
+[ ! -f "$TMP/run/psnat.active" ] || fail "test4-active-remained"
+grep -Fq '"ifname":"map-wan6mape"' "$MOCK_LIVE_JSON" || fail "test4-deleted-mape"
+grep -Fq '"ifname":"eth1"' "$MOCK_LIVE_JSON" || fail "test4-deleted-external"
+grep -Fq '"iface":"eth2"' "$MOCK_LIVE_JSON" || fail "test4-deleted-ifindex"
+grep -Fq '"ifname":"pppoe-wan"' "$MOCK_LIVE_JSON" && fail "test4-left-wan"
+
+# Hotplug after stop must not reinstall policies.
+cat > "$MOCK_UCI_SH" <<'EOF'
+UCI_globals_enabled=1
+UCI_SECTIONS="wan"
+UCI_wan_interface="wan"
+UCI_wan_masquerade="1"
+UCI_wan_ecmp="1"
+NET_DEV_wan="pppoe-wan"
+EOF
+: > "$MOCK_CTL_LOG"
+"$TMP/psnat-sync" iface wan || fail "test4-hotplug-after-stop"
+[ ! -s "$MOCK_CTL_LOG" ] || fail "test4-hotplug-reinstalled-after-stop"
+echo "PASS: stop removes only owned policies, retains state on delete failure, and gates hotplug"

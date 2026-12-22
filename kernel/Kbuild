@@ -1,2 +1,2 @@
 # SPDX-License-Identifier: GPL-2.0-only
-obj-m := mape_probe.o mape_snat.o
+obj-m := psnat_probe.o psnat.o

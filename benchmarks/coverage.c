@@ -14,9 +14,9 @@ static unsigned short order[ORDERS][N];
  * dispersed walk, skipping offsets already covered by the nearby slots. */
 static void prepare(void)
 {
-	unsigned int step = mape_stride(N);
+	unsigned int step = psnat_stride(N);
 
-	if (mape_build_hybrid_order(order[HYBRID], N, 16) != N)
+	if (psnat_build_hybrid_order(order[HYBRID], N, 16) != N)
 		abort();
 
 	for (unsigned int i = 0; i < N; i++) {
@@ -24,7 +24,7 @@ static void prepare(void)
 		order[DISPERSED][i] = i * step % N;
 	}
 	for (unsigned int j = 0; j < CHOICES; j++) {
-		step = mape_coprime_below(N, (2 * j + 1) * N / (2 * CHOICES));
+		step = psnat_coprime_below(N, (2 * j + 1) * N / (2 * CHOICES));
 		for (unsigned int i = 0; i < N; i++)
 			order[MIXED + j][i] = i * step % N;
 	}

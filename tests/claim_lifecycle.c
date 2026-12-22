@@ -324,10 +324,10 @@ static void *storm_worker(void *arg)
 
 	pthread_barrier_wait(w->barrier);
 	unsigned int start = atomic_fetch_add(w->ticket, 1) % N_PORTS;
-	enum mape_result rc = mape_select_order(w->ports, w->order, N_PORTS,
+	enum psnat_result rc = psnat_select_order(w->ports, w->order, N_PORTS,
 						start, BUDGET, try_claim, &ctx,
 						&w->chosen);
-	assert(rc == MAPE_FOUND);
+	assert(rc == PSNAT_FOUND);
 	return NULL;
 }
 
@@ -343,12 +343,12 @@ static void test_concurrent_storm(void)
 	bool seen[65536] = { 0 };
 
 	table_init(&claims, 0x12345678u);
-	assert(mape_build_hybrid_order(order, N_PORTS, 16) == N_PORTS);
+	assert(psnat_build_hybrid_order(order, N_PORTS, 16) == N_PORTS);
 	for (unsigned int i = 0; i < N_PORTS; i++)
 		ports[i] = (unsigned short)(1248 + i);
 	/* Pre-confirm the first 13 stride slots to force contention. */
 	for (unsigned int i = 0; i < 13; i++)
-		db.taken[ports[(i * mape_stride(N_PORTS)) % N_PORTS]] = true;
+		db.taken[ports[(i * psnat_stride(N_PORTS)) % N_PORTS]] = true;
 
 	assert(pthread_barrier_init(&barrier, NULL, WORKERS) == 0);
 	for (int i = 0; i < WORKERS; i++) {
@@ -429,8 +429,8 @@ static void *race_thread_b(void *arg)
 	const unsigned short ports[2] = { 2000, 2001 };
 	const unsigned short order[2] = { 0, 1 };
 
-	assert(mape_select_order(ports, order, 2, 0, 2, race_busy_b, r,
-				 &r->b_port) == MAPE_FOUND);
+	assert(psnat_select_order(ports, order, 2, 0, 2, race_busy_b, r,
+				 &r->b_port) == PSNAT_FOUND);
 	return NULL;
 }
 
@@ -545,7 +545,7 @@ static void test_claim_lifetime_and_overflow(void)
 	struct claim_key next = make_key(ports[1]);
 	while (claim_hash(&claims, &next) == target_bucket)
 		next = make_key(++ports[1]);
-	assert(mape_select_order(ports, order, 2, 0, 2, try_claim, &ctx, &selected) == MAPE_FOUND);
+	assert(psnat_select_order(ports, order, 2, 0, 2, try_claim, &ctx, &selected) == PSNAT_FOUND);
 	assert(selected == ports[1] && atomic_load(&claims.overflow) == 3);
 	claim_release(&claims, &ctx.key, ctx.ct);
 

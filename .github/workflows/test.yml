@@ -16,4 +16,4 @@ jobs:
       - name: Build control client and run selector and claim tests
         run: make CC=${{ matrix.cc }} test
       - name: Check Python clients and test scripts
-        run: python3 -m py_compile tools/mape-snat-ctl.py tests/*.py
+        run: python3 -m py_compile tools/psnat-ctl.py tests/*.py
