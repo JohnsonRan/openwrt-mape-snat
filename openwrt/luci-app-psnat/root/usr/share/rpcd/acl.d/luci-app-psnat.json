@@ -6,7 +6,8 @@
 				"/usr/libexec/psnat-status": [ "exec" ]
 			},
 			"ubus": {
-				"file": [ "exec" ]
+				"file": [ "exec" ],
+				"service": [ "list" ]
 			},
 			"uci": [ "psnat", "network" ]
 		},

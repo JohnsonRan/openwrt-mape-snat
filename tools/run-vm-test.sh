@@ -23,7 +23,8 @@ cp "$REPO_DIR/kernel/Kbuild" "$REPO_DIR/kernel/psnat_probe.c" \
    "$REPO_DIR/kernel/selector.h" "$STAGE/kernel/"
 cp "$REPO_DIR/tests/kmod_netns.py" "$STAGE/tests/"
 mkdir -p "$STAGE/openwrt/psnat/files"
-cp "$REPO_DIR/openwrt/psnat/files/psnat-eif.nft" "$STAGE/openwrt/psnat/files/"
+cp "$REPO_DIR/openwrt/psnat/files/psnat-eif.nft" \
+   "$REPO_DIR/openwrt/psnat/files/psnat-eif-input.nft" "$STAGE/openwrt/psnat/files/"
 cp "$REPO_DIR/tools/psnat-ctl.py" "$REPO_DIR/tools/psnat-ctl.c" "$STAGE/tools/"
 # Optional: a luci-app-jp-ipoe checkout whose live backend-switch test also runs.
 if [ -n "${JP_IPOE_DIR:-}" ]; then

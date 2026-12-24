@@ -119,8 +119,10 @@ static ssize_t mock_recv(int fd, void *buf, size_t len, int flags)
 
 		assert(nla_put_u32(&ab, PSNAT_ATTR_FLAGS, f) == 0);
 	}
-	if (scenario == CLEAN_MASQ_GW)
+	if (scenario == CLEAN_MASQ_GW) {
 		assert(nla_put_string(&ab, PSNAT_ATTR_INGRESS_IFNAME, "eth0") == 0);
+		assert(nla_put_string(&ab, PSNAT_ATTR_EIF_CGROUPS, "services/a,services/b") == 0);
+	}
 
 	n += put_msg((uint8_t *)buf + n, 0x20, NLM_F_MULTI | intr, pol, GENL_HDRLEN + ab.len);
 	n += put_msg((uint8_t *)buf + n, NLMSG_DONE, NLM_F_MULTI | intr,
@@ -192,9 +194,15 @@ static int run_get(enum scenario s, int *printed, bool *saw_eim_true, bool *saw_
 
 int main(void)
 {
+	static const char *const bad[] = { "", "/a", "a/", "a//b", ",a", "a,", "a,,b", "a/,b", "a,/b" };
 	int printed;
 	bool eim_true = false, eim_false = false, ecmp_true = false, ecmp_false = false;
 	char buf[4096];
+
+	for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++)
+		assert(!eif_cgroups_valid(bad[i]));
+	assert(eif_cgroups_valid("services/a") && eif_cgroups_valid("a,services/b/c"));
+	puts("PASS: --eif-cgroups rejects empty path components");
 
 	assert(run_get(CLEAN, &printed, &eim_true, &eim_false, &ecmp_true, &ecmp_false, NULL, 0) == 0 &&
 	       sends == 1 && printed == 1 && !eim_true && eim_false && !ecmp_true && ecmp_false);
@@ -212,8 +220,9 @@ int main(void)
 	       sends == 1 && printed == 1 && ecmp_true &&
 	       strstr(buf, "\"masquerade\":true") != NULL &&
 	       strstr(buf, "\"gateway_only\":true") != NULL &&
+	       strstr(buf, "\"eif_cgroups\":[\"services/a\",\"services/b\"]") != NULL &&
 	       strstr(buf, "\"ingress_dev\":\"eth0\"") != NULL);
-	puts("PASS: clean dump reports masquerade, gateway_only and ingress_dev");
+	puts("PASS: clean dump reports masquerade, gateway_only, eif_cgroups and ingress_dev");
 
 	assert(run_get(NO_FLAGS, &printed, NULL, NULL, NULL, NULL, NULL, 0) != 0 && sends == 1 && printed == 0);
 	assert(run_get(SHORT_BUDGET, &printed, NULL, NULL, NULL, NULL, NULL, 0) != 0 && sends == 1 && printed == 0);

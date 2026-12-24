@@ -11,6 +11,7 @@
 #define PSNAT_BITMAP_BYTES 8192
 #define PSNAT_DEFAULT_PORT_MIN 1024u
 #define PSNAT_DEFAULT_PORT_MAX 65535u
+#define PSNAT_EIF_CGROUPS_LEN 256
 #define PSNAT_POLICY_F_EIM_UDP		(1u << 0)
 #define PSNAT_POLICY_F_ECMP		(1u << 1)
 #define PSNAT_POLICY_F_MASQUERADE	(1u << 2)
@@ -95,6 +96,10 @@ enum psnat_attr {
 	/* Optional ingress netdev for PPPoE/offload ECMP measurement (request & reply). */
 	PSNAT_ATTR_INGRESS_IFNAME,	/* nul-terminated string: ingress netdevice name */
 	PSNAT_ATTR_ECMP_PUBLIC_IP,	/* u32 (__be32), reply: egress IPv4 for target */
+	/* Router services that EIF also covers (request & reply): cgroup v2 paths
+	 * separated by commas, relative to the root (for example services/foo).
+	 */
+	PSNAT_ATTR_EIF_CGROUPS,		/* nul-terminated string */
 	__PSNAT_ATTR_MAX,
 };
 

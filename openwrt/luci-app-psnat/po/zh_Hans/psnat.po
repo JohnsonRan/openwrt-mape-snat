@@ -72,6 +72,15 @@ msgstr "Full Cone（EIM + EIF）"
 msgid "EIM keeps a stable external UDP port per LAN endpoint across destinations (RFC 4787). Full Cone also lets any remote endpoint reach active forwarded UDP mappings."
 msgstr "EIM 让同一局域网 UDP 端点访问不同目标时尽量保持相同的外部端口（RFC 4787）。Full Cone 还允许任意远端通过现有的 UDP 转发映射连入。"
 
+msgid "Full Cone for Proxy Services"
+msgstr "代理服务的 Full Cone"
+
+msgid "Services on this router that send UDP for LAN devices, such as a transparent proxy. Pick a running service or enter its name. Full Cone then also covers the UDP it sends directly. Traffic through a proxy node keeps the NAT type of that node. Any remote host can reach the open UDP ports of these services. Plain DNS queries are left out."
+msgstr "选择本路由器上替局域网设备收发 UDP 的服务，例如透明代理。可以从正在运行的服务中选，也可以直接填写服务名。Full Cone 也会覆盖这些服务直连发出的 UDP。经代理节点转发的流量，NAT 类型仍由节点决定。任意远端都能访问这些服务已打开的 UDP 端口。普通 DNS 查询除外。"
+
+msgid "Service names may only contain letters, digits, dots, hyphens and underscores."
+msgstr "服务名只能包含字母、数字、点、连字符和下划线。"
+
 msgid "Raw Device Name"
 msgstr "原始设备名"
 
@@ -158,6 +167,9 @@ msgstr "ECMP 采样数"
 
 msgid "Targets: %d, Timeouts: %d"
 msgstr "跟踪目标：%d，超时：%d"
+
+msgid "UDP Full Cone"
+msgstr "UDP Full Cone"
 
 msgid "UDP EIM"
 msgstr "UDP EIM"

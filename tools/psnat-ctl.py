@@ -79,9 +79,11 @@ PSNAT_ATTR_ECMP_PORT_COUNT = 39
 PSNAT_ATTR_ECMP_HITS = 40
 PSNAT_ATTR_INGRESS_IFNAME = 41
 PSNAT_ATTR_ECMP_PUBLIC_IP = 42
+PSNAT_ATTR_EIF_CGROUPS = 43
 PSNAT_BITMAP_BYTES = 8192
 PSNAT_DEFAULT_PORT_MIN = 1024
 PSNAT_DEFAULT_PORT_MAX = 65535
+PSNAT_EIF_CGROUPS_LEN = 256
 PSNAT_POLICY_F_EIM_UDP = 1 << 0
 PSNAT_POLICY_F_ECMP = 1 << 1
 PSNAT_POLICY_F_MASQUERADE = 1 << 2
@@ -290,6 +292,8 @@ def decode_policy(attrs: dict[int, bytes]) -> dict[str, object]:
     out["ecmp"] = bool(flags & PSNAT_POLICY_F_ECMP)
     out["masquerade"] = bool(flags & PSNAT_POLICY_F_MASQUERADE)
     out["gateway_only"] = bool(flags & PSNAT_POLICY_F_GATEWAY_ONLY)
+    if PSNAT_ATTR_EIF_CGROUPS in attrs:
+        out["eif_cgroups"] = attrs[PSNAT_ATTR_EIF_CGROUPS].rstrip(b"\x00").decode("utf-8", errors="replace").split(",")
     if PSNAT_ATTR_INGRESS_IFNAME in attrs:
         out["ingress_dev"] = attrs[PSNAT_ATTR_INGRESS_IFNAME].rstrip(b"\x00").decode("utf-8", errors="replace")
     return out
@@ -333,6 +337,8 @@ def format_policy_text(item: dict[str, object]) -> str:
     ecmp_str = "on" if item.get("ecmp") else "off"
     ip_str = "masquerade" if item.get("masquerade") else item["public_ip"]
     extra = " eif=udp" if item.get("eif_udp") else ""
+    if item.get("eif_cgroups"):
+        extra += f" eif_cgroups={','.join(item['eif_cgroups'])}"
     if item.get("gateway_only"):
         extra += " gateway=only"
     if item.get("ingress_dev"):
@@ -384,6 +390,8 @@ def main() -> int:
     p_set.add_argument("--ingress-dev", default=None, help="Explicit ingress netdev for PPPoE/offload ECMP measurement")
     p_set.add_argument("--eim", action="store_true", help="Enable UDP endpoint-independent mapping")
     p_set.add_argument("--eif", action="store_true", help="Allow inbound UDP to active mappings (requires --eim)")
+    p_set.add_argument("--eif-cgroups", default=None, metavar="PATH,...",
+                       help="Router services EIF also covers, as cgroup v2 paths (requires --eif)")
     p_set.add_argument("--ecmp", action="store_true", help="Enable passive TCP+UDP ECMP port selection")
     p_set.add_argument("--masquerade", action="store_true", help="Use dynamic egress IPv4 (PPPoE/DHCP/bypass router)")
     p_set.add_argument("--gateway-only", action="store_true", help="Only match gateway-routed public IPv4 destinations (bypass router)")
@@ -442,6 +450,14 @@ def main() -> int:
                     raise ValueError(f"invalid interface name: {args.ingress_dev}")
                 attrs.append((PSNAT_ATTR_INGRESS_IFNAME, args.ingress_dev.encode("utf-8") + b"\x00"))
 
+            if args.eif_cgroups is not None:
+                if not args.eif:
+                    raise ValueError("--eif-cgroups requires --eif")
+                if (not re.fullmatch(r"[^/,]+(?:[/,][^/,]+)*", args.eif_cgroups) or
+                        len(args.eif_cgroups.encode()) >= PSNAT_EIF_CGROUPS_LEN):
+                    raise ValueError(f"invalid --eif-cgroups '{args.eif_cgroups}'")
+                attrs.append((PSNAT_ATTR_EIF_CGROUPS, args.eif_cgroups.encode("utf-8") + b"\x00"))
+
             if args.ports is None and not args.reserve:
                 port_count = PSNAT_DEFAULT_PORT_MAX - PSNAT_DEFAULT_PORT_MIN + 1
             else:
@@ -478,6 +494,8 @@ def main() -> int:
                 "masquerade": is_masq,
                 "gateway_only": bool(flags & PSNAT_POLICY_F_GATEWAY_ONLY),
             }
+            if args.eif_cgroups is not None:
+                res["eif_cgroups"] = args.eif_cgroups.split(",")
             if args.ingress_dev is not None:
                 res["ingress_dev"] = args.ingress_dev
             ip_disp = "masquerade" if is_masq else args.ip
@@ -485,6 +503,7 @@ def main() -> int:
                   f"set {sel_label} ip={ip_disp} ports={port_count}" +
                   (" eim=udp" if (flags & PSNAT_POLICY_F_EIM_UDP) else "") +
                   (" eif=udp" if (flags & PSNAT_POLICY_F_EIF_UDP) else "") +
+                  (f" eif_cgroups={args.eif_cgroups}" if args.eif_cgroups else "") +
                   (" ecmp=on" if (flags & PSNAT_POLICY_F_ECMP) else "") +
                   (" gateway=only" if (flags & PSNAT_POLICY_F_GATEWAY_ONLY) else "") +
                   (f" ingress={args.ingress_dev}" if args.ingress_dev else ""))

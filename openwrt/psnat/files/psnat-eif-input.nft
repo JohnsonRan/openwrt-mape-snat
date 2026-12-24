@@ -1,0 +1,3 @@
+# PSNAT sets label 127 when a listed router service owns the port, and drops the
+# flow before this rule once the service no longer does.
+ip protocol udp ct direction original ct state new ct label 127 counter accept comment "PSNAT UDP EIF router service"

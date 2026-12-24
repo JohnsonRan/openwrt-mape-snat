@@ -44,6 +44,9 @@ backend for [luci-app-jp-ipoe](https://github.com/JohnsonRan/luci-app-jp-ipoe)
   [forwarding rule](openwrt/README.md) for EIF using conntrack label 127.
   Ports with a local UDP socket are skipped, and a router service started later
   keeps its own inbound traffic. Reserve the ports of fixed forwards.
+  UDP sent by the router itself stays closed unless `--eif-cgroups` lists the
+  cgroup v2 path of the service, `services/<name>`. This gives LAN devices
+  behind a transparent proxy Full Cone for the traffic the proxy sends directly.
   Each public port has one owner, and any answered flow in either direction
   keeps the mapping open. Up to 16,384 mappings exist per network namespace.
   When no exclusive port or table entry is left, new flows fall back to
@@ -62,6 +65,9 @@ psnat-ctl set --ifname eth0 --masquerade --ecmp
 
 # Single-arm bypass router on br-lan
 psnat-ctl set --ifname br-lan --masquerade --gateway-only --ecmp
+
+# UDP Full Cone, also for what a proxy on this router sends directly
+psnat-ctl set --ifname pppoe-wan --masquerade --eim --eif --eif-cgroups services/my-proxy
 
 # MAP-E static shared IPv4 with disjoint PSID port ranges + EIM + ECMP
 psnat-ctl set --ifname map-wan --ip 192.0.2.1 --ports 1250-1252,2048-2063 --eim --ecmp

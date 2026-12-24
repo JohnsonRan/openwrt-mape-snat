@@ -48,6 +48,7 @@ struct policy_record {
 	bool has_ingress;
 	char ifname[IFNAMSIZ];
 	char ingress_ifname[IFNAMSIZ];
+	char eif_cgroups[PSNAT_EIF_CGROUPS_LEN];
 	uint32_t ifindex;
 	uint32_t public_ip;
 	uint32_t port_count;
@@ -626,6 +627,13 @@ static int on_get_policy(uint8_t cmd, const struct nla_view *attrs, void *arg)
 		read_str(&attrs[PSNAT_ATTR_INGRESS_IFNAME], rec.ingress_ifname,
 			 sizeof(rec.ingress_ifname));
 	}
+	if (attrs[PSNAT_ATTR_EIF_CGROUPS].present) {
+		const struct nla_view *v = &attrs[PSNAT_ATTR_EIF_CGROUPS];
+
+		if (v->len < 2 || v->len > sizeof(rec.eif_cgroups) || v->data[v->len - 1] != '\0')
+			return EBADMSG;
+		read_str(v, rec.eif_cgroups, sizeof(rec.eif_cgroups));
+	}
 	if (detail)
 		rec.bits = attrs[PSNAT_ATTR_PORT_BITMAP].data;
 
@@ -660,6 +668,26 @@ static void print_ranges(const uint8_t *bits)
 	}
 }
 
+/* Print the comma-separated cgroup list as a JSON array. */
+static void print_eif_cgroups_json(const char *list)
+{
+	char entry[PSNAT_EIF_CGROUPS_LEN];
+
+	printf(",\"eif_cgroups\":[");
+	for (const char *p = list; *p; ) {
+		size_t len = strcspn(p, ",");
+
+		snprintf(entry, sizeof(entry), "%.*s", (int)len, p);
+		if (p != list)
+			putchar(',');
+		print_json_string(entry);
+		p += len;
+		if (*p)
+			p++;
+	}
+	putchar(']');
+}
+
 static void print_policy_json(const struct policy_record *rec)
 {
 	struct in_addr in = { .s_addr = rec->public_ip };
@@ -685,6 +713,8 @@ static void print_policy_json(const struct policy_record *rec)
 	       (rec->flags & PSNAT_POLICY_F_MASQUERADE) ? "true" : "false",
 	       (rec->flags & PSNAT_POLICY_F_GATEWAY_ONLY) ? "true" : "false");
 	printf(",\"eif_udp\":%s", (rec->flags & PSNAT_POLICY_F_EIF_UDP) ? "true" : "false");
+	if (rec->eif_cgroups[0])
+		print_eif_cgroups_json(rec->eif_cgroups);
 	if (rec->has_ingress) {
 		printf(",\"ingress_dev\":");
 		print_json_string(rec->ingress_ifname);
@@ -725,6 +755,8 @@ static void print_policy_text(const struct policy_record *rec)
 	}
 	if (rec->flags & PSNAT_POLICY_F_EIF_UDP)
 		printf(" eif=udp");
+	if (rec->eif_cgroups[0])
+		printf(" eif_cgroups=%s", rec->eif_cgroups);
 	if (rec->flags & PSNAT_POLICY_F_GATEWAY_ONLY)
 		printf(" gateway=only");
 	if (rec->has_ingress)
@@ -758,14 +790,25 @@ static int on_get_stats(uint8_t cmd, const struct nla_view *attrs, void *arg)
 	return 0;
 }
 
+/* Paths such as services/foo, relative to the cgroup v2 root. */
+static bool eif_cgroups_valid(const char *s)
+{
+	size_t len = strlen(s);
+
+	return len > 0 && len < PSNAT_EIF_CGROUPS_LEN &&
+	       !strchr("/,", s[0]) && !strchr("/,", s[len - 1]) &&
+	       !strstr(s, "//") && !strstr(s, ",,") && !strstr(s, "/,") && !strstr(s, ",/");
+}
+
 static int cmd_set(struct genl_client *ctl, uint16_t fid, bool json,
 		   const char *iface, const char *ifname, const char *ip_str,
 		   const char *ports_spec, const char *reserve_spec,
-		   const char *ingress_dev, uint32_t budget, uint32_t flags)
+		   const char *ingress_dev, const char *eif_cgroups,
+		   uint32_t budget, uint32_t flags)
 {
 	uint8_t ports[PSNAT_BITMAP_BYTES] = { 0 };
 	uint8_t reserved[PSNAT_BITMAP_BYTES] = { 0 };
-	uint8_t ab_buf[PSNAT_BITMAP_BYTES + 256];
+	uint8_t ab_buf[PSNAT_BITMAP_BYTES + PSNAT_EIF_CGROUPS_LEN + 256];
 	struct nla_buf ab = { .data = ab_buf, .cap = sizeof(ab_buf), .len = 0 };
 	struct in_addr addr = { 0 };
 	unsigned int count = 0;
@@ -792,6 +835,10 @@ static int cmd_set(struct genl_client *ctl, uint16_t fid, bool json,
 
 	if (ingress_dev && validate_ifname(ingress_dev) != 0)
 		return 1;
+	if (eif_cgroups && !eif_cgroups_valid(eif_cgroups)) {
+		fprintf(stderr, "ERROR: invalid --eif-cgroups '%s'\n", eif_cgroups);
+		return 1;
+	}
 
 	if (!ports_spec) {
 		if (reserve_spec) {
@@ -825,6 +872,7 @@ static int cmd_set(struct genl_client *ctl, uint16_t fid, bool json,
 	    (!is_masq && nla_put(&ab, PSNAT_ATTR_PUBLIC_IP, &addr.s_addr, sizeof(addr.s_addr)) != 0) ||
 	    (send_bitmap && nla_put(&ab, PSNAT_ATTR_PORT_BITMAP, ports, sizeof(ports)) != 0) ||
 	    (ingress_dev && nla_put_string(&ab, PSNAT_ATTR_INGRESS_IFNAME, ingress_dev) != 0) ||
+	    (eif_cgroups && nla_put_string(&ab, PSNAT_ATTR_EIF_CGROUPS, eif_cgroups) != 0) ||
 	    (budget > 0 && nla_put_u32(&ab, PSNAT_ATTR_BUDGET, budget) != 0) ||
 	    (flags && nla_put_u32(&ab, PSNAT_ATTR_FLAGS, flags) != 0))
 		return 1;
@@ -856,6 +904,8 @@ static int cmd_set(struct genl_client *ctl, uint16_t fid, bool json,
 		       is_masq ? "true" : "false",
 		       (flags & PSNAT_POLICY_F_GATEWAY_ONLY) ? "true" : "false");
 		printf(",\"eif_udp\":%s", (flags & PSNAT_POLICY_F_EIF_UDP) ? "true" : "false");
+		if (eif_cgroups)
+			print_eif_cgroups_json(eif_cgroups);
 		if (ingress_dev) {
 			printf(",\"ingress_dev\":");
 			print_json_string(ingress_dev);
@@ -872,6 +922,8 @@ static int cmd_set(struct genl_client *ctl, uint16_t fid, bool json,
 			printf(" eim=udp");
 		if (flags & PSNAT_POLICY_F_EIF_UDP)
 			printf(" eif=udp");
+		if (eif_cgroups)
+			printf(" eif_cgroups=%s", eif_cgroups);
 		if (flags & PSNAT_POLICY_F_ECMP)
 			printf(" ecmp=on");
 		if (flags & PSNAT_POLICY_F_GATEWAY_ONLY)
@@ -1183,7 +1235,7 @@ static void usage(FILE *fp)
 {
 	fprintf(fp,
 		"Usage:\n"
-		"  psnat-ctl [--json] set (--ifname NAME | --iface NAME) (--ip IP --ports RANGES | --masquerade [--ports RANGES]) [--reserve RANGES] [--budget N] [--ingress-dev NAME] [--eim [--eif]] [--ecmp] [--gateway-only]\n"
+		"  psnat-ctl [--json] set (--ifname NAME | --iface NAME) (--ip IP --ports RANGES | --masquerade [--ports RANGES]) [--reserve RANGES] [--budget N] [--ingress-dev NAME] [--eim [--eif [--eif-cgroups PATH,...]]] [--ecmp] [--gateway-only]\n"
 		"  psnat-ctl [--json] del (--ifname NAME | --iface NAME)\n"
 		"  psnat-ctl [--json] get [--ifname NAME | --iface NAME] [--show-ports]\n"
 		"  psnat-ctl [--json] stats\n"
@@ -1211,6 +1263,7 @@ int main(int argc, char **argv)
 	const char *ports = NULL;
 	const char *reserve = NULL;
 	const char *ingress_dev = NULL;
+	const char *eif_cgroups = NULL;
 	uint32_t budget = 0, limit = 0;
 	int i = 1;
 
@@ -1273,6 +1326,10 @@ int main(int argc, char **argv)
 			ingress_dev = next_arg(argc, argv, &i, a);
 			if (!ingress_dev)
 				return 1;
+		} else if (strcmp(a, "--eif-cgroups") == 0) {
+			eif_cgroups = next_arg(argc, argv, &i, a);
+			if (!eif_cgroups)
+				return 1;
 		} else if (strcmp(a, "--budget") == 0) {
 			const char *val = next_arg(argc, argv, &i, a);
 			char *end = NULL;
@@ -1324,6 +1381,10 @@ int main(int argc, char **argv)
 		fprintf(stderr, "--eif requires --eim\n");
 		return 1;
 	}
+	if (eif_cgroups && !eif) {
+		fprintf(stderr, "ERROR: --eif-cgroups requires --eif\n");
+		return 1;
+	}
 	if ((eim || eif || ecmp || masquerade || gateway_only || ingress_dev ||
 	     ip || ports || reserve || budget > 0) &&
 	    strcmp(cmd, "set") != 0) {
@@ -1356,7 +1417,7 @@ int main(int argc, char **argv)
 				 (gateway_only ? PSNAT_POLICY_F_GATEWAY_ONLY : 0);
 
 		rc = cmd_set(&ctl, fid, json, iface, ifname, ip, ports, reserve,
-			     ingress_dev, budget, flags);
+			     ingress_dev, eif_cgroups, budget, flags);
 	} else if (strcmp(cmd, "del") == 0)
 		rc = cmd_del(&ctl, fid, json, iface, ifname);
 	else if (strcmp(cmd, "get") == 0)
