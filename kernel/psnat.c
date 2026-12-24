@@ -72,8 +72,12 @@
 #define PSNAT_ECMP_INFLIGHT_TIMEOUT	((5 * HZ) / 2)
 #define PSNAT_ECMP_DST_BUCKETS		512
 #define PSNAT_ECMP_DST_WAYS		4
-#define PSNAT_ECMP_TOP_PORTS		32
-#define PSNAT_ECMP_CANDIDATES		16
+/* A learned port stays busy for its destination while the flow that measured it
+ * lives, so these bound how many long-lived (proxy) flows per destination can
+ * run before new ones find every preferred port taken and fall back.
+ */
+#define PSNAT_ECMP_TOP_PORTS		128
+#define PSNAT_ECMP_CANDIDATES		PSNAT_ECMP_TOP_PORTS
 #define PSNAT_ECMP_MIN_PORTS		4
 #define PSNAT_ECMP_EXPLORE_DENOM		5
 #define PSNAT_ECMP_REFILL_EXPLORE_DENOM	3
@@ -1231,12 +1235,13 @@ static void psnat_ecmp_record(struct psnat_net *pnet,
 /* Returns number of preferred clean candidate ports copied (0..PSNAT_ECMP_CANDIDATES).
  * Sets *tracked_out = true when dst is actively tracked (even if exploring).
  */
-static unsigned int psnat_ecmp_pick_candidates(struct psnat_net *pnet,
-					      const struct psnat_ecmp_dst_key *dkey,
-					      const u8 *port_bits,
-					      u16 cands[PSNAT_ECMP_CANDIDATES],
-					      bool *tracked_out,
-					      bool *explore_out)
+static noinline_for_stack unsigned int
+psnat_ecmp_pick_candidates(struct psnat_net *pnet,
+			   const struct psnat_ecmp_dst_key *dkey,
+			   const u8 *port_bits,
+			   u16 cands[PSNAT_ECMP_CANDIDATES],
+			   bool *tracked_out,
+			   bool *explore_out)
 {
 	struct psnat_ecmp_table *ecmp = smp_load_acquire(&pnet->ecmp);
 	struct psnat_ecmp_dst_bucket *bucket;
@@ -2155,8 +2160,8 @@ struct psnat_candidate_ctx {
 	u16 zone_id;
 	u16 skip_port1;
 	u16 skip_port2;
-	u16 skip_ecmp[PSNAT_ECMP_CANDIDATES];
-	u8 n_skip_ecmp;
+	u16 n_skip_ecmp;
+	const u16 *skip_ecmp; /* busy ECMP candidates, owned by the hook */
 	u8 proto;
 	bool is_icmp;
 	enum psnat_eim_filter eim_filter;
@@ -2355,6 +2360,7 @@ static unsigned int psnat_hook(void *priv, struct sk_buff *skb,
 	const struct rtable *rt;
 	struct nf_nat_range2 range = { 0 };
 	struct psnat_candidate_ctx ctx;
+	u16 cands[PSNAT_ECMP_CANDIDATES];
 	struct psnat_eim_key eim_key;
 	struct psnat_ecmp_dst_key ecmp_dkey;
 	enum psnat_result rc = PSNAT_BUDGET;
@@ -2511,13 +2517,19 @@ static unsigned int psnat_hook(void *priv, struct sk_buff *skb,
 		ecmp_dkey.proto = proto;
 
 		if (rc != PSNAT_FOUND) {
-			u16 cands[PSNAT_ECMP_CANDIDATES];
 			bool tracked = false, explore = false;
-			unsigned int n_cands, ci;
+			unsigned int n_cands, n_busy = 0, ci;
 
 			n_cands = psnat_ecmp_pick_candidates(pnet, &ecmp_dkey,
 							    pol->port_bits, cands,
 							    &tracked, &explore);
+			/* Each busy candidate costs a probe. Keep half of an explicit
+			 * budget for the ordinary search so a saturated destination
+			 * cannot drop flows while other ports are free.
+			 */
+			if (n_cands > 0 && !pol->auto_budget)
+				n_cands = min_t(unsigned int, n_cands,
+						max_t(u32, pol->budget / 2, 1));
 			if (n_cands > 0) {
 				if (use_eim)
 					ctx.eim_filter = PSNAT_EIM_FREE_ONLY;
@@ -2532,9 +2544,12 @@ static unsigned int psnat_hook(void *priv, struct sk_buff *skb,
 						ecmp_hit = true;
 						break;
 					}
+					/* Compact in place: n_busy never passes ci. */
 					if (ctx.probes_used > before_probes)
-						ctx.skip_ecmp[ctx.n_skip_ecmp++] = cands[ci];
+						cands[n_busy++] = cands[ci];
 				}
+				ctx.skip_ecmp = cands;
+				ctx.n_skip_ecmp = n_busy;
 				ctx.eim_filter = PSNAT_EIM_ANY;
 				if (!ecmp_hit)
 					ecmp_fallback = true;
