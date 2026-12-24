@@ -75,8 +75,8 @@ msgstr "EIM 让同一局域网 UDP 端点访问不同目标时尽量保持相同
 msgid "Full Cone for Proxy Services"
 msgstr "代理服务的 Full Cone"
 
-msgid "procd service names of proxies on this router (for example nikki). Full Cone then also covers the UDP they send directly for LAN devices. Traffic through a proxy node keeps the NAT type of that node. Any remote host can reach the open UDP ports of these services. Plain DNS queries are left out."
-msgstr "填写本路由器上代理软件的 procd 服务名（例如 nikki）。Full Cone 也会覆盖它们替局域网设备直连发出的 UDP。经代理节点转发的流量，NAT 类型仍由节点决定。任意远端都能访问这些服务已打开的 UDP 端口。普通 DNS 查询除外。"
+msgid "Services on this router that send UDP for LAN devices, such as a transparent proxy. Pick a running service or enter its name. Full Cone then also covers the UDP it sends directly. Traffic through a proxy node keeps the NAT type of that node. Any remote host can reach the open UDP ports of these services. Plain DNS queries are left out."
+msgstr "选择本路由器上替局域网设备收发 UDP 的服务，例如透明代理。可以从正在运行的服务中选，也可以直接填写服务名。Full Cone 也会覆盖这些服务直连发出的 UDP。经代理节点转发的流量，NAT 类型仍由节点决定。任意远端都能访问这些服务已打开的 UDP 端口。普通 DNS 查询除外。"
 
 msgid "Service names may only contain letters, digits, dots, hyphens and underscores."
 msgstr "服务名只能包含字母、数字、点、连字符和下划线。"
@@ -167,6 +167,9 @@ msgstr "ECMP 采样数"
 
 msgid "Targets: %d, Timeouts: %d"
 msgstr "跟踪目标：%d，超时：%d"
+
+msgid "UDP Full Cone"
+msgstr "UDP Full Cone"
 
 msgid "UDP EIM"
 msgstr "UDP EIM"

@@ -75,8 +75,8 @@ msgstr "EIM は、同一 LAN 側 UDP エンドポイントに対し、異なる�
 msgid "Full Cone for Proxy Services"
 msgstr "プロキシサービスの Full Cone"
 
-msgid "procd service names of proxies on this router (for example nikki). Full Cone then also covers the UDP they send directly for LAN devices. Traffic through a proxy node keeps the NAT type of that node. Any remote host can reach the open UDP ports of these services. Plain DNS queries are left out."
-msgstr "このルーター上のプロキシの procd サービス名を指定します（例: nikki）。Full Cone は、これらが LAN 端末のために直接送信する UDP にも適用されます。プロキシノード経由の通信の NAT タイプは、そのノードによって決まります。任意の接続元が、これらのサービスが開いている UDP ポートに到達できます。通常の DNS クエリは対象外です。"
+msgid "Services on this router that send UDP for LAN devices, such as a transparent proxy. Pick a running service or enter its name. Full Cone then also covers the UDP it sends directly. Traffic through a proxy node keeps the NAT type of that node. Any remote host can reach the open UDP ports of these services. Plain DNS queries are left out."
+msgstr "透過プロキシなど、LAN 端末の代わりに UDP を送受信するこのルーター上のサービスを指定します。実行中のサービスから選択するか、サービス名を入力してください。Full Cone は、これらのサービスが直接送信する UDP にも適用されます。プロキシノード経由の通信の NAT タイプは、そのノードによって決まります。任意の接続元が、これらのサービスが開いている UDP ポートに到達できます。通常の DNS クエリは対象外です。"
 
 msgid "Service names may only contain letters, digits, dots, hyphens and underscores."
 msgstr "サービス名に使用できるのは、英数字、ドット、ハイフン、アンダースコアのみです。"
@@ -167,6 +167,9 @@ msgstr "ECMP サンプル数"
 
 msgid "Targets: %d, Timeouts: %d"
 msgstr "追跡宛先: %d、タイムアウト: %d"
+
+msgid "UDP Full Cone"
+msgstr "UDP Full Cone"
 
 msgid "UDP EIM"
 msgstr "UDP EIM"

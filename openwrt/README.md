@@ -71,16 +71,16 @@ Disabling EIF stops new lookups without flushing existing conntrack entries.
 
 #### Full Cone behind a transparent proxy
 
-A transparent proxy such as Nikki takes over the UDP of LAN devices and sends it
-again from its own sockets. Without further settings EIF skips that traffic, and
-NAT tests show address and port-dependent filtering. List the procd service name
-of the proxy to cover it:
+A transparent proxy takes over the UDP of LAN devices and sends it again from
+its own sockets. Without further settings EIF skips that traffic, and NAT tests
+show address and port-dependent filtering. List the service name of the proxy to
+cover it, which is usually the name of its script in `/etc/init.d`:
 
 ```uci
 config policy 'wan'
 	option eim_udp '1'
 	option eif_udp '1'
-	list eif_service 'nikki'
+	list eif_service 'my-proxy'
 ```
 
 In LuCI, use **Full Cone for Proxy Services** below the UDP NAT type.
