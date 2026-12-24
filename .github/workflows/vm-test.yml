@@ -2,12 +2,10 @@ name: KVM module tests
 
 # Loads psnat.ko in a disposable LOCKDEP/PROVE_RCU VM kernel (make vm-test)
 # and runs luci-app-jp-ipoe's live nft <-> kmod backend switch, including the
-# UDP EIM toggle. luci-app-jp-ipoe calls this workflow for its own changes.
+# UDP EIM toggle. luci-app-jp-ipoe calls this workflow for its own changes, and
+# vm-kernel.yml calls it on main once the prebuilt kernel is published.
 
 on:
-  push:
-    branches:
-      - main
   pull_request:
   workflow_dispatch:
     inputs:
@@ -85,6 +83,7 @@ jobs:
           set -eu
           hash="$(cat tools/vm-kernel.config tools/build-vm-kernel.sh | sha256sum | cut -c1-12)"
           asset="vm-kernel-${VM_KERNEL_VERSION}-${hash}.tar.zst"
+          echo "asset=$asset" >> "$GITHUB_OUTPUT"
           base="https://github.com/JohnsonRan/openwrt-psnat/releases/download/ci-vm-kernel"
           if curl -fsSL -o "$RUNNER_TEMP/$asset" "$base/$asset" &&
              curl -fsSL -o "$RUNNER_TEMP/$asset.sha256" "$base/$asset.sha256"; then
@@ -97,14 +96,34 @@ jobs:
           else
             rm -f "$RUNNER_TEMP/$asset" "$RUNNER_TEMP/$asset.sha256"
             echo "hit=false" >> "$GITHUB_OUTPUT"
-            echo "Release asset not found ($asset); will build from source"
+            echo "Release asset not found: $asset"
           fi
 
-      - name: Build VM kernel
+      # A pull request that changes the kernel config has no release asset until
+      # it is merged. Build once and reuse that kernel for its later pushes.
+      - name: Restore cached VM kernel
+        id: cache
         if: steps.kernel.outputs.hit != 'true'
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ runner.temp }}/vm-kernel
+          key: ${{ steps.kernel.outputs.asset }}
+
+      - name: Build VM kernel
+        id: build
+        if: steps.kernel.outputs.hit != 'true' && steps.cache.outputs.cache-hit != 'true'
         env:
           VM_ROOT: ${{ runner.temp }}/vm-kernel
+          VM_KERNEL_PRUNE: '1'
         run: sh tools/build-vm-kernel.sh
+
+      # Before the tests, so a failing test does not cost the kernel.
+      - name: Cache VM kernel
+        if: steps.build.outcome == 'success'
+        uses: actions/cache/save@v6
+        with:
+          path: ${{ runner.temp }}/vm-kernel
+          key: ${{ steps.kernel.outputs.asset }}
 
       # The guest runs as root to insmod; vng shares the host root filesystem.
       - name: Run VM tests
