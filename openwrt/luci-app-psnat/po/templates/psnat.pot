@@ -70,6 +70,15 @@ msgstr ""
 msgid "EIM keeps a stable external UDP port per LAN endpoint across destinations (RFC 4787). Full Cone also lets any remote endpoint reach active forwarded UDP mappings."
 msgstr ""
 
+msgid "Full Cone for Proxy Services"
+msgstr ""
+
+msgid "procd service names of proxies on this router (for example nikki). Full Cone then also covers the UDP they send directly for LAN devices. Traffic through a proxy node keeps the NAT type of that node. Any remote host can reach the open UDP ports of these services. Plain DNS queries are left out."
+msgstr ""
+
+msgid "Service names may only contain letters, digits, dots, hyphens and underscores."
+msgstr ""
+
 msgid "Raw Device Name"
 msgstr ""
 

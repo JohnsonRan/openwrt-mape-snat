@@ -116,6 +116,11 @@ esac
 EOF
 cat > "$TMP/bin/fw4" <<'EOF'
 #!/bin/sh
+if [ "$*" = "-q device pppoe-wan" ]; then
+	[ -n "${MOCK_ZONE-uplink}" ] || exit 1
+	echo "${MOCK_ZONE-uplink}"
+	exit 0
+fi
 printf '%s\n' "$*" >> "$MOCK_FW4_LOG"
 [ "${MOCK_FW4_FAIL:-0}" = 0 ]
 EOF
@@ -125,6 +130,9 @@ sed -e "s|^\\. /lib/functions.sh|. $TMP/lib/functions.sh|" \
     -e "s|^\\. /lib/functions/network.sh|. $TMP/lib/functions/network.sh|" \
     -e "s|^STATE_DIR=\"/var/run\"|STATE_DIR=\"$TMP/run\"|" \
     -e "s|^EIF_TEMPLATE=.*|EIF_TEMPLATE=\"$REPO_DIR/openwrt/psnat/files/psnat-eif.nft\"|" \
+    -e "s|^EIF_INPUT_TEMPLATE=.*|EIF_INPUT_TEMPLATE=\"$REPO_DIR/openwrt/psnat/files/psnat-eif-input.nft\"|" \
+    -e "s|^NFT_CHAIN_POST=.*|NFT_CHAIN_POST=\"$TMP/chain-post\"|" \
+    -e "s|^CGROUP_ROOT=.*|CGROUP_ROOT=\"$TMP/cgroup\"|" \
     "$SYNC_SRC" > "$TMP/psnat-sync"
 chmod +x "$TMP/psnat-sync"
 
@@ -180,6 +188,34 @@ MOCK_FW4_FAIL=1 "$TMP/psnat-sync" apply 2>/dev/null && fail "test1b-fw4-should-f
 MOCK_FW4_LOADED=0 "$TMP/psnat-sync" apply || fail "test1b-fw4-stopped"
 [ -e "$TMP/run/psnat-eif.nft" ] && [ ! -s "$MOCK_FW4_LOG" ] || fail "test1b-fw4-stopped-rule"
 echo "PASS: EIF forward rule follows label support, policy state and fw4 state"
+
+# Test 1c: Router services become cgroup paths, and the input rule is linked into
+# the chain of whatever zone holds the device. Bad names never reach the kernel.
+INPUT_RULE="$TMP/run/psnat-eif-input.nft"
+INPUT_LINK="$TMP/chain-post/input_uplink/90-psnat-eif.nft"
+echo 'UCI_wan_eif_service="nikki bad/../name sing-box"' >> "$MOCK_UCI_SH"
+: > "$MOCK_CTL_LOG"
+: > "$MOCK_FW4_LOG"
+"$TMP/psnat-sync" apply 2>/dev/null || fail "test1c-no-cgroup2"
+grep -Fq -- '--eif --ecmp' "$MOCK_CTL_LOG" && [ ! -e "$INPUT_RULE" ] || fail "test1c-cgroup2-required"
+mkdir -p "$TMP/cgroup"
+: > "$TMP/cgroup/cgroup.controllers"
+MOCK_ZONE='' "$TMP/psnat-sync" apply 2>/dev/null || fail "test1c-no-zone"
+[ ! -e "$TMP/chain-post" ] || fail "test1c-linked-without-zone"
+"$TMP/psnat-sync" apply 2>/dev/null || fail "test1c-apply"
+grep -Fq -- '--eim --eif --eif-cgroups services/nikki,services/sing-box --ecmp' "$MOCK_CTL_LOG" || fail "test1c-flags"
+grep -Fq 'bad/' "$MOCK_CTL_LOG" && fail "test1c-invalid-name-passed"
+[ "$(readlink "$INPUT_LINK")" = "$INPUT_RULE" ] || fail "test1c-link"
+cmp -s "$REPO_DIR/openwrt/psnat/files/psnat-eif-input.nft" "$INPUT_LINK" || fail "test1c-rule"
+[ "$(grep -c 'reload' "$MOCK_FW4_LOG")" = 2 ] || fail "test1c-reload"
+"$TMP/psnat-sync" apply 2>/dev/null || fail "test1c-refresh"
+[ "$(grep -c 'reload' "$MOCK_FW4_LOG")" = 2 ] || fail "test1c-needless-reload"
+MOCK_SET_FAIL=1 "$TMP/psnat-sync" apply 2>/dev/null && fail "test1c-set-should-fail"
+[ -e "$INPUT_RULE" ] || fail "test1c-lost-rule-of-preserved-policy"
+echo 'UCI_wan_eif_service=""' >> "$MOCK_UCI_SH"
+"$TMP/psnat-sync" apply || fail "test1c-off"
+[ ! -e "$INPUT_RULE" ] && [ -e "$TMP/run/psnat-eif.nft" ] || fail "test1c-off-rule"
+echo "PASS: router services map to cgroups and open only the input chain of their zone"
 
 # Test 2: Failed replacement MUST preserve existing managed policy and return nonzero.
 : > "$MOCK_CTL_LOG"

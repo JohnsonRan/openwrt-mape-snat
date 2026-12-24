@@ -110,6 +110,10 @@ def main():
         '"budget":2,"stride":1,"eim_udp":true,"eif_udp":false,"ecmp":false,"masquerade":false,"gateway_only":false}]'), m.to_json([decoded[0]])
     print("PASS: JSON output matches the C client's compact layout")
 
+    listed = m.decode_policy({**complete, m.PSNAT_ATTR_EIF_CGROUPS: b"services/a,services/b\0"})
+    assert listed["eif_cgroups"] == ["services/a", "services/b"] and "eif_cgroups" not in decoded[0], listed
+    print("PASS: router services covered by EIF decode as a list")
+
     ecmp_ok = {
         m.PSNAT_ATTR_ECMP_PROTO: struct.pack("=B", socket.IPPROTO_UDP),
         m.PSNAT_ATTR_ECMP_DST_IP: socket.inet_pton(socket.AF_INET, "202.141.160.110"),

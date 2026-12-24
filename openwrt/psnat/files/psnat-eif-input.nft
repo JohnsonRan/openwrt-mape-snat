@@ -1,0 +1,2 @@
+# PSNAT_EIF_LABEL is set only while a listed router service owns the port.
+ip protocol udp ct direction original ct state new ct label 127 counter accept comment "PSNAT UDP EIF router service"

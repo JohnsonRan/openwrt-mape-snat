@@ -68,6 +68,37 @@ Other rules assigning this label to UDP DNAT flows could also allow them
 through. Check the counter with `nft list chain inet fw4 forward`.
 Disabling EIF stops new lookups without flushing existing conntrack entries.
 
+#### Full Cone behind a transparent proxy
+
+A transparent proxy such as Nikki takes over the UDP of LAN devices and sends it
+again from its own sockets. Without further settings EIF skips that traffic, and
+NAT tests show address and port-dependent filtering. List the procd service name
+of the proxy to cover it:
+
+```uci
+config policy 'wan'
+	option eim_udp '1'
+	option eif_udp '1'
+	list eif_service 'nikki'
+```
+
+In LuCI, use **Full Cone for Proxy Services** below the UDP NAT type.
+
+- Only UDP that the proxy sends directly is covered. Behind a proxy node, that
+  node decides the NAT type.
+- The proxy has to pass on datagrams from unknown remote hosts.
+- Any remote host can reach the UDP ports which the service has in use on this
+  WAN. Sockets that only send DNS queries to port 53 and connected sockets stay
+  closed, and so do all services that are not listed.
+- The service is recognized by its cgroup, `services/<name>`, so it may restart
+  at any time. This needs cgroup v2, which OpenWrt enables by default except on
+  devices with small flash.
+
+For these services `psnat-sync` also writes `/var/run/psnat-eif-input.nft` and
+links it into the input chain of the firewall zone that holds the WAN device, in
+`/usr/share/nftables.d/chain-post/input_<zone>`. The rule comes after your own
+rules of that zone. Check its counter with `nft list chain inet fw4 input_wan`.
+
 For UCI `proto 'pppoe'` interfaces, `/usr/sbin/psnat-sync` automatically detects
 the underlying physical/VLAN device from `network.<iface>.device` and passes
 `--ingress-dev` so UDP ECMP measurement works even with software flow offloading.

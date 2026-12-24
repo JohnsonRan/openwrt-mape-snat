@@ -84,7 +84,15 @@ define Package/psnat/install
 	$(INSTALL_BIN) ./files/psnat-sync $(1)/usr/sbin/psnat-sync
 	$(INSTALL_DIR) $(1)/usr/share/psnat $(1)/usr/share/nftables.d/chain-post/forward
 	$(INSTALL_DATA) ./files/psnat-eif.nft $(1)/usr/share/psnat/eif.nft
+	$(INSTALL_DATA) ./files/psnat-eif-input.nft $(1)/usr/share/psnat/eif-input.nft
 	$(LN) /var/run/psnat-eif.nft $(1)/usr/share/nftables.d/chain-post/forward/90-psnat-eif.nft
+endef
+
+# psnat-sync creates these links, since the chain is named after the zone.
+define Package/psnat/prerm
+#!/bin/sh
+[ -n "$${IPKG_INSTROOT}" ] || rm -f /usr/share/nftables.d/chain-post/input_*/90-psnat-eif.nft
+exit 0
 endef
 
 $(eval $(call KernelPackage,psnat))

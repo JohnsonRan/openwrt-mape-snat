@@ -2,6 +2,7 @@
 /* Policy & ECMP-aware IPv4 source NAT with pending-claim tracking. */
 #include <linux/atomic.h>
 #include <linux/bitmap.h>
+#include <linux/cgroup.h>
 #include <linux/errno.h>
 #include <linux/icmp.h>
 #include <linux/if_arp.h>
@@ -106,6 +107,7 @@ struct psnat_policy {
 	struct ratelimit_state extend_limit;
 	char ifname[IFNAMSIZ];
 	char ingress_ifname[IFNAMSIZ];
+	char eif_cgroups[PSNAT_EIF_CGROUPS_LEN];
 	__be32 public_ip;
 	u32 flags;
 	u32 count;
@@ -191,6 +193,7 @@ struct psnat_eif_map {
 	__be16 src_port;
 	u16 zone_id;		/* public side */
 	u16 src_zone_id;	/* internal side */
+	bool local;		/* owned by a router socket */
 };
 
 struct psnat_eif_bucket {
@@ -2265,28 +2268,81 @@ static bool psnat_eif_owns(const struct psnat_eif_map *map, const struct nf_conn
 	       map->src_zone_id == nf_ct_zone_id(nf_ct_zone(ct), IP_CT_DIR_ORIGINAL);
 }
 
-/* True if a socket on this router would receive the datagram. Caller holds the
- * RCU read lock.
+/* The socket on this router that would receive the datagram, if any. Caller
+ * holds the RCU read lock.
  */
-static bool psnat_udp_local(struct net *net, __be32 saddr, __be16 sport,
-			    __be32 daddr, __be16 dport, int dif)
+static struct sock *psnat_udp_local(struct net *net, __be32 saddr, __be16 sport,
+				    __be32 daddr, __be16 dport, int dif)
 {
 	return __udp4_lib_lookup(net, saddr, sport, daddr, dport, dif, 0,
-				 net->ipv4.udp_table, NULL) != NULL;
+				 net->ipv4.udp_table, NULL);
+}
+
+/* True if sk was created in a cgroup the policy lists, or below one. Paths are
+ * compared because procd removes the cgroup of a stopped service, so an ID
+ * would no longer match after a restart.
+ */
+static noinline_for_stack bool psnat_eif_sk_allowed(const struct psnat_policy *pol,
+						    struct sock *sk)
+{
+#ifdef CONFIG_SOCK_CGROUP_DATA
+	const char *entry = pol->eif_cgroups;
+	char path[PSNAT_EIF_CGROUPS_LEN + 1];
+	int ret;
+
+	if (!*entry || !sk_fullsock(sk))
+		return false;
+	ret = cgroup_path(sock_cgroup_ptr(&sk->sk_cgrp_data), path, sizeof(path));
+	if (ret < 0 || ret >= sizeof(path))
+		return false;
+	while (*entry) {
+		size_t len = strcspn(entry, ",");
+
+		/* path starts with a slash, entries do not. */
+		if (!strncmp(path + 1, entry, len) &&
+		    (!path[len + 1] || path[len + 1] == '/'))
+			return true;
+		entry += len;
+		if (*entry)
+			entry++;
+	}
+#endif
+	return false;
+}
+
+/* The socket of a locally generated flow that may open a reverse mapping.
+ * A connected socket never receives from another peer. A plain DNS query is
+ * protected by its port being reachable for the server only, so it opens none.
+ */
+static struct sock *psnat_eif_local_owner(const struct psnat_policy *pol,
+					  const struct net *net,
+					  const struct sk_buff *skb,
+					  const struct nf_conn *ct)
+{
+	struct sock *sk = skb->sk;
+
+	if (!pol->eif_cgroups[0] || !sk || !net_eq(sock_net(sk), net) ||
+	    READ_ONCE(sk->sk_state) == TCP_ESTABLISHED ||
+	    ct->tuplehash[IP_CT_DIR_ORIGINAL].tuple.dst.u.udp.port == htons(53) ||
+	    !psnat_eif_sk_allowed(pol, sk))
+		return NULL;
+	return sk;
 }
 
 /* In contrast with ordinary SNAT, the remote endpoint cannot disambiguate two
  * owners of a public UDP endpoint. Those are internal hosts and router sockets.
- * reply is the reply tuple a flow using the port would get.
+ * reply is the reply tuple a flow using the port would get. A router socket may
+ * keep its own port, own is that socket or NULL for a forwarded flow.
  */
 static bool psnat_eif_port_busy(struct psnat_eim_table *table, const struct nf_conn *ct,
 				const struct nf_conntrack_tuple *reply, u16 zone,
-				int ifindex)
+				int ifindex, const struct sock *own_sk)
 {
 	__be32 addr = reply->dst.u3.ip;
 	__be16 port = reply->dst.u.udp.port;
 	struct psnat_eif_bucket *bucket = psnat_eif_bucket(table, addr, port);
 	const struct psnat_eif_map *map;
+	const struct sock *sk;
 	bool live, own = false;
 
 	spin_lock_bh(&bucket->lock);
@@ -2297,8 +2353,9 @@ static bool psnat_eif_port_busy(struct psnat_eim_table *table, const struct nf_c
 	spin_unlock_bh(&bucket->lock);
 	if (live)
 		return !own;
-	return psnat_udp_local(nf_ct_net(ct), reply->src.u3.ip, reply->src.u.udp.port,
-			       addr, port, ifindex);
+	sk = psnat_udp_local(nf_ct_net(ct), reply->src.u3.ip, reply->src.u.udp.port,
+			     addr, port, ifindex);
+	return sk && sk != own_sk;
 }
 
 /* Best effort: a full table only makes the mapping lifetime less exact.
@@ -2341,7 +2398,8 @@ static bool psnat_eif_track_locked(struct psnat_eim_table *table,
  * to another endpoint or the table is full, the flow stays ordinary SNAT.
  */
 static void psnat_eif_publish(struct psnat_eim_table *table, struct nf_conn *ct,
-			      const struct psnat_policy *pol, int ifindex, u16 zone)
+			      const struct psnat_policy *pol, int ifindex, u16 zone,
+			      bool local)
 {
 	const struct nf_conntrack_tuple *orig = &ct->tuplehash[IP_CT_DIR_ORIGINAL].tuple;
 	const struct nf_conntrack_tuple *reply = &ct->tuplehash[IP_CT_DIR_REPLY].tuple;
@@ -2377,6 +2435,7 @@ static void psnat_eif_publish(struct psnat_eim_table *table, struct nf_conn *ct,
 	}
 	map->policy_id = pol->id;
 	map->ifindex = ifindex;
+	map->local = local;
 	if (!psnat_eif_track_locked(table, map, ct, false, &retired) &&
 	    hlist_empty(&map->flows))
 		psnat_eif_free_map(table, map, &retired);
@@ -2385,7 +2444,7 @@ out:
 	psnat_eif_put_retired(&retired);
 }
 
-/* Reserved by the fw4 forward rule shipped in the psnat package. */
+/* Reserved by the fw4 rules shipped in the psnat package. */
 #define PSNAT_EIF_LABEL 127
 
 static unsigned int psnat_eif_dnat(void *priv, struct sk_buff *skb,
@@ -2400,6 +2459,8 @@ static unsigned int psnat_eif_dnat(void *priv, struct sk_buff *skb,
 	enum ip_conntrack_info info;
 	struct nf_conn *ct = nf_ct_get(skb, &info);
 	HLIST_HEAD(retired);
+	struct sock *sk;
+	bool local = false;
 	u16 zone;
 
 	if (!state->in || !ct || info != IP_CT_NEW || nf_ct_protonum(ct) != IPPROTO_UDP ||
@@ -2420,18 +2481,37 @@ static unsigned int psnat_eif_dnat(void *priv, struct sk_buff *skb,
 		range.flags = NF_NAT_RANGE_MAP_IPS | NF_NAT_RANGE_PROTO_SPECIFIED;
 		range.min_addr.ip = range.max_addr.ip = map->src_ip;
 		range.min_proto.udp.port = range.max_proto.udp.port = map->src_port;
+		local = map->local;
 	}
 	spin_unlock_bh(&bucket->lock);
-	/* A service opened after the mapping keeps its own traffic. */
-	if (!range.flags ||
-	    psnat_udp_local(state->net, tuple->src.u3.ip, tuple->src.u.udp.port,
-			    tuple->dst.u3.ip, tuple->dst.u.udp.port,
-			    state->in->ifindex))
+	if (!range.flags)
 		return NF_ACCEPT;
-	if (nf_nat_setup_info(ct, &range, NF_NAT_MANIP_DST) != NF_ACCEPT)
-		return NF_DROP;
+	sk = psnat_udp_local(state->net, tuple->src.u3.ip, tuple->src.u.udp.port,
+			     tuple->dst.u3.ip, tuple->dst.u.udp.port,
+			     state->in->ifindex);
+	if (sk) {
+		/* A service opened after the mapping keeps its own traffic. The
+		 * owner of the mapping needs no translation on its own port.
+		 */
+		if (!local || range.min_proto.udp.port != tuple->dst.u.udp.port ||
+		    !psnat_eif_sk_allowed(pol, sk))
+			return NF_ACCEPT;
+	} else {
+		/* Another program may have taken over the port since. */
+		if (local) {
+			sk = psnat_udp_local(state->net, tuple->src.u3.ip,
+					     tuple->src.u.udp.port,
+					     range.min_addr.ip,
+					     range.min_proto.udp.port,
+					     state->in->ifindex);
+			if (!sk || !psnat_eif_sk_allowed(pol, sk))
+				return NF_ACCEPT;
+		}
+		if (nf_nat_setup_info(ct, &range, NF_NAT_MANIP_DST) != NF_ACCEPT)
+			return NF_DROP;
+	}
 #ifdef CONFIG_NF_CONNTRACK_LABELS
-	if (ct->status & IPS_DST_NAT) {
+	if (local || (ct->status & IPS_DST_NAT)) {
 		struct nf_conn_labels *labels = nf_ct_labels_find(ct);
 
 		/* Only extend unconfirmed EIF flows. NAT setup may move ct->ext. */
@@ -2460,7 +2540,6 @@ static int psnat_eif_inbound_to(struct nf_conn *ct, void *data)
 	struct nf_conn_labels *labels;
 
 	if (nf_ct_l3num(ct) != NFPROTO_IPV4 || nf_ct_protonum(ct) != IPPROTO_UDP ||
-	    !(ct->status & IPS_DST_NAT) ||
 	    ct->tuplehash[IP_CT_DIR_ORIGINAL].tuple.dst.u3.ip != *ip)
 		return 0;
 	labels = nf_ct_labels_find(ct);
@@ -2646,6 +2725,7 @@ struct psnat_candidate_ctx {
 	enum psnat_eim_filter eim_filter;
 	bool eif;	/* flow will open a reverse mapping */
 	bool eif_share;	/* no exclusive port left: allow ordinary sharing */
+	const struct sock *eif_sk; /* router socket opening the mapping, if any */
 	int ifindex;
 	u32 eif_skipped;
 	u32 probes_used;
@@ -2691,7 +2771,8 @@ static int psnat_try_claim_port(unsigned short port, void *data)
 
 	/* Like the EIM filter, a port skipped here does not use up a probe. */
 	if (c->eif && !c->eif_share &&
-	    psnat_eif_port_busy(c->eim, c->ct, &c->reply, c->zone_id, c->ifindex)) {
+	    psnat_eif_port_busy(c->eim, c->ct, &c->reply, c->zone_id, c->ifindex,
+				c->eif_sk)) {
 		c->eif_skipped++;
 		return 1;
 	}
@@ -2967,11 +3048,16 @@ static unsigned int psnat_hook(void *priv, struct sk_buff *skb,
 	ctx.is_icmp = (proto == IPPROTO_ICMP);
 	ctx.probe_limit = pol->budget;
 	ctx.ifindex = state->out->ifindex;
-	/* Only forwarded UDP creates an inbound mapping. Exclude router sockets,
-	 * hairpin traffic and flows already translated by port forwards.
+	/* Forwarded UDP creates an inbound mapping, and so do the router services
+	 * the policy lists. Exclude other router sockets, hairpin traffic and flows
+	 * already translated by port forwards.
 	 */
-	ctx.eif = ctx.eim && (pol->flags & PSNAT_POLICY_F_EIF_UDP) && skb->skb_iif &&
+	ctx.eif = ctx.eim && (pol->flags & PSNAT_POLICY_F_EIF_UDP) &&
 		  skb->skb_iif != state->out->ifindex && !(ct->status & IPS_DST_NAT);
+	if (ctx.eif && !skb->skb_iif) {
+		ctx.eif_sk = psnat_eif_local_owner(pol, state->net, skb, ct);
+		ctx.eif = ctx.eif_sk != NULL;
+	}
 
 	/* EIM lookup runs before ECMP so existing UDP endpoint bindings always
 	 * keep RFC 4787 endpoint-independent mapping; brand-new UDP sockets
@@ -3221,7 +3307,8 @@ static unsigned int psnat_hook(void *priv, struct sk_buff *skb,
 
 	ret = nf_nat_setup_info(ct, &range, NF_NAT_MANIP_SRC);
 	if (ret == NF_ACCEPT && ctx.eif)
-		psnat_eif_publish(ctx.eim, ct, pol, state->out->ifindex, ctx.zone_id);
+		psnat_eif_publish(ctx.eim, ct, pol, state->out->ifindex, ctx.zone_id,
+				  ctx.eif_sk != NULL);
 	rcu_read_unlock();
 
 	if (ret != NF_ACCEPT) {
@@ -3274,6 +3361,8 @@ static const struct nla_policy psnat_policy[PSNAT_ATTR_MAX + 1] = {
 	[PSNAT_ATTR_BUDGET]		= { .type = NLA_U32 },
 	[PSNAT_ATTR_FLAGS]		= { .type = NLA_U32 },
 	[PSNAT_ATTR_INGRESS_IFNAME]	= { .type = NLA_NUL_STRING, .len = IFNAMSIZ - 1 },
+	[PSNAT_ATTR_EIF_CGROUPS]	= { .type = NLA_NUL_STRING,
+				    .len = PSNAT_EIF_CGROUPS_LEN - 1 },
 };
 
 static int psnat_ensure_hook_locked(struct net *net, struct psnat_net *pnet)
@@ -3366,12 +3455,31 @@ static int psnat_parse_selector(struct genl_info *info, bool *by_ifindex,
 	return 0;
 }
 
+/* Every path needs at least one component and no empty ones. */
+static bool psnat_eif_cgroups_valid(const char *s)
+{
+	bool empty = true;
+
+	for (;; s++) {
+		if (*s && *s != ',' && *s != '/') {
+			empty = false;
+			continue;
+		}
+		if (empty)
+			return false;
+		if (!*s)
+			return true;
+		empty = true;
+	}
+}
+
 static int psnat_cmd_set_policy(struct sk_buff *skb, struct genl_info *info)
 {
 	struct net *net = genl_info_net(info);
 	struct psnat_net *pnet = net_generic(net, psnat_net_id);
 	struct psnat_policy *pol, *old;
 	const u8 *bits = NULL;
+	const char *eif_cgroups = NULL;
 	char ifname[IFNAMSIZ];
 	char ingress_ifname[IFNAMSIZ] = "";
 	bool by_ifindex = false, is_masq;
@@ -3396,6 +3504,14 @@ static int psnat_cmd_set_policy(struct sk_buff *skb, struct genl_info *info)
 	/* Labels mark inbound flows for the firewall and for address cleanup. */
 	if ((flags & PSNAT_POLICY_F_EIF_UDP) && !IS_ENABLED(CONFIG_NF_CONNTRACK_LABELS))
 		return -EOPNOTSUPP;
+	if (info->attrs[PSNAT_ATTR_EIF_CGROUPS]) {
+		eif_cgroups = nla_data(info->attrs[PSNAT_ATTR_EIF_CGROUPS]);
+		if (!(flags & PSNAT_POLICY_F_EIF_UDP) ||
+		    !psnat_eif_cgroups_valid(eif_cgroups))
+			return -EINVAL;
+		if (!IS_ENABLED(CONFIG_SOCK_CGROUP_DATA))
+			return -EOPNOTSUPP;
+	}
 
 	if (info->attrs[PSNAT_ATTR_PUBLIC_IP])
 		public_ip = nla_get_be32(info->attrs[PSNAT_ATTR_PUBLIC_IP]);
@@ -3448,6 +3564,8 @@ static int psnat_cmd_set_policy(struct sk_buff *skb, struct genl_info *info)
 	pol->ifindex = ifindex;
 	strscpy(pol->ifname, ifname, IFNAMSIZ);
 	strscpy(pol->ingress_ifname, ingress_ifname, IFNAMSIZ);
+	if (eif_cgroups)
+		strscpy(pol->eif_cgroups, eif_cgroups, sizeof(pol->eif_cgroups));
 	pol->public_ip = public_ip;
 	pol->flags = flags;
 	pol->count = count;
@@ -3610,6 +3728,9 @@ static int psnat_fill_policy(struct sk_buff *skb, u32 portid, u32 seq, int flags
 
 	if (pol->ingress_ifname[0] &&
 	    nla_put_string(skb, PSNAT_ATTR_INGRESS_IFNAME, pol->ingress_ifname))
+		goto too_small;
+	if (pol->eif_cgroups[0] &&
+	    nla_put_string(skb, PSNAT_ATTR_EIF_CGROUPS, pol->eif_cgroups))
 		goto too_small;
 
 	if (cmd == PSNAT_CMD_GET_POLICY_DETAIL) {

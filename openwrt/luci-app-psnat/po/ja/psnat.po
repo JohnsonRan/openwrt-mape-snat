@@ -72,6 +72,15 @@ msgstr "Full Cone（EIM + EIF）"
 msgid "EIM keeps a stable external UDP port per LAN endpoint across destinations (RFC 4787). Full Cone also lets any remote endpoint reach active forwarded UDP mappings."
 msgstr "EIM は、同一 LAN 側 UDP エンドポイントに対し、異なる宛先でも同じ外部ポートを維持します（RFC 4787）。Full Cone では、有効な UDP 転送マッピングへの任意の接続元からの着信も許可します。"
 
+msgid "Full Cone for Proxy Services"
+msgstr "プロキシサービスの Full Cone"
+
+msgid "procd service names of proxies on this router (for example nikki). Full Cone then also covers the UDP they send directly for LAN devices. Traffic through a proxy node keeps the NAT type of that node. Any remote host can reach the open UDP ports of these services. Plain DNS queries are left out."
+msgstr "このルーター上のプロキシの procd サービス名を指定します（例: nikki）。Full Cone は、これらが LAN 端末のために直接送信する UDP にも適用されます。プロキシノード経由の通信の NAT タイプは、そのノードによって決まります。任意の接続元が、これらのサービスが開いている UDP ポートに到達できます。通常の DNS クエリは対象外です。"
+
+msgid "Service names may only contain letters, digits, dots, hyphens and underscores."
+msgstr "サービス名に使用できるのは、英数字、ドット、ハイフン、アンダースコアのみです。"
+
 msgid "Raw Device Name"
 msgstr "デバイス名（直接指定）"
 
