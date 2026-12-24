@@ -3,7 +3,7 @@ include $(TOPDIR)/rules.mk
 include $(INCLUDE_DIR)/kernel.mk
 
 PKG_NAME:=psnat
-PKG_VERSION:=0.6.0
+PKG_VERSION:=0.7.0
 PKG_RELEASE:=1
 PKG_LICENSE:=GPL-2.0-only
 PKG_EXTMOD_SUBDIRS:=kmod
@@ -14,6 +14,7 @@ define KernelPackage/psnat
   SUBMENU:=Netfilter Extensions
   TITLE:=Policy & ECMP-aware IPv4 source NAT kernel module
   DEPENDS:=+kmod-nf-conntrack +kmod-nf-nat
+  KCONFIG:=CONFIG_NF_CONNTRACK_LABELS=y
   FILES:=$(PKG_BUILD_DIR)/kmod/psnat.ko
   AUTOLOAD:=$(call AutoProbe,psnat)
 endef
@@ -81,6 +82,9 @@ define Package/psnat/install
 	$(INSTALL_BIN) ./files/psnat.init $(1)/etc/init.d/psnat
 	$(INSTALL_DATA) ./files/psnat.hotplug $(1)/etc/hotplug.d/iface/95-psnat
 	$(INSTALL_BIN) ./files/psnat-sync $(1)/usr/sbin/psnat-sync
+	$(INSTALL_DIR) $(1)/usr/share/psnat $(1)/usr/share/nftables.d/chain-post/forward
+	$(INSTALL_DATA) ./files/psnat-eif.nft $(1)/usr/share/psnat/eif.nft
+	$(LN) /var/run/psnat-eif.nft $(1)/usr/share/nftables.d/chain-post/forward/90-psnat-eif.nft
 endef
 
 $(eval $(call KernelPackage,psnat))

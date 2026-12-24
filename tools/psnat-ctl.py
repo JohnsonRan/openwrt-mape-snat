@@ -86,6 +86,7 @@ PSNAT_POLICY_F_EIM_UDP = 1 << 0
 PSNAT_POLICY_F_ECMP = 1 << 1
 PSNAT_POLICY_F_MASQUERADE = 1 << 2
 PSNAT_POLICY_F_GATEWAY_ONLY = 1 << 3
+PSNAT_POLICY_F_EIF_UDP = 1 << 4
 
 STAT_NAMES = {
     PSNAT_ATTR_STAT_SELECTED: "selected",
@@ -285,6 +286,7 @@ def decode_policy(attrs: dict[int, bytes]) -> dict[str, object]:
     out["stride"] = struct.unpack("=I", attrs[PSNAT_ATTR_STRIDE])[0]
     flags = struct.unpack("=I", attrs[PSNAT_ATTR_FLAGS])[0]
     out["eim_udp"] = bool(flags & PSNAT_POLICY_F_EIM_UDP)
+    out["eif_udp"] = bool(flags & PSNAT_POLICY_F_EIF_UDP)
     out["ecmp"] = bool(flags & PSNAT_POLICY_F_ECMP)
     out["masquerade"] = bool(flags & PSNAT_POLICY_F_MASQUERADE)
     out["gateway_only"] = bool(flags & PSNAT_POLICY_F_GATEWAY_ONLY)
@@ -330,7 +332,7 @@ def format_policy_text(item: dict[str, object]) -> str:
     eim_str = "udp" if item.get("eim_udp") else "off"
     ecmp_str = "on" if item.get("ecmp") else "off"
     ip_str = "masquerade" if item.get("masquerade") else item["public_ip"]
-    extra = ""
+    extra = " eif=udp" if item.get("eif_udp") else ""
     if item.get("gateway_only"):
         extra += " gateway=only"
     if item.get("ingress_dev"):
@@ -381,6 +383,7 @@ def main() -> int:
     p_set.add_argument("--budget", default="0", help="Max probe budget (0 = module default)")
     p_set.add_argument("--ingress-dev", default=None, help="Explicit ingress netdev for PPPoE/offload ECMP measurement")
     p_set.add_argument("--eim", action="store_true", help="Enable UDP endpoint-independent mapping")
+    p_set.add_argument("--eif", action="store_true", help="Allow inbound UDP to active mappings (requires --eim)")
     p_set.add_argument("--ecmp", action="store_true", help="Enable passive TCP+UDP ECMP port selection")
     p_set.add_argument("--masquerade", action="store_true", help="Use dynamic egress IPv4 (PPPoE/DHCP/bypass router)")
     p_set.add_argument("--gateway-only", action="store_true", help="Only match gateway-routed public IPv4 destinations (bypass router)")
@@ -457,6 +460,7 @@ def main() -> int:
             if args.budget > 0:
                 attrs.append((PSNAT_ATTR_BUDGET, struct.pack("=I", args.budget)))
             flags = ((PSNAT_POLICY_F_EIM_UDP if args.eim else 0) |
+                     (PSNAT_POLICY_F_EIF_UDP if args.eif else 0) |
                      (PSNAT_POLICY_F_ECMP if args.ecmp else 0) |
                      (PSNAT_POLICY_F_MASQUERADE if is_masq else 0) |
                      (PSNAT_POLICY_F_GATEWAY_ONLY if args.gateway_only else 0))
@@ -469,6 +473,7 @@ def main() -> int:
                 "public_ip": "0.0.0.0" if is_masq else args.ip,
                 "port_count": port_count,
                 "eim_udp": bool(flags & PSNAT_POLICY_F_EIM_UDP),
+                "eif_udp": bool(flags & PSNAT_POLICY_F_EIF_UDP),
                 "ecmp": bool(flags & PSNAT_POLICY_F_ECMP),
                 "masquerade": is_masq,
                 "gateway_only": bool(flags & PSNAT_POLICY_F_GATEWAY_ONLY),
@@ -479,6 +484,7 @@ def main() -> int:
             print(to_json(res) if args.json else
                   f"set {sel_label} ip={ip_disp} ports={port_count}" +
                   (" eim=udp" if (flags & PSNAT_POLICY_F_EIM_UDP) else "") +
+                  (" eif=udp" if (flags & PSNAT_POLICY_F_EIF_UDP) else "") +
                   (" ecmp=on" if (flags & PSNAT_POLICY_F_ECMP) else "") +
                   (" gateway=only" if (flags & PSNAT_POLICY_F_GATEWAY_ONLY) else "") +
                   (f" ingress={args.ingress_dev}" if args.ingress_dev else ""))

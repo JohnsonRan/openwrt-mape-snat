@@ -684,6 +684,7 @@ static void print_policy_json(const struct policy_record *rec)
 	       (rec->flags & PSNAT_POLICY_F_ECMP) ? "true" : "false",
 	       (rec->flags & PSNAT_POLICY_F_MASQUERADE) ? "true" : "false",
 	       (rec->flags & PSNAT_POLICY_F_GATEWAY_ONLY) ? "true" : "false");
+	printf(",\"eif_udp\":%s", (rec->flags & PSNAT_POLICY_F_EIF_UDP) ? "true" : "false");
 	if (rec->has_ingress) {
 		printf(",\"ingress_dev\":");
 		print_json_string(rec->ingress_ifname);
@@ -722,6 +723,8 @@ static void print_policy_text(const struct policy_record *rec)
 		       (rec->flags & PSNAT_POLICY_F_EIM_UDP) ? "udp" : "off",
 		       (rec->flags & PSNAT_POLICY_F_ECMP) ? "on" : "off");
 	}
+	if (rec->flags & PSNAT_POLICY_F_EIF_UDP)
+		printf(" eif=udp");
 	if (rec->flags & PSNAT_POLICY_F_GATEWAY_ONLY)
 		printf(" gateway=only");
 	if (rec->has_ingress)
@@ -852,6 +855,7 @@ static int cmd_set(struct genl_client *ctl, uint16_t fid, bool json,
 		       (flags & PSNAT_POLICY_F_ECMP) ? "true" : "false",
 		       is_masq ? "true" : "false",
 		       (flags & PSNAT_POLICY_F_GATEWAY_ONLY) ? "true" : "false");
+		printf(",\"eif_udp\":%s", (flags & PSNAT_POLICY_F_EIF_UDP) ? "true" : "false");
 		if (ingress_dev) {
 			printf(",\"ingress_dev\":");
 			print_json_string(ingress_dev);
@@ -866,6 +870,8 @@ static int cmd_set(struct genl_client *ctl, uint16_t fid, bool json,
 			printf("set %s (ifindex=%u) ip=%s ports=%u", iface, ifindex, ip_disp, count);
 		if (flags & PSNAT_POLICY_F_EIM_UDP)
 			printf(" eim=udp");
+		if (flags & PSNAT_POLICY_F_EIF_UDP)
+			printf(" eif=udp");
 		if (flags & PSNAT_POLICY_F_ECMP)
 			printf(" ecmp=on");
 		if (flags & PSNAT_POLICY_F_GATEWAY_ONLY)
@@ -1177,7 +1183,7 @@ static void usage(FILE *fp)
 {
 	fprintf(fp,
 		"Usage:\n"
-		"  psnat-ctl [--json] set (--ifname NAME | --iface NAME) (--ip IP --ports RANGES | --masquerade [--ports RANGES]) [--reserve RANGES] [--budget N] [--ingress-dev NAME] [--eim] [--ecmp] [--gateway-only]\n"
+		"  psnat-ctl [--json] set (--ifname NAME | --iface NAME) (--ip IP --ports RANGES | --masquerade [--ports RANGES]) [--reserve RANGES] [--budget N] [--ingress-dev NAME] [--eim [--eif]] [--ecmp] [--gateway-only]\n"
 		"  psnat-ctl [--json] del (--ifname NAME | --iface NAME)\n"
 		"  psnat-ctl [--json] get [--ifname NAME | --iface NAME] [--show-ports]\n"
 		"  psnat-ctl [--json] stats\n"
@@ -1196,7 +1202,7 @@ static const char *next_arg(int argc, char **argv, int *i, const char *opt)
 
 int main(int argc, char **argv)
 {
-	bool json = false, show_ports = false, eim = false, ecmp = false;
+	bool json = false, show_ports = false, eim = false, eif = false, ecmp = false;
 	bool masquerade = false, gateway_only = false;
 	const char *cmd = NULL;
 	const char *iface = NULL;
@@ -1235,6 +1241,8 @@ int main(int argc, char **argv)
 			show_ports = true;
 		} else if (strcmp(a, "--eim") == 0) {
 			eim = true;
+		} else if (strcmp(a, "--eif") == 0) {
+			eif = true;
 		} else if (strcmp(a, "--ecmp") == 0) {
 			ecmp = true;
 		} else if (strcmp(a, "--masquerade") == 0) {
@@ -1312,7 +1320,11 @@ int main(int argc, char **argv)
 		fprintf(stderr, "ERROR: --limit is only valid with ecmp\n");
 		return 1;
 	}
-	if ((eim || ecmp || masquerade || gateway_only || ingress_dev ||
+	if (eif && !eim) {
+		fprintf(stderr, "--eif requires --eim\n");
+		return 1;
+	}
+	if ((eim || eif || ecmp || masquerade || gateway_only || ingress_dev ||
 	     ip || ports || reserve || budget > 0) &&
 	    strcmp(cmd, "set") != 0) {
 		fprintf(stderr, "ERROR: policy options are only valid with set\n");
@@ -1338,6 +1350,7 @@ int main(int argc, char **argv)
 
 	if (strcmp(cmd, "set") == 0) {
 		uint32_t flags = (eim ? PSNAT_POLICY_F_EIM_UDP : 0) |
+				 (eif ? PSNAT_POLICY_F_EIF_UDP : 0) |
 				 (ecmp ? PSNAT_POLICY_F_ECMP : 0) |
 				 (masquerade ? PSNAT_POLICY_F_MASQUERADE : 0) |
 				 (gateway_only ? PSNAT_POLICY_F_GATEWAY_ONLY : 0);

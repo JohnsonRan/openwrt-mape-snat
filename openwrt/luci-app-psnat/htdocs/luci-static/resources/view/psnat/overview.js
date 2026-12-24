@@ -163,11 +163,26 @@ return view.extend({
 		o.rmempty = false;
 		o.editable = true;
 
-		o = s.taboption('general', form.Flag, 'eim_udp', _('UDP EIM (Full-Cone)'),
-			_('Keep a stable external UDP port per LAN endpoint across destinations (RFC 4787 Endpoint-Independent Mapping).'));
-		o.default = '0';
+		/* One choice for eim_udp and eif_udp, since EIF needs EIM. */
+		o = s.taboption('general', form.ListValue, '_udp_nat', _('UDP NAT Type'),
+			_('EIM keeps a stable external UDP port per LAN endpoint across destinations (RFC 4787). Full Cone also lets any remote endpoint reach active forwarded UDP mappings.'));
+		o.value('off', _('Off'));
+		o.value('eim', _('EIM'));
+		o.value('eif', _('Full Cone (EIM + EIF)'));
+		o.default = 'off';
 		o.rmempty = false;
 		o.editable = true;
+		o.load = function(section_id) {
+			var on = function(option) {
+				return /^(1|on|true|yes|enabled)$/.test(uci.get('psnat', section_id, option) || '');
+			};
+
+			return !on('eim_udp') ? 'off' : (on('eif_udp') ? 'eif' : 'eim');
+		};
+		o.write = function(section_id, value) {
+			uci.set('psnat', section_id, 'eim_udp', value === 'off' ? '0' : '1');
+			uci.set('psnat', section_id, 'eif_udp', value === 'eif' ? '1' : '0');
+		};
 
 		o = s.taboption('advanced', form.Value, 'device', _('Raw Device Name'),
 			_('Optional explicit Linux netdevice name (for example pppoe-wan, eth0, or br-lan). Overrides the Network Interface lookup when set.'));
@@ -378,6 +393,7 @@ return view.extend({
 				if (p.masquerade) badges.push(E('span', { 'class': 'psnat-badge' }, [ txt(_('Masquerade')) ]));
 				if (p.ecmp) badges.push(E('span', { 'class': 'psnat-badge' }, [ txt('ECMP') ]));
 				if (p.eim_udp) badges.push(E('span', { 'class': 'psnat-badge' }, [ txt('UDP EIM') ]));
+				if (p.eif_udp) badges.push(E('span', { 'class': 'psnat-badge' }, [ txt('UDP EIF') ]));
 				if (p.gateway_only) badges.push(E('span', { 'class': 'psnat-badge' }, [ txt(_('Gateway Only')) ]));
 				if (badges.length === 0) badges.push(E('span', {}, [ txt('-') ]));
 
