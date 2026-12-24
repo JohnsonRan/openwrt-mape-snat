@@ -1,13 +1,13 @@
-name: Build CI VM kernel
+name: VM kernel and module tests
+
+# On main, publish the prebuilt VM kernel first if its inputs changed, then run
+# the module tests with it. As separate workflows they started together, and the
+# tests built the same kernel again because the asset was not there yet.
 
 on:
   push:
     branches:
       - main
-    paths:
-      - tools/vm-kernel.config
-      - tools/build-vm-kernel.sh
-      - .github/workflows/vm-kernel.yml
   workflow_dispatch:
     inputs:
       force:
@@ -16,11 +16,7 @@ on:
         default: false
 
 permissions:
-  contents: write
-
-concurrency:
-  group: ci-vm-kernel
-  cancel-in-progress: false
+  contents: read
 
 env:
   VM_KERNEL_VERSION: 6.18.67
@@ -31,6 +27,11 @@ jobs:
     name: Build and publish VM kernel asset
     runs-on: ubuntu-latest
     timeout-minutes: 90
+    permissions:
+      contents: write
+    concurrency:
+      group: ci-vm-kernel
+      cancel-in-progress: false
     steps:
       - uses: actions/checkout@v7
 
@@ -96,3 +97,10 @@ jobs:
               vm-kernel-*) gh release delete-asset "$VM_KERNEL_RELEASE" "$old" --yes ;;
             esac
           done
+
+  # Without a published kernel, the tests still build their own.
+  vm-test:
+    name: Module tests
+    needs: build-kernel
+    if: ${{ !cancelled() }}
+    uses: ./.github/workflows/vm-test.yml
