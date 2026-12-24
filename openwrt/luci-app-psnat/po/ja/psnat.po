@@ -57,17 +57,20 @@ msgstr "バイパスルーター（ゲートウェイ経由のみ）"
 msgid "Only process gateway-routed public IPv4 destinations and skip same-subnet LAN and private/CGNAT ranges. Enable this when attaching to br-lan on a single-arm bypass router."
 msgstr "ゲートウェイ経由のグローバル IPv4 宛先のみを対象とし、同一サブネットの LAN およびプライベート/CGNAT 帯域を除外します。バイパスルーターの br-lan に適用する際に有効にしてください。"
 
-msgid "UDP EIF (Full Cone)"
-msgstr "UDP EIF（フルコーン）"
+msgid "UDP NAT Type"
+msgstr "UDP NAT タイプ"
 
-msgid "UDP EIF"
-msgstr "UDP EIF"
+msgid "Off"
+msgstr "オフ"
 
-msgid "Allow any remote endpoint to reach active forwarded UDP mappings. Requires UDP EIM."
-msgstr "有効な UDP 転送マッピングへの任意の接続元からの着信を許可します。UDP EIM が必要です。"
+msgid "EIM"
+msgstr "EIM"
 
-msgid "Keep a stable external UDP port per LAN endpoint across destinations (RFC 4787 Endpoint-Independent Mapping)."
-msgstr "同一 LAN 側 UDP エンドポイントに対し、異なる宛先でも同じ外部ポートを維持します（RFC 4787 エンドポイント非依存マッピング）。"
+msgid "Full Cone (EIM + EIF)"
+msgstr "Full Cone（EIM + EIF）"
+
+msgid "EIM keeps a stable external UDP port per LAN endpoint across destinations (RFC 4787). Full Cone also lets any remote endpoint reach active forwarded UDP mappings."
+msgstr "EIM は、同一 LAN 側 UDP エンドポイントに対し、異なる宛先でも同じ外部ポートを維持します（RFC 4787）。Full Cone では、有効な UDP 転送マッピングへの任意の接続元からの着信も許可します。"
 
 msgid "Raw Device Name"
 msgstr "デバイス名（直接指定）"

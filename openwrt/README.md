@@ -48,6 +48,7 @@ config policy 'wan'
 ```
 
 For UDP Full Cone, enable both `eim_udp` and `eif_udp` on the WAN policy.
+In LuCI, set **UDP NAT Type** to **Full Cone (EIM + EIF)**.
 This lets any external endpoint reach active forwarded UDP mappings. Keep
 `ecmp` enabled for PSNAT path selection. Apply the policy and test with a new
 UDP socket. Existing connections keep their original translation. No separate
