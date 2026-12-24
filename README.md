@@ -35,7 +35,8 @@ backend for [luci-app-jp-ipoe](https://github.com/JohnsonRan/luci-app-jp-ipoe)
   (`ETH_P_PPP_SES`, via `--ingress-dev`).
 - **UDP Endpoint-Independent Mapping (`--eim`)**: soft RFC 4787 Full-Cone
   outbound port affinity per `(orig_zone, src_ip, src_port)` with safe fallback
-  under port saturation.
+  under port saturation. With `--ecmp`, only a UDP socket's first flow picks an
+  ECMP-preferred port; later destinations of that socket reuse it.
 
 ## CLI examples
 

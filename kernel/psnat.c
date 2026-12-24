@@ -2345,6 +2345,30 @@ static __be32 psnat_dev_select_ipv4_rcu(const struct net_device *dev, __be32 dst
 	return fallback;
 }
 
+/* Claim the first available ECMP candidate. Ports probed but found busy go into
+ * skip_ecmp[] (at most once each), so later passes never look them up again.
+ */
+static bool psnat_claim_ecmp_candidate(struct psnat_candidate_ctx *ctx,
+				       const u16 *cands, unsigned int n_cands,
+				       unsigned short *port)
+{
+	unsigned int i;
+
+	for (i = 0; i < n_cands; i++) {
+		u32 before_probes = ctx->probes_used;
+
+		if (!psnat_port_test(ctx->pol->port_bits, cands[i]))
+			continue;
+		if (!psnat_try_claim_port(cands[i], ctx)) {
+			*port = cands[i];
+			return true;
+		}
+		if (ctx->probes_used > before_probes)
+			ctx->skip_ecmp[ctx->n_skip_ecmp++] = cands[i];
+	}
+	return false;
+}
+
 static unsigned int psnat_hook(void *priv, struct sk_buff *skb,
 				   const struct nf_hook_state *state)
 {
@@ -2513,7 +2537,7 @@ static unsigned int psnat_hook(void *priv, struct sk_buff *skb,
 		if (rc != PSNAT_FOUND) {
 			u16 cands[PSNAT_ECMP_CANDIDATES];
 			bool tracked = false, explore = false;
-			unsigned int n_cands, ci;
+			unsigned int n_cands;
 
 			n_cands = psnat_ecmp_pick_candidates(pnet, &ecmp_dkey,
 							    pol->port_bits, cands,
@@ -2521,22 +2545,22 @@ static unsigned int psnat_hook(void *priv, struct sk_buff *skb,
 			if (n_cands > 0) {
 				if (use_eim)
 					ctx.eim_filter = PSNAT_EIM_FREE_ONLY;
-				for (ci = 0; ci < n_cands; ci++) {
-					u32 before_probes = ctx.probes_used;
-
-					if (!psnat_port_test(pol->port_bits, cands[ci]))
-						continue;
-					if (!psnat_try_claim_port(cands[ci], &ctx)) {
-						port = cands[ci];
-						rc = PSNAT_FOUND;
-						ecmp_hit = true;
-						break;
-					}
-					if (ctx.probes_used > before_probes)
-						ctx.skip_ecmp[ctx.n_skip_ecmp++] = cands[ci];
+				ecmp_hit = psnat_claim_ecmp_candidate(&ctx, cands,
+								      n_cands, &port);
+				/* EIM bindings outlive the flows that created them, so
+				 * a small pool soon has every fast port bound. Sharing
+				 * a fast port with another endpoint, as Pass 2 below
+				 * does, beats falling back to a random unbound port.
+				 */
+				if (!ecmp_hit && ctx.eim_skipped) {
+					ctx.eim_filter = PSNAT_EIM_USED_ONLY;
+					ecmp_hit = psnat_claim_ecmp_candidate(&ctx, cands,
+									      n_cands, &port);
 				}
 				ctx.eim_filter = PSNAT_EIM_ANY;
-				if (!ecmp_hit)
+				if (ecmp_hit)
+					rc = PSNAT_FOUND;
+				else
 					ecmp_fallback = true;
 			} else if (tracked && explore) {
 				ecmp_explored = true;
@@ -2556,7 +2580,12 @@ static unsigned int psnat_hook(void *priv, struct sk_buff *skb,
 		if (use_eim) {
 			u16 orig_port = ntohs(eim_key.src_port);
 
-			if (orig_port && orig_port != ctx.skip_port1 &&
+			/* Port preservation would make a client with a fixed source
+			 * port sample the same path forever, so an exploring flow
+			 * must draw a random port to ever warm the destination.
+			 */
+			if (!ecmp_explored &&
+			    orig_port && orig_port != ctx.skip_port1 &&
 			    ctx.probes_used < ctx.probe_limit &&
 			    psnat_port_test(pol->port_bits, orig_port) &&
 			    (!ctx.eim || atomic_read(&ctx.eim->port_use[orig_port]) == 0)) {

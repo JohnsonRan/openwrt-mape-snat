@@ -108,12 +108,14 @@ for ip, port in [
 # Delayed UDP responder on 198.51.100.1:9210 with a DIFFERENT fast port tier
 # {7020..7027}=15ms vs slow=90ms (opposite of TCP 9210's {7000..7007}) to prove
 # TCP and UDP ECMP tables stay strictly isolated on the same dst_ip:dst_port.
-ecmp_udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-ecmp_udp.setsockopt(socket.IPPROTO_IP, socket.IP_PKTINFO, 1)
-ecmp_udp.bind(("198.51.100.1", 9210))
-ecmp_udp.setblocking(False)
-sel.register(ecmp_udp, selectors.EVENT_READ, ("ecmp_udp", None))
-sockets.append(ecmp_udp)
+# UDP 9212 behaves the same but stays untracked until the --eim explore test.
+for ecmp_udp_port in (9210, 9212):
+    ecmp_udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    ecmp_udp.setsockopt(socket.IPPROTO_IP, socket.IP_PKTINFO, 1)
+    ecmp_udp.bind(("198.51.100.1", ecmp_udp_port))
+    ecmp_udp.setblocking(False)
+    sel.register(ecmp_udp, selectors.EVENT_READ, ("ecmp_udp", None))
+    sockets.append(ecmp_udp)
 
 # Hysteresis UDP responder on 198.51.100.1:9211: replies slowly (65ms) only when
 # payload starts with "slow", and fast (2ms) otherwise, to verify transient
@@ -1254,6 +1256,57 @@ table ip fw4_sim {
         })
         check(eim_exist_res[0]["ok"] and eim_exist_res[0]["port"] == pre_bind[0]["port"],
               f"existing EIM binding was overridden by UDP ECMP: {pre_bind} -> {eim_exist_res}")
+
+        def reset_eim_policy():
+            # Dropping --eim drains every binding; the ECMP table stays warm.
+            for extra in ([], ["--eim"]):
+                rc, _, err = run_ctl("ns_router", "set", "--ifname", "veth-mape",
+                                     "--ip", "192.0.2.1", "--ports", "7000-7029", "--ecmp", *extra)
+                check(rc == 0, err)
+            check(read_stats()["eim_active"] == 0, read_stats())
+
+        # Source ports inside the pool are preserved for an untracked destination, but
+        # once it is tracked an exploring flow must draw a random port. Otherwise a
+        # client with a fixed source port samples one path forever and never warms up.
+        reset_eim_policy()
+        explore_pre = read_stats()["ecmp_explores"]
+        explore_ports = []
+        for source in range(7000, 7004):
+            res = lan_call({
+                "op": "udp_eim", "source": source, "timeout": 1.0,
+                "targets": [["198.51.100.1", 9212]],
+            })
+            check(res[0]["ok"], f"--eim explore flow failed: {res}")
+            explore_ports.append((source, res[0]["port"]))
+        check(explore_ports[0][0] == explore_ports[0][1],
+              f"untracked destination lost port preservation: {explore_ports}")
+        check(read_stats()["ecmp_explores"] >= explore_pre + 3, read_stats())
+        check(any(source != port for source, port in explore_ports[1:]),
+              f"--eim explore flows kept their source port: {explore_ports}")
+
+        # Bind every fast port {7020..7027} to other endpoints via a low-RTT destination.
+        # New sockets must share those ports instead of falling back to random slow ones.
+        reset_eim_policy()
+        for source in range(7020, 7028):
+            res = lan_call({
+                "op": "udp_eim", "source": source, "timeout": 1.0,
+                "targets": [["198.51.100.1", 9203]],
+            })
+            check(res[0]["ok"] and res[0]["port"] == source,
+                  f"could not bind fast port {source} in EIM: {res}")
+        time.sleep(1.2)
+        shared_pre = read_stats()["ecmp_hits"]
+        shared_fast = 0
+        for idx in range(10):
+            res = lan_call({
+                "op": "udp_eim", "source": 41250 + idx, "timeout": 1.0,
+                "targets": [["198.51.100.1", 9210]],
+            })
+            check(res[0]["ok"], f"flow sharing EIM-bound ports failed: {res}")
+            if res[0]["port"] in range(7020, 7028):
+                shared_fast += 1
+        check(shared_fast >= 3 and read_stats()["ecmp_hits"] >= shared_pre + 3,
+              f"EIM-bound fast ports were not shared: {shared_fast}/10 fast, {read_stats()}")
 
         # Hot policy reload reserving all fast TCP ports {7000..7007}: must never select reserved ports.
         rc, _, err = run_ctl("ns_router", "set", "--ifname", "veth-mape",
