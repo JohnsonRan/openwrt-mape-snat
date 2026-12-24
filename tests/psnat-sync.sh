@@ -77,6 +77,9 @@ case "$*" in
 		;;
 	"set "*)
 		[ "${MOCK_SET_FAIL:-0}" = 1 ] && { echo "simulated set failure" >&2; exit 1; }
+		case "$*" in
+			*--eif-cgroups*) [ "${MOCK_CGROUPS:-1}" = 1 ] || { echo "not supported" >&2; exit 1; } ;;
+		esac
 		dev=""
 		prev=""
 		for a in "$@"; do
@@ -133,6 +136,7 @@ sed -e "s|^\\. /lib/functions.sh|. $TMP/lib/functions.sh|" \
     -e "s|^EIF_INPUT_TEMPLATE=.*|EIF_INPUT_TEMPLATE=\"$REPO_DIR/openwrt/psnat/files/psnat-eif-input.nft\"|" \
     -e "s|^NFT_CHAIN_POST=.*|NFT_CHAIN_POST=\"$TMP/chain-post\"|" \
     -e "s|^CGROUP_ROOT=.*|CGROUP_ROOT=\"$TMP/cgroup\"|" \
+    -e "s|^SYS_NET=.*|SYS_NET=\"$TMP/net\"|" \
     "$SYNC_SRC" > "$TMP/psnat-sync"
 chmod +x "$TMP/psnat-sync"
 
@@ -200,10 +204,14 @@ echo 'UCI_wan_eif_service="nikki bad/../name sing-box"' >> "$MOCK_UCI_SH"
 grep -Fq -- '--eif --ecmp' "$MOCK_CTL_LOG" && [ ! -e "$INPUT_RULE" ] || fail "test1c-cgroup2-required"
 mkdir -p "$TMP/cgroup"
 : > "$TMP/cgroup/cgroup.controllers"
-MOCK_ZONE='' "$TMP/psnat-sync" apply 2>/dev/null || fail "test1c-no-zone"
+MOCK_ZONE='' "$TMP/psnat-sync" apply 2>"$TMP/err" || fail "test1c-no-zone"
 [ ! -e "$TMP/chain-post" ] || fail "test1c-linked-without-zone"
+grep -Fq 'no firewall zone' "$TMP/err" && fail "test1c-error-before-device-is-up"
+mkdir -p "$TMP/net/pppoe-wan"
+MOCK_ZONE='' "$TMP/psnat-sync" apply 2>"$TMP/err" || fail "test1c-no-zone-up"
+grep -Fq 'no firewall zone lists pppoe-wan' "$TMP/err" || fail "test1c-missing-zone-not-reported"
 "$TMP/psnat-sync" apply 2>/dev/null || fail "test1c-apply"
-grep -Fq -- '--eim --eif --eif-cgroups services/nikki,services/sing-box --ecmp' "$MOCK_CTL_LOG" || fail "test1c-flags"
+grep -Eq -- '--eim --eif --ecmp .*--eif-cgroups services/nikki,services/sing-box$' "$MOCK_CTL_LOG" || fail "test1c-flags"
 grep -Fq 'bad/' "$MOCK_CTL_LOG" && fail "test1c-invalid-name-passed"
 [ "$(readlink "$INPUT_LINK")" = "$INPUT_RULE" ] || fail "test1c-link"
 cmp -s "$REPO_DIR/openwrt/psnat/files/psnat-eif-input.nft" "$INPUT_LINK" || fail "test1c-rule"
@@ -212,10 +220,25 @@ cmp -s "$REPO_DIR/openwrt/psnat/files/psnat-eif-input.nft" "$INPUT_LINK" || fail
 [ "$(grep -c 'reload' "$MOCK_FW4_LOG")" = 2 ] || fail "test1c-needless-reload"
 MOCK_SET_FAIL=1 "$TMP/psnat-sync" apply 2>/dev/null && fail "test1c-set-should-fail"
 [ -e "$INPUT_RULE" ] || fail "test1c-lost-rule-of-preserved-policy"
+: > "$MOCK_CTL_LOG"
+MOCK_CGROUPS=0 "$TMP/psnat-sync" apply 2>"$TMP/err" || fail "test1c-fallback"
+tail -n 1 "$MOCK_CTL_LOG" | grep -Fq -- '--eif --ecmp' || fail "test1c-fallback-policy"
+tail -n 1 "$MOCK_CTL_LOG" | grep -Fq -- '--eif-cgroups' && fail "test1c-fallback-flags"
+grep -Fq 'without EIF for router services (not supported)' "$TMP/err" || fail "test1c-fallback-not-reported"
+[ ! -e "$INPUT_RULE" ] && [ -e "$TMP/run/psnat-eif.nft" ] || fail "test1c-fallback-rules"
+# A policy that names the device is applied again when that device comes up.
+rm -r "$TMP/chain-post"
+echo 'UCI_wan_interface="" UCI_wan_device="pppoe-wan"' >> "$MOCK_UCI_SH"
+: > "$MOCK_CTL_LOG"
+"$TMP/psnat-sync" iface lan br-lan 2>/dev/null || fail "test1c-other-iface"
+[ ! -s "$MOCK_CTL_LOG" ] || fail "test1c-other-iface-applied"
+"$TMP/psnat-sync" iface wan pppoe-wan 2>/dev/null || fail "test1c-device-hotplug"
+[ -e "$INPUT_LINK" ] || fail "test1c-device-hotplug-link"
+echo 'UCI_wan_interface="wan" UCI_wan_device=""' >> "$MOCK_UCI_SH"
 echo 'UCI_wan_eif_service=""' >> "$MOCK_UCI_SH"
 "$TMP/psnat-sync" apply || fail "test1c-off"
 [ ! -e "$INPUT_RULE" ] && [ -e "$TMP/run/psnat-eif.nft" ] || fail "test1c-off-rule"
-echo "PASS: router services map to cgroups and open only the input chain of their zone"
+echo "PASS: router services map to cgroups, open only the input chain of their zone, and never cost the policy"
 
 # Test 2: Failed replacement MUST preserve existing managed policy and return nonzero.
 : > "$MOCK_CTL_LOG"

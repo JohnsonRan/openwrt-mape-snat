@@ -30,6 +30,7 @@
 #include <linux/ratelimit.h>
 #include <linux/rcupdate.h>
 #include <linux/slab.h>
+#include <linux/sock_diag.h>
 #include <linux/spinlock.h>
 #include <linux/string.h>
 #include <linux/tcp.h>
@@ -193,7 +194,7 @@ struct psnat_eif_map {
 	__be16 src_port;
 	u16 zone_id;		/* public side */
 	u16 src_zone_id;	/* internal side */
-	bool local;		/* owned by a router socket */
+	__u32 owner_cookie[2];	/* router socket that opened it, 0 for a host */
 };
 
 struct psnat_eif_bucket {
@@ -327,6 +328,7 @@ struct psnat_net {
 	bool eif_used;
 	struct nf_hook_ops nat_hook;
 	struct nf_hook_ops dnat_hook;
+	struct nf_hook_ops eif_hooks[2];	/* router services, in and out */
 	struct nf_hook_ops ecmp_hook;
 	struct psnat_claim_table *claims;
 	struct psnat_eim_table *eim;
@@ -2287,13 +2289,16 @@ static noinline_for_stack bool psnat_eif_sk_allowed(const struct psnat_policy *p
 {
 #ifdef CONFIG_SOCK_CGROUP_DATA
 	const char *entry = pol->eif_cgroups;
-	char path[PSNAT_EIF_CGROUPS_LEN + 1];
+	/* A slash, the longest entry, the character that follows it and the NUL.
+	 * So a path that is cut off still compares correctly.
+	 */
+	char path[PSNAT_EIF_CGROUPS_LEN + 2];
 	int ret;
 
 	if (!*entry || !sk_fullsock(sk))
 		return false;
 	ret = cgroup_path(sock_cgroup_ptr(&sk->sk_cgrp_data), path, sizeof(path));
-	if (ret < 0 || ret >= sizeof(path))
+	if (ret < 0)
 		return false;
 	while (*entry) {
 		size_t len = strcspn(entry, ",");
@@ -2310,17 +2315,26 @@ static noinline_for_stack bool psnat_eif_sk_allowed(const struct psnat_policy *p
 	return false;
 }
 
+/* True if sk is the socket that opened the mapping and its service is still on
+ * the list. The next socket on the same port has another cookie.
+ */
+static bool psnat_eif_sk_owns(const struct psnat_policy *pol, struct sock *sk,
+			      const __u32 *cookie)
+{
+	return !sock_diag_check_cookie(sk, cookie) && psnat_eif_sk_allowed(pol, sk);
+}
+
 /* The socket of a locally generated flow that may open a reverse mapping.
  * A connected socket never receives from another peer. A plain DNS query is
  * protected by its port being reachable for the server only, so it opens none.
+ * sk is the sender of this packet. In a tunnel, skb->sk is still the socket
+ * that sent the inner packet.
  */
 static struct sock *psnat_eif_local_owner(const struct psnat_policy *pol,
 					  const struct net *net,
-					  const struct sk_buff *skb,
+					  struct sock *sk,
 					  const struct nf_conn *ct)
 {
-	struct sock *sk = skb->sk;
-
 	if (!pol->eif_cgroups[0] || !sk || !net_eq(sock_net(sk), net) ||
 	    READ_ONCE(sk->sk_state) == TCP_ESTABLISHED ||
 	    ct->tuplehash[IP_CT_DIR_ORIGINAL].tuple.dst.u.udp.port == htons(53) ||
@@ -2396,10 +2410,11 @@ static bool psnat_eif_track_locked(struct psnat_eim_table *table,
 
 /* Open the reverse mapping of a translated outbound flow. When the port belongs
  * to another endpoint or the table is full, the flow stays ordinary SNAT.
+ * sk is the router socket that sends it, or NULL for a forwarded flow.
  */
 static void psnat_eif_publish(struct psnat_eim_table *table, struct nf_conn *ct,
 			      const struct psnat_policy *pol, int ifindex, u16 zone,
-			      bool local)
+			      struct sock *sk)
 {
 	const struct nf_conntrack_tuple *orig = &ct->tuplehash[IP_CT_DIR_ORIGINAL].tuple;
 	const struct nf_conntrack_tuple *reply = &ct->tuplehash[IP_CT_DIR_REPLY].tuple;
@@ -2435,7 +2450,10 @@ static void psnat_eif_publish(struct psnat_eim_table *table, struct nf_conn *ct,
 	}
 	map->policy_id = pol->id;
 	map->ifindex = ifindex;
-	map->local = local;
+	if (sk)
+		sock_diag_save_cookie(sk, map->owner_cookie);
+	else
+		memset(map->owner_cookie, 0, sizeof(map->owner_cookie));
 	if (!psnat_eif_track_locked(table, map, ct, false, &retired) &&
 	    hlist_empty(&map->flows))
 		psnat_eif_free_map(table, map, &retired);
@@ -2460,7 +2478,8 @@ static unsigned int psnat_eif_dnat(void *priv, struct sk_buff *skb,
 	struct nf_conn *ct = nf_ct_get(skb, &info);
 	HLIST_HEAD(retired);
 	struct sock *sk;
-	bool local = false;
+	__u32 cookie[2] = { 0 };
+	bool local;
 	u16 zone;
 
 	if (!state->in || !ct || info != IP_CT_NEW || nf_ct_protonum(ct) != IPPROTO_UDP ||
@@ -2481,11 +2500,12 @@ static unsigned int psnat_eif_dnat(void *priv, struct sk_buff *skb,
 		range.flags = NF_NAT_RANGE_MAP_IPS | NF_NAT_RANGE_PROTO_SPECIFIED;
 		range.min_addr.ip = range.max_addr.ip = map->src_ip;
 		range.min_proto.udp.port = range.max_proto.udp.port = map->src_port;
-		local = map->local;
+		memcpy(cookie, map->owner_cookie, sizeof(cookie));
 	}
 	spin_unlock_bh(&bucket->lock);
 	if (!range.flags)
 		return NF_ACCEPT;
+	local = cookie[0] || cookie[1];
 	sk = psnat_udp_local(state->net, tuple->src.u3.ip, tuple->src.u.udp.port,
 			     tuple->dst.u3.ip, tuple->dst.u.udp.port,
 			     state->in->ifindex);
@@ -2494,17 +2514,17 @@ static unsigned int psnat_eif_dnat(void *priv, struct sk_buff *skb,
 		 * owner of the mapping needs no translation on its own port.
 		 */
 		if (!local || range.min_proto.udp.port != tuple->dst.u.udp.port ||
-		    !psnat_eif_sk_allowed(pol, sk))
+		    !psnat_eif_sk_owns(pol, sk, cookie))
 			return NF_ACCEPT;
 	} else {
-		/* Another program may have taken over the port since. */
+		/* Another socket may have taken over the port since. */
 		if (local) {
 			sk = psnat_udp_local(state->net, tuple->src.u3.ip,
 					     tuple->src.u.udp.port,
 					     range.min_addr.ip,
 					     range.min_proto.udp.port,
 					     state->in->ifindex);
-			if (!sk || !psnat_eif_sk_allowed(pol, sk))
+			if (!sk || !psnat_eif_sk_owns(pol, sk, cookie))
 				return NF_ACCEPT;
 		}
 		if (nf_nat_setup_info(ct, &range, NF_NAT_MANIP_DST) != NF_ACCEPT)
@@ -2530,6 +2550,107 @@ static unsigned int psnat_eif_dnat(void *priv, struct sk_buff *skb,
 		psnat_eif_track_locked(pnet->eim, map, ct, true, &retired);
 	spin_unlock_bh(&bucket->lock);
 	psnat_eif_put_retired(&retired);
+	return NF_ACCEPT;
+}
+
+/* psnat_eif_dnat() sees only the first packet of a flow. After that, the entry
+ * alone would let the remote host reach whatever uses the port next, for as long
+ * as it keeps sending. So check every later packet for a router service again,
+ * and drop the entry if the service is gone. The next packet then starts over
+ * and is up to the firewall.
+ */
+static unsigned int psnat_eif_local_in(void *priv, struct sk_buff *skb,
+				       const struct nf_hook_state *state)
+{
+#ifdef CONFIG_NF_CONNTRACK_LABELS
+	struct psnat_net *pnet = priv;
+	const struct nf_conntrack_tuple *orig, *reply;
+	const struct psnat_policy *pol;
+	const struct nf_conn_labels *labels;
+	const struct psnat_eif_map *map;
+	struct psnat_eif_bucket *bucket;
+	enum ip_conntrack_info info;
+	struct nf_conn *ct = nf_ct_get(skb, &info);
+	struct sock *sk;
+	bool ok;
+
+	if (!ct || (info != IP_CT_NEW && info != IP_CT_ESTABLISHED) ||
+	    nf_ct_protonum(ct) != IPPROTO_UDP || !nf_ct_is_confirmed(ct) ||
+	    !READ_ONCE(pnet->eif_used))
+		return NF_ACCEPT;
+	labels = nf_ct_labels_find(ct);
+	if (!labels || !test_bit(PSNAT_EIF_LABEL, labels->bits))
+		return NF_ACCEPT;
+
+	orig = &ct->tuplehash[IP_CT_DIR_ORIGINAL].tuple;
+	reply = &ct->tuplehash[IP_CT_DIR_REPLY].tuple;
+	pol = psnat_policy_match_dev_rcu(pnet, state->in);
+	if (!pol || !(pol->flags & PSNAT_POLICY_F_EIF_UDP))
+		goto drop;
+	sk = psnat_udp_local(state->net, orig->src.u3.ip, orig->src.u.udp.port,
+			     reply->src.u3.ip, reply->src.u.udp.port,
+			     state->in->ifindex);
+	if (!sk || !psnat_eif_sk_allowed(pol, sk))
+		goto drop;
+
+	bucket = psnat_eif_bucket(pnet->eim, orig->dst.u3.ip, orig->dst.u.udp.port);
+	spin_lock_bh(&bucket->lock);
+	map = psnat_eif_find_locked(bucket, orig->dst.u3.ip, orig->dst.u.udp.port,
+				    nf_ct_zone_id(nf_ct_zone(ct), IP_CT_DIR_ORIGINAL));
+	/* A mapping tracks a limited number of flows and may end before the last
+	 * one. A flow the service has answered then goes on like any other.
+	 */
+	if (map && psnat_eif_map_live(map, true))
+		ok = !sock_diag_check_cookie(sk, map->owner_cookie);
+	else
+		ok = test_bit(IPS_SEEN_REPLY_BIT, &ct->status);
+	spin_unlock_bh(&bucket->lock);
+	if (ok)
+		return NF_ACCEPT;
+drop:
+	nf_ct_kill(ct);
+	return NF_DROP;
+#else
+	return NF_ACCEPT;
+#endif
+}
+
+/* psnat_hook() sees only the first packet of a flow, too. A service that restarts
+ * on the same port may continue flows that conntrack still knows, so hand the
+ * mapping to its new socket here.
+ */
+static unsigned int psnat_eif_local_out(void *priv, struct sk_buff *skb,
+					const struct nf_hook_state *state)
+{
+	struct psnat_net *pnet = priv;
+	const struct nf_conntrack_tuple *reply;
+	const struct psnat_policy *pol;
+	struct psnat_eif_bucket *bucket;
+	struct psnat_eif_map *map;
+	enum ip_conntrack_info info;
+	struct sock *sk = state->sk;
+	struct nf_conn *ct;
+
+	if (!sk || !READ_ONCE(pnet->eif_used))
+		return NF_ACCEPT;
+	ct = nf_ct_get(skb, &info);
+	if (!ct || (info != IP_CT_NEW && info != IP_CT_ESTABLISHED) ||
+	    nf_ct_protonum(ct) != IPPROTO_UDP || !nf_ct_is_confirmed(ct))
+		return NF_ACCEPT;
+	pol = psnat_policy_match_dev_rcu(pnet, state->out);
+	if (!pol || !pol->eif_cgroups[0])
+		return NF_ACCEPT;
+
+	reply = &ct->tuplehash[IP_CT_DIR_REPLY].tuple;
+	bucket = psnat_eif_bucket(pnet->eim, reply->dst.u3.ip, reply->dst.u.udp.port);
+	spin_lock_bh(&bucket->lock);
+	map = psnat_eif_find_locked(bucket, reply->dst.u3.ip, reply->dst.u.udp.port,
+				    nf_ct_zone_id(nf_ct_zone(ct), IP_CT_DIR_REPLY));
+	if (map && psnat_eif_owns(map, ct) &&
+	    sock_diag_check_cookie(sk, map->owner_cookie) &&
+	    psnat_eif_local_owner(pol, state->net, sk, ct))
+		sock_diag_save_cookie(sk, map->owner_cookie);
+	spin_unlock_bh(&bucket->lock);
 	return NF_ACCEPT;
 }
 
@@ -2725,7 +2846,7 @@ struct psnat_candidate_ctx {
 	enum psnat_eim_filter eim_filter;
 	bool eif;	/* flow will open a reverse mapping */
 	bool eif_share;	/* no exclusive port left: allow ordinary sharing */
-	const struct sock *eif_sk; /* router socket opening the mapping, if any */
+	struct sock *eif_sk;	/* router socket opening the mapping, if any */
 	int ifindex;
 	u32 eif_skipped;
 	u32 probes_used;
@@ -3055,7 +3176,7 @@ static unsigned int psnat_hook(void *priv, struct sk_buff *skb,
 	ctx.eif = ctx.eim && (pol->flags & PSNAT_POLICY_F_EIF_UDP) &&
 		  skb->skb_iif != state->out->ifindex && !(ct->status & IPS_DST_NAT);
 	if (ctx.eif && !skb->skb_iif) {
-		ctx.eif_sk = psnat_eif_local_owner(pol, state->net, skb, ct);
+		ctx.eif_sk = psnat_eif_local_owner(pol, state->net, state->sk, ct);
 		ctx.eif = ctx.eif_sk != NULL;
 	}
 
@@ -3308,7 +3429,7 @@ static unsigned int psnat_hook(void *priv, struct sk_buff *skb,
 	ret = nf_nat_setup_info(ct, &range, NF_NAT_MANIP_SRC);
 	if (ret == NF_ACCEPT && ctx.eif)
 		psnat_eif_publish(ctx.eim, ct, pol, state->out->ifindex, ctx.zone_id,
-				  ctx.eif_sk != NULL);
+				  ctx.eif_sk);
 	rcu_read_unlock();
 
 	if (ret != NF_ACCEPT) {
@@ -3396,6 +3517,14 @@ static int psnat_ensure_hook_locked(struct net *net, struct psnat_net *pnet)
 		nf_ct_netns_put(net, NFPROTO_IPV4);
 		return err;
 	}
+
+	err = nf_register_net_hooks(net, pnet->eif_hooks, ARRAY_SIZE(pnet->eif_hooks));
+	if (err) {
+		nf_nat_ipv4_unregister_fn(net, &pnet->dnat_hook);
+		nf_nat_ipv4_unregister_fn(net, &pnet->nat_hook);
+		nf_ct_netns_put(net, NFPROTO_IPV4);
+		return err;
+	}
 	WRITE_ONCE(pnet->hook_registered, true);
 	return 0;
 }
@@ -3405,6 +3534,7 @@ static void psnat_maybe_unhook_locked(struct net *net, struct psnat_net *pnet)
 	if (!pnet->hook_registered || pnet->policy_count > 0)
 		return;
 
+	nf_unregister_net_hooks(net, pnet->eif_hooks, ARRAY_SIZE(pnet->eif_hooks));
 	nf_nat_ipv4_unregister_fn(net, &pnet->dnat_hook);
 	nf_nat_ipv4_unregister_fn(net, &pnet->nat_hook);
 	WRITE_ONCE(pnet->hook_registered, false);
@@ -4189,6 +4319,16 @@ static int __net_init psnat_net_init(struct net *net)
 	/* Give explicit fw4 port forwards precedence. */
 	pnet->dnat_hook.priority = NF_IP_PRI_NAT_DST + 2;
 	pnet->dnat_hook.priv = pnet;
+	pnet->eif_hooks[0].hook = psnat_eif_local_in;
+	pnet->eif_hooks[0].pf = NFPROTO_IPV4;
+	pnet->eif_hooks[0].hooknum = NF_INET_LOCAL_IN;
+	pnet->eif_hooks[0].priority = NF_IP_PRI_FILTER - 1;
+	pnet->eif_hooks[0].priv = pnet;
+	pnet->eif_hooks[1].hook = psnat_eif_local_out;
+	pnet->eif_hooks[1].pf = NFPROTO_IPV4;
+	pnet->eif_hooks[1].hooknum = NF_INET_POST_ROUTING;
+	pnet->eif_hooks[1].priority = NF_IP_PRI_NAT_SRC + 1;
+	pnet->eif_hooks[1].priv = pnet;
 	pnet->ecmp_hook.hook = psnat_ecmp_in_hook;
 	pnet->ecmp_hook.pf = NFPROTO_IPV4;
 	pnet->ecmp_hook.hooknum = NF_INET_PRE_ROUTING;
@@ -4212,6 +4352,7 @@ static void __net_exit psnat_net_exit(struct net *net)
 		WRITE_ONCE(pnet->ecmp_hook_registered, false);
 	}
 	if (had_hook) {
+		nf_unregister_net_hooks(net, pnet->eif_hooks, ARRAY_SIZE(pnet->eif_hooks));
 		nf_nat_ipv4_unregister_fn(net, &pnet->dnat_hook);
 		nf_nat_ipv4_unregister_fn(net, &pnet->nat_hook);
 		WRITE_ONCE(pnet->hook_registered, false);

@@ -65,7 +65,8 @@ rule accepts new IPv4 UDP DNAT flows tagged by PSNAT after a successful EIF
 lookup. It respects earlier firewall drops and does not change packet marks.
 Reserve conntrack label **127** exclusively for PSNAT while EIF is in use.
 Other rules assigning this label to UDP DNAT flows could also allow them
-through. Check the counter with `nft list chain inet fw4 forward`.
+through, and PSNAT drops UDP to the router that carries it without a mapping.
+Check the counter with `nft list chain inet fw4 forward`.
 Disabling EIF stops new lookups without flushing existing conntrack entries.
 
 #### Full Cone behind a transparent proxy
@@ -90,14 +91,21 @@ In LuCI, use **Full Cone for Proxy Services** below the UDP NAT type.
 - Any remote host can reach the UDP ports which the service has in use on this
   WAN. Sockets that only send DNS queries to port 53 and connected sockets stay
   closed, and so do all services that are not listed.
+- A port is open for the socket that opened it. When that socket closes, or the
+  service is taken off the list, remote hosts that used the port are cut off too.
 - The service is recognized by its cgroup, `services/<name>`, so it may restart
   at any time. This needs cgroup v2, which OpenWrt enables by default except on
-  devices with small flash.
+  devices with small flash. Without it, or if the list is too long for the kernel
+  (255 bytes, with `services/` before each name), the policy applies without
+  these services and logs an error.
 
 For these services `psnat-sync` also writes `/var/run/psnat-eif-input.nft` and
 links it into the input chain of the firewall zone that holds the WAN device, in
 `/usr/share/nftables.d/chain-post/input_<zone>`. The rule comes after your own
 rules of that zone. Check its counter with `nft list chain inet fw4 input_wan`.
+The zone has to list the network or the device by name. A zone that matches it
+only by a wildcard or a subnet is not found, which logs an error. After renaming
+the zone or moving the WAN to another one, run `/etc/init.d/psnat reload`.
 
 For UCI `proto 'pppoe'` interfaces, `/usr/sbin/psnat-sync` automatically detects
 the underlying physical/VLAN device from `network.<iface>.device` and passes

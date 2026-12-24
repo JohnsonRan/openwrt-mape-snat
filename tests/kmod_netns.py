@@ -694,8 +694,12 @@ def test_udp_eif_services(root):
     base = ("set", "--ifname", "veth-mape", "--masquerade", "--ports", "31300-31331",
             "--eim", "--ecmp")
     wan_ip = "100.64.0.2"
-    listed = "services/foo,services/proxy"
-    for path in ("proxy/instance1", "proxy2/instance1"):
+    # In a container, the kernel sees more in front of the path than the test does.
+    prefix = os.environ.get("PSNAT_TEST_CGROUP_PREFIX", "") + "services/"
+    listed = f"{prefix}foo,{prefix}proxy"
+    longest = "x" * (255 - len(prefix))
+    for path in ("proxy/instance1", "proxy2/instance1",
+                 f"{longest}/instance1", f"{longest}y/instance1"):
         # An earlier run in the same VM leaves its cgroups behind.
         (root / "services" / path).mkdir(parents=True, exist_ok=True)
 
@@ -728,10 +732,13 @@ def test_udp_eif_services(root):
                 public = opened(proxy, stun)
                 check((public[1] == port) == (port == 31300), public)
                 check(31300 <= public[1] <= 31331, public)
-                visitor.sendto(b"new", public)
-                check(proxy.recvfrom(1024) == (b"new", visitor.getsockname()), "service EIF failed")
+                for data in (b"new", b"again"):
+                    visitor.sendto(data, public)
+                    check(proxy.recvfrom(1024) == (data, visitor.getsockname()), "service EIF failed")
                 proxy.sendto(b"answer", visitor.getsockname())
                 check(visitor.recvfrom(1024) == (b"answer", public), "answer not translated")
+                visitor.sendto(b"more", public)
+                check(proxy.recvfrom(1024) == (b"more", visitor.getsockname()), "answered flow failed")
 
         # 2. Other router sockets stay closed, also when the names share a prefix.
         #    A socket that only sent DNS queries stays closed too.
@@ -742,22 +749,83 @@ def test_udp_eif_services(root):
                 expect_timeout(sock)
 
         # 3. A program that takes over the port of a service gets none of its
-        #    traffic, whether or not the port was translated.
+        #    traffic, whether or not the port was translated. That includes remote
+        #    hosts that have a conntrack entry from the time of the service.
         for number, port in enumerate((31306, 40001)):
-            with service("proxy", port) as proxy:
-                public = opened(proxy, stun)
-            with udp("ns_router", ("0.0.0.0", port)) as heir, wan(9404 + number) as visitor:
-                visitor.sendto(b"stale", public)
-                expect_timeout(heir)
+            with wan(9410 + number) as fresh, wan(9420 + number) as known, \
+                 wan(9430 + number) as answered:
+                with service("proxy", port) as proxy:
+                    public = opened(proxy, stun)
+                    for remote in (known, answered):
+                        remote.sendto(b"early", public)
+                        check(proxy.recvfrom(1024) == (b"early", remote.getsockname()), "early packet")
+                    proxy.sendto(b"answer", answered.getsockname())
+                    check(answered.recvfrom(1024) == (b"answer", public), "early answer")
+                with udp("ns_router", ("0.0.0.0", port)) as heir:
+                    # The first packet drops the entry, the second starts a new one.
+                    for remote in (fresh, known, answered) * 2:
+                        remote.sendto(b"stale", public)
+                    expect_timeout(heir)
 
-        # 4. Taking the service off the list closes its mapping at once.
-        with service("proxy", 31307) as proxy, wan(9406) as visitor:
+        # 4. A later socket of the same service has to open the port itself. One
+        #    that only sends DNS queries does not. Any other packet is enough, even
+        #    in a flow that conntrack still has from the previous socket.
+        with wan(9440) as visitor:
+            with service("proxy", 31308) as proxy:
+                public = opened(proxy, stun)
+                visitor.sendto(b"early", public)
+                check(proxy.recvfrom(1024)[0] == b"early", "early packet")
+            with service("proxy", 31308) as resolver, wan(9441) as fresh:
+                check(opened(resolver, dns) == public, "public endpoint changed")
+                for remote in (visitor, fresh) * 2:
+                    remote.sendto(b"closed", public)
+                expect_timeout(resolver)
+                check(opened(resolver, stun) == public, "public endpoint changed")
+                visitor.sendto(b"open", public)
+                check(resolver.recvfrom(1024) == (b"open", visitor.getsockname()), "port not reopened")
+
+        # 5. Taking the service off the list closes its mapping at once, also for
+        #    remote hosts that already got through.
+        with service("proxy", 31307) as proxy, wan(9450) as known, wan(9451) as fresh:
             public = opened(proxy, stun)
-            check(run_ctl("ns_router", *base, "--eif", "--eif-cgroups", "services/foo")[0] == 0, "update list")
-            visitor.sendto(b"revoked", public)
+            known.sendto(b"early", public)
+            check(proxy.recvfrom(1024)[0] == b"early", "early packet")
+            check(run_ctl("ns_router", *base, "--eif", "--eif-cgroups", f"{prefix}foo")[0] == 0, "update list")
+            for remote in (known, fresh) * 2:
+                remote.sendto(b"revoked", public)
             expect_timeout(proxy)
+
+        # 6. The longest entry matches its service and not a longer name.
+        check(run_ctl("ns_router", *base, "--eif", "--eif-cgroups", prefix + longest)[0] == 0, "longest entry")
+        with service(longest, 31309) as proxy, service(longest + "y", 31311) as other, \
+             wan(9460) as visitor:
+            visitor.sendto(b"long", opened(proxy, stun))
+            check(proxy.recvfrom(1024)[0] == b"long", "longest entry failed")
+            visitor.sendto(b"closed", opened(other, stun))
+            expect_timeout(other)
+
+    # 7. A tunnel is not part of the service whose packet it carries, so it keeps
+    #    the port it listens on. The pool is new, so nothing else holds that port.
+    check(run_ctl("ns_router", "set", "--ifname", "veth-mape", "--masquerade", "--ports", "31340-31343",
+                  "--eim", "--eif", "--eif-cgroups", listed)[0] == 0, "tunnel policy")
+    if netns_exec("ns_router", ["ip", "link", "add", "vx-eif", "type", "vxlan", "id", "7",
+                                "remote", "198.51.100.2", "dstport", "31340",
+                                "srcport", "31340", "31341"], check_rc=False).returncode:
+        print("SKIP: no VXLAN support, tunnel ports not tested")
+    else:
+        # Neighbor discovery would send the first outer packet instead.
+        netns_exec("ns_router", ["sysctl", "-q", "-w", "net.ipv6.conf.vx-eif.disable_ipv6=1"], check_rc=False)
+        netns_exec("ns_router", ["ip", "addr", "add", "192.0.2.1/24", "dev", "vx-eif"])
+        netns_exec("ns_router", ["ip", "link", "set", "vx-eif", "up"])
+        netns_exec("ns_router", ["ip", "neigh", "add", "192.0.2.2", "lladdr", "02:00:00:00:00:02",
+                                 "dev", "vx-eif", "nud", "permanent"])
+        with wan(31340) as peer, service("proxy", 31312) as proxy:
+            proxy.sendto(b"inner", ("192.0.2.2", 9470))
+            data, public = peer.recvfrom(2048)
+            check(data.endswith(b"inner") and public == (wan_ip, 31340), (data, public))
+        netns_exec("ns_router", ["ip", "link", "del", "vx-eif"])
     check(run_ctl("ns_router", "del", "--ifname", "veth-mape")[0] == 0, "cleanup EIF services")
-    print("PASS: UDP EIF for listed router services, DNS exclusion, port takeover, revocation")
+    print("PASS: UDP EIF for listed router services, DNS exclusion, port takeover, revocation, tunnels")
 
 
 def main():
