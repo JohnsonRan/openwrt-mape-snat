@@ -53,14 +53,18 @@ This lets any external endpoint reach active forwarded UDP mappings. Keep
 UDP socket. Existing connections keep their original translation. No separate
 `nft_fullcone` module is required.
 
-The service package installs a fw4 chain-post/forward include and reloads
-an active fw4 after checking its rules on install and removal. With fw4
-automatic includes enabled and kernel conntrack labels available, the rule
-accepts new IPv4 UDP DNAT flows tagged by PSNAT after a successful EIF
+EIF needs a kernel built with `CONFIG_NF_CONNTRACK_LABELS`. `kmod-psnat` selects
+it when it is built together with the firmware. `psnat-sync` checks for it, and
+without it applies the policy with EIF off and logs an error.
+
+While a policy uses EIF, `psnat-sync` writes a fw4 chain-post/forward include to
+`/var/run/psnat-eif.nft` and reloads an active fw4. It removes the include when
+EIF is disabled or the service stops. With fw4 automatic includes enabled, the
+rule accepts new IPv4 UDP DNAT flows tagged by PSNAT after a successful EIF
 lookup. It respects earlier firewall drops and does not change packet marks.
-Reserve conntrack label **127** exclusively for PSNAT while the include is
-installed. Other rules assigning this label to UDP DNAT flows could also
-allow them through. Check the counter with `nft list chain inet fw4 forward`.
+Reserve conntrack label **127** exclusively for PSNAT while EIF is in use.
+Other rules assigning this label to UDP DNAT flows could also allow them
+through. Check the counter with `nft list chain inet fw4 forward`.
 Disabling EIF stops new lookups without flushing existing conntrack entries.
 
 For UCI `proto 'pppoe'` interfaces, `/usr/sbin/psnat-sync` automatically detects

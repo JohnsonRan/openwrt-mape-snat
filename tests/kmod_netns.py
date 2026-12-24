@@ -499,27 +499,29 @@ print(json.dumps({"count": len(names), "unique": len(set(names)), "intr": intr})
 '''
 
 
+def udp(ns, addr):
+    # A socket stays in its creation namespace after restoring the caller.
+    with open("/proc/self/ns/net", "rb") as current, open("/run/netns/" + ns, "rb") as target:
+        os.setns(target.fileno(), 0)
+        try:
+            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            sock.bind(addr)
+            sock.settimeout(0.5)
+            return sock
+        finally:
+            os.setns(current.fileno(), 0)
+
+
+def expect_timeout(sock):
+    try:
+        packet = sock.recvfrom(1024)
+    except socket.timeout:
+        return
+    raise RuntimeError(f"unexpected inbound datagram {packet}")
+
+
 def test_udp_eif():
     """Send a first packet from an unrelated WAN IP and port to a live binding."""
-    def udp(ns, addr):
-        # A socket stays in its creation namespace after restoring the caller.
-        with open("/proc/self/ns/net", "rb") as current, open("/run/netns/" + ns, "rb") as target:
-            os.setns(target.fileno(), 0)
-            try:
-                sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-                sock.bind(addr)
-                sock.settimeout(0.5)
-                return sock
-            finally:
-                os.setns(current.fileno(), 0)
-
-    def expect_timeout(sock):
-        try:
-            packet = sock.recvfrom(1024)
-        except socket.timeout:
-            return
-        raise RuntimeError(f"unexpected inbound datagram {packet}")
-
     policy = ("set", "--ifname", "veth-mape", "--masquerade", "--ports", "31100-31101")
     check(run_ctl("ns_router", *policy, "--eif")[0] != 0, "EIF requires EIM")
     with udp("ns_wan", ("198.51.100.1", 9370)) as primary, \
@@ -555,6 +557,17 @@ def test_udp_eif():
                         third.sendto(b"one", public)
                         third.sendto(b"two", public2)
                         check(client.recv(64) == b"one" and second.recv(64) == b"two", "wrong owner")
+                        # Both ports are owned. A third endpoint still gets ordinary
+                        # SNAT, and new inbound traffic stays with the owner.
+                        with udp("ns_lan", ("10.0.0.2", 31105)) as shared, \
+                             udp("ns_wan", ("198.51.100.2", 9376)) as unknown:
+                            shared.sendto(b"shared", other.getsockname())
+                            check(other.recvfrom(1024) == (b"shared", public2), "no shared port")
+                            other.sendto(b"reply", public2)
+                            check(shared.recvfrom(1024) == (b"reply", other.getsockname()), "shared reply")
+                            unknown.sendto(b"owner", public2)
+                            check(second.recvfrom(1024) == (b"owner", unknown.getsockname()), "owner lost")
+                            expect_timeout(shared)
                 finally:
                     netns_exec("ns_lan", ["ip", "addr", "del", "10.0.0.3/24", "dev", "veth-lan"])
                 check(run_ctl("ns_router", *policy, "--eim")[0] == 0, "disable EIF")
@@ -563,6 +576,102 @@ def test_udp_eif():
                     expect_timeout(client)
     check(run_ctl("ns_router", "del", "--ifname", "veth-mape")[0] == 0, "cleanup EIF")
     print("PASS: UDP EIM + ECMP, optional EIF, new source IP and port, policy revocation")
+
+
+def test_udp_eif_lifetime():
+    """Mapping lifetime, router-owned ports and loss of the public address."""
+    policy = ("set", "--ifname", "veth-mape", "--masquerade", "--ports", "31200-31231",
+              "--eim", "--eif")
+    timeout = "net.netfilter.nf_conntrack_udp_timeout"
+    old_ip, new_ip = "100.64.0.2", "100.64.0.3"
+
+    def wan(port):
+        return udp("ns_wan", ("198.51.100.2", port))
+
+    def lan(port):
+        return udp("ns_lan", ("10.0.0.2", port))
+
+    def readdress(old, new):
+        netns_exec("ns_router", ["ip", "addr", "del", old + "/24", "dev", "veth-mape"])
+        netns_exec("ns_router", ["ip", "addr", "add", new + "/24", "dev", "veth-mape"])
+        netns_exec("ns_router", ["ip", "route", "replace", "198.51.100.0/24",
+                                 "via", "100.64.0.1", "dev", "veth-mape"])
+
+    def opened(client, remote):
+        client.sendto(b"open", remote.getsockname())
+        data, public = remote.recvfrom(1024)
+        check(data == b"open", data)
+        return public
+
+    saved = netns_exec("ns_router", ["sysctl", "-n", timeout]).stdout.decode().strip()
+    # Unreplied outbound flows now expire after one second.
+    netns_exec("ns_router", ["sysctl", "-q", "-w", timeout + "=1"])
+    try:
+        rc, _, err = run_ctl("ns_router", *policy)
+        check(rc == 0, err)
+
+        # 1. An answered inbound flow outlives the outbound flow that opened the
+        #    mapping. A remote host that nobody answers must not have that effect.
+        with lan(31200) as client, lan(31201) as silent, wan(9380) as stun, \
+             wan(9381) as peer, wan(9382) as flood, wan(9383) as late:
+            public, quiet = opened(client, stun), opened(silent, stun)
+            check(public == (old_ip, 31200) and quiet == (old_ip, 31201), (public, quiet))
+            deadline = time.monotonic() + 3
+            while time.monotonic() < deadline:
+                peer.sendto(b"in", public)
+                check(client.recvfrom(1024) == (b"in", peer.getsockname()), "inbound flow lost")
+                client.sendto(b"answer", peer.getsockname())
+                check(peer.recvfrom(1024) == (b"answer", public), "answer not translated")
+                flood.sendto(b"flood", quiet)
+                time.sleep(0.2)
+            late.sendto(b"late", public)
+            check(client.recvfrom(1024) == (b"late", late.getsockname()),
+                  "mapping expired under a live inbound flow")
+            silent.setblocking(False)
+            try:
+                while silent.recv(64) == b"flood":
+                    pass
+            except BlockingIOError:
+                pass
+            silent.settimeout(0.5)
+            late.sendto(b"late", quiet)
+            expect_timeout(silent)
+
+            # 2. Address loss retires inbound flows too. The next packet must use
+            #    the new address instead of the translation of the old one.
+            readdress(old_ip, new_ip)
+            try:
+                client.sendto(b"moved", peer.getsockname())
+                data, moved = peer.recvfrom(1024)
+                check(data == b"moved" and moved[0] == new_ip, moved)
+            finally:
+                readdress(new_ip, old_ip)
+
+        # 3. Ports of router services are neither mapped nor redirected, whether
+        #    the service was there first or started after the mapping.
+        with udp("ns_router", (old_ip, 31210)) as service, lan(31210) as client, \
+             lan(31211) as early, wan(9384) as remote, wan(9385) as visitor:
+            # Open 31211 first: client gets a random port, which could be this one.
+            check(opened(early, remote) == (old_ip, 31211), "source port not preserved")
+            check(opened(client, remote)[1] != 31210, "mapped a router service port")
+            visitor.sendto(b"service", (old_ip, 31210))
+            check(service.recvfrom(1024) == (b"service", visitor.getsockname()), "service lost traffic")
+            with udp("ns_router", ("0.0.0.0", 31211)) as started:
+                visitor.sendto(b"started", (old_ip, 31211))
+                check(started.recvfrom(1024) == (b"started", visitor.getsockname()),
+                      "mapping kept traffic of a new service")
+                expect_timeout(early)
+
+                # 4. Once its flows are gone, the endpoint has to leave that port
+                #    and must use one new port for all destinations.
+                time.sleep(2)
+                with wan(9386) as r1, wan(9387) as r2, wan(9388) as r3:
+                    seen = {opened(early, r) for r in (r1, r2, r3)}
+                check(len(seen) == 1 and seen.pop()[1] != 31211, "binding did not move as one")
+    finally:
+        netns_exec("ns_router", ["sysctl", "-q", "-w", f"{timeout}={saved}"])
+    check(run_ctl("ns_router", "del", "--ifname", "veth-mape")[0] == 0, "cleanup EIF lifetime")
+    print("PASS: UDP EIF mapping lifetime, address change, router services, port rebinding")
 
 
 def main():
@@ -906,6 +1015,7 @@ table inet eif_test {
 """)
         try:
             test_udp_eif()
+            test_udp_eif_lifetime()
         finally:
             netns_exec("ns_router", ["nft", "delete", "table", "inet", "eif_test"])
         rc, out, err = run_ctl("ns_router", "set", "--ifname", "veth-mape",

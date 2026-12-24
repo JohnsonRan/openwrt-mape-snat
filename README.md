@@ -42,11 +42,14 @@ backend for [luci-app-jp-ipoe](https://github.com/JohnsonRan/luci-app-jp-ipoe)
   lookup uses the WAN interface, conntrack zone, public IPv4 and UDP port.
   Explicit fw4 DNAT rules take precedence. The OpenWrt package ships a
   [forwarding rule](openwrt/README.md) for EIF using conntrack label 127.
-  Reserve ports used by router services and fixed forwards.
-  Different LAN endpoints require distinct public ports while EIF is active.
-  The reverse table holds up to 16,384 outbound flows per network namespace.
-  New EIF flows fail closed on exhaustion. Removing EIF stops new lookups,
-  while established conntrack translations continue until expiry.
+  Ports with a local UDP socket are skipped, and a router service started later
+  keeps its own inbound traffic. Reserve the ports of fixed forwards.
+  Each public port has one owner, and any answered flow in either direction
+  keeps the mapping open. Up to 16,384 mappings exist per network namespace.
+  When no exclusive port or table entry is left, new flows fall back to
+  ordinary SNAT without inbound access. Removing EIF stops new lookups, while
+  established conntrack translations continue until expiry. Losing the public
+  address ends them. `--eif` needs a kernel with `CONFIG_NF_CONNTRACK_LABELS`.
 
 ## CLI examples
 

@@ -105,9 +105,26 @@ exit 1
 EOF
 chmod +x "$TMP/bin/psnat-ctl"
 
+# nft: "-c" probes label support, "list" reports whether fw4 is loaded.
+cat > "$TMP/bin/nft" <<'EOF'
+#!/bin/sh
+case "$1" in
+	-c) grep -Fq 'ct label 127' && [ "${MOCK_LABELS:-1}" = 1 ] ;;
+	list) [ "${MOCK_FW4_LOADED:-1}" = 1 ] ;;
+	*) exit 1 ;;
+esac
+EOF
+cat > "$TMP/bin/fw4" <<'EOF'
+#!/bin/sh
+printf '%s\n' "$*" >> "$MOCK_FW4_LOG"
+[ "${MOCK_FW4_FAIL:-0}" = 0 ]
+EOF
+chmod +x "$TMP/bin/nft" "$TMP/bin/fw4"
+
 sed -e "s|^\\. /lib/functions.sh|. $TMP/lib/functions.sh|" \
     -e "s|^\\. /lib/functions/network.sh|. $TMP/lib/functions/network.sh|" \
     -e "s|^STATE_DIR=\"/var/run\"|STATE_DIR=\"$TMP/run\"|" \
+    -e "s|^EIF_TEMPLATE=.*|EIF_TEMPLATE=\"$REPO_DIR/openwrt/psnat/files/psnat-eif.nft\"|" \
     "$SYNC_SRC" > "$TMP/psnat-sync"
 chmod +x "$TMP/psnat-sync"
 
@@ -115,6 +132,8 @@ export PATH="$TMP/bin:$PATH"
 export MOCK_UCI_SH="$TMP/uci.sh"
 export MOCK_CTL_LOG="$TMP/ctl.log"
 export MOCK_LIVE_JSON="$TMP/live.json"
+export MOCK_FW4_LOG="$TMP/fw4.log"
+: > "$MOCK_FW4_LOG"
 : > "$MOCK_CTL_LOG"
 : > "$MOCK_LIVE_JSON"
 
@@ -135,19 +154,39 @@ EOF
 grep -Fq 'set --ifname pppoe-wan --masquerade --ecmp --ingress-dev eth0.2' "$MOCK_CTL_LOG" || fail "test1-cmd"
 grep -Fxq 'pppoe-wan' "$TMP/run/psnat.managed" || fail "test1-state"
 [ -f "$TMP/run/psnat.active" ] || fail "test1-active"
+[ ! -e "$TMP/run/psnat-eif.nft" ] && [ ! -s "$MOCK_FW4_LOG" ] || fail "test1-fw4-touched"
 echo "PASS: default enabled=1, PPPoE auto ingress-dev, masquerade ignores stale public_ip"
 
 echo 'UCI_wan_eim_udp=1' >> "$MOCK_UCI_SH"
 echo 'UCI_wan_eif_udp=1' >> "$MOCK_UCI_SH"
 "$TMP/psnat-sync" apply || fail "test1-eif"
 grep -Fq 'set --ifname pppoe-wan --masquerade --eim --eif --ecmp --ingress-dev eth0.2' "$MOCK_CTL_LOG" || fail "test1-eif-flags"
+cmp -s "$REPO_DIR/openwrt/psnat/files/psnat-eif.nft" "$TMP/run/psnat-eif.nft" || fail "test1-eif-rule"
+[ "$(grep -c 'reload' "$MOCK_FW4_LOG")" = 1 ] || fail "test1-eif-reload"
+"$TMP/psnat-sync" apply || fail "test1-eif-refresh"
+[ "$(grep -c 'reload' "$MOCK_FW4_LOG")" = 1 ] || fail "test1-eif-needless-reload"
 echo "PASS: PPPoE applies UDP EIM, EIF and ECMP together"
+
+# Test 1b: A kernel without conntrack labels must never get the fw4 rule, and
+# the policy still applies. A failed fw4 reload must not leave the rule behind.
+: > "$MOCK_CTL_LOG"
+MOCK_LABELS=0 "$TMP/psnat-sync" apply 2>/dev/null || fail "test1b-apply"
+grep -Fq 'set --ifname pppoe-wan --masquerade --eim --ecmp' "$MOCK_CTL_LOG" || fail "test1b-flags"
+[ ! -e "$TMP/run/psnat-eif.nft" ] || fail "test1b-rule-remained"
+[ "$(grep -c 'reload' "$MOCK_FW4_LOG")" = 2 ] || fail "test1b-reload"
+MOCK_FW4_FAIL=1 "$TMP/psnat-sync" apply 2>/dev/null && fail "test1b-fw4-should-fail"
+[ ! -e "$TMP/run/psnat-eif.nft" ] || fail "test1b-broken-rule-remained"
+: > "$MOCK_FW4_LOG"
+MOCK_FW4_LOADED=0 "$TMP/psnat-sync" apply || fail "test1b-fw4-stopped"
+[ -e "$TMP/run/psnat-eif.nft" ] && [ ! -s "$MOCK_FW4_LOG" ] || fail "test1b-fw4-stopped-rule"
+echo "PASS: EIF forward rule follows label support, policy state and fw4 state"
 
 # Test 2: Failed replacement MUST preserve existing managed policy and return nonzero.
 : > "$MOCK_CTL_LOG"
 MOCK_SET_FAIL=1 "$TMP/psnat-sync" apply && fail "test2-should-fail"
 grep -Fq 'del --ifname pppoe-wan' "$MOCK_CTL_LOG" && fail "test2-deleted-working-policy"
 grep -Fxq 'pppoe-wan' "$TMP/run/psnat.managed" || fail "test2-lost-ownership"
+[ -e "$TMP/run/psnat-eif.nft" ] || fail "test2-lost-eif-rule"
 echo "PASS: failed replacement preserves working managed policy and exits nonzero"
 
 # Test 3: Refuse MAP-E map-* namespace, external ifname policies, and external ifindex policies;
@@ -201,6 +240,7 @@ grep -Fxq 'pppoe-wan' "$TMP/run/psnat.managed" || fail "test4-forgot-failed-del"
 "$TMP/psnat-sync" stop || fail "test4-stop"
 [ ! -f "$TMP/run/psnat.managed" ] || fail "test4-state-remained"
 [ ! -f "$TMP/run/psnat.active" ] || fail "test4-active-remained"
+[ ! -e "$TMP/run/psnat-eif.nft" ] || fail "test4-eif-rule-remained"
 grep -Fq '"ifname":"map-wan6mape"' "$MOCK_LIVE_JSON" || fail "test4-deleted-mape"
 grep -Fq '"ifname":"eth1"' "$MOCK_LIVE_JSON" || fail "test4-deleted-external"
 grep -Fq '"iface":"eth2"' "$MOCK_LIVE_JSON" || fail "test4-deleted-ifindex"
