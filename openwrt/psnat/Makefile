@@ -4,7 +4,7 @@ include $(INCLUDE_DIR)/kernel.mk
 
 PKG_NAME:=psnat
 PKG_VERSION:=0.6.0
-PKG_RELEASE:=1
+PKG_RELEASE:=3
 PKG_LICENSE:=GPL-2.0-only
 PKG_EXTMOD_SUBDIRS:=kmod
 
@@ -55,6 +55,17 @@ define Package/psnat/conffiles
 /etc/config/psnat
 endef
 
+define Package/psnat/postinst
+#!/bin/sh
+if [ -z "$${IPKG_INSTROOT}" ] && [ -x /sbin/fw4 ] && nft list chain inet fw4 forward >/dev/null 2>&1; then
+	fw4 check && fw4 reload
+fi
+endef
+
+define Package/psnat/postrm
+$(Package/psnat/postinst)
+endef
+
 define Build/Prepare
 	mkdir -p $(PKG_BUILD_DIR)/kmod $(PKG_BUILD_DIR)/tools
 	$(CP) $(CURDIR)/../../kernel/psnat.c $(CURDIR)/../../kernel/psnat_uapi.h \
@@ -81,6 +92,8 @@ define Package/psnat/install
 	$(INSTALL_BIN) ./files/psnat.init $(1)/etc/init.d/psnat
 	$(INSTALL_DATA) ./files/psnat.hotplug $(1)/etc/hotplug.d/iface/95-psnat
 	$(INSTALL_BIN) ./files/psnat-sync $(1)/usr/sbin/psnat-sync
+	$(INSTALL_DIR) $(1)/usr/share/nftables.d/chain-post/forward
+	$(INSTALL_DATA) ./files/psnat-eif.nft $(1)/usr/share/nftables.d/chain-post/forward/90-psnat-eif.nft
 endef
 
 $(eval $(call KernelPackage,psnat))

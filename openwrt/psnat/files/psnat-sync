@@ -157,7 +157,7 @@ resolve_ingress_dev() {
 apply_one_policy() {
 	local sec="$1"
 	local enabled interface device masquerade public_ip ports reserve budget
-	local eim_udp ecmp gateway_only ingress_dev
+	local eim_udp eif_udp ecmp gateway_only ingress_dev
 	local dev resolved_ingress rc err_out
 
 	config_get_bool enabled "$sec" enabled 1
@@ -171,6 +171,7 @@ apply_one_policy() {
 	config_get reserve "$sec" reserve ""
 	config_get budget "$sec" budget ""
 	config_get_bool eim_udp "$sec" eim_udp 0
+	config_get_bool eif_udp "$sec" eif_udp 0
 	config_get_bool ecmp "$sec" ecmp 1
 	config_get_bool gateway_only "$sec" gateway_only 0
 	config_get ingress_dev "$sec" ingress_dev ""
@@ -241,6 +242,7 @@ apply_one_policy() {
 	[ -n "$reserve" ] && set -- "$@" --reserve "$reserve"
 	[ -n "$budget" ] && [ "$budget" != "0" ] && set -- "$@" --budget "$budget"
 	[ "$eim_udp" = 1 ] && set -- "$@" --eim
+	[ "$eim_udp" = 1 ] && [ "$eif_udp" = 1 ] && set -- "$@" --eif
 	[ "$ecmp" = 1 ] && set -- "$@" --ecmp
 	[ "$gateway_only" = 1 ] && set -- "$@" --gateway-only
 

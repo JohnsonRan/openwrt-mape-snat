@@ -1,0 +1,2 @@
+# PSNAT_EIF_LABEL is set only after reverse lookup and successful DNAT.
+ip protocol udp ct direction original ct state new ct status dnat ct label 127 counter accept comment "PSNAT UDP EIF"

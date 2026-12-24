@@ -44,7 +44,24 @@ config policy 'wan'
 	option masquerade '1'
 	option ecmp '1'
 	option eim_udp '0'
+	option eif_udp '0'
 ```
+
+For UDP Full Cone, enable both `eim_udp` and `eif_udp` on the WAN policy.
+This lets any external endpoint reach active forwarded UDP mappings. Keep
+`ecmp` enabled for PSNAT path selection. Apply the policy and test with a new
+UDP socket. Existing connections keep their original translation. No separate
+`nft_fullcone` module is required.
+
+The service package installs a fw4 chain-post/forward include and reloads
+an active fw4 after checking its rules on install and removal. With fw4
+automatic includes enabled and kernel conntrack labels available, the rule
+accepts new IPv4 UDP DNAT flows tagged by PSNAT after a successful EIF
+lookup. It respects earlier firewall drops and does not change packet marks.
+Reserve conntrack label **127** exclusively for PSNAT while the include is
+installed. Other rules assigning this label to UDP DNAT flows could also
+allow them through. Check the counter with `nft list chain inet fw4 forward`.
+Disabling EIF stops new lookups without flushing existing conntrack entries.
 
 For UCI `proto 'pppoe'` interfaces, `/usr/sbin/psnat-sync` automatically detects
 the underlying physical/VLAN device from `network.<iface>.device` and passes

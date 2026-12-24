@@ -41,6 +41,7 @@
 #include <net/net_namespace.h>
 #include <net/netns/generic.h>
 #include <net/route.h>
+#include <net/netfilter/nf_conntrack_labels.h>
 #include <net/sock.h>
 #include <net/netfilter/nf_conntrack.h>
 #include <net/netfilter/nf_conntrack_core.h>
@@ -91,6 +92,7 @@
 #define PSNAT_ECMP_MAX_FAILS		8u
 
 struct psnat_policy {
+	u32 id;
 	struct list_head list;
 	struct rcu_head rcu;
 	bool by_ifindex;
@@ -158,7 +160,25 @@ struct psnat_eim_bucket {
 	struct psnat_eim_slot slots[PSNAT_EIM_WAYS];
 };
 
+#define PSNAT_EIF_BUCKETS 1024
+#define PSNAT_EIF_LIMIT 16384
+
+struct psnat_eif_entry {
+	struct hlist_node node;
+	struct nf_conn *ct;
+	unsigned long born;
+	u32 policy_id;
+	int ifindex;
+};
+
+struct psnat_eif_bucket {
+	spinlock_t lock;
+	struct hlist_head entries;
+};
+
 struct psnat_eim_table {
+	struct psnat_eif_bucket reverse[PSNAT_EIF_BUCKETS];
+	atomic_t eif_count;
 	u32 hash_seed;
 	atomic_t active;
 	atomic_t port_use[65536];
@@ -279,6 +299,7 @@ struct psnat_net {
 	bool ecmp_hook_registered;
 	bool reap_stop;
 	struct nf_hook_ops nat_hook;
+	struct nf_hook_ops dnat_hook;
 	struct nf_hook_ops ecmp_hook;
 	struct psnat_claim_table *claims;
 	struct psnat_eim_table *eim;
@@ -398,6 +419,8 @@ static struct psnat_eim_table *psnat_eim_table_alloc(void)
 		return NULL;
 
 	eim->hash_seed = get_random_u32();
+	for (i = 0; i < PSNAT_EIF_BUCKETS; i++)
+		spin_lock_init(&eim->reverse[i].lock);
 	atomic_set(&eim->active, 0);
 	for (i = 0; i < PSNAT_EIM_BUCKETS; i++)
 		spin_lock_init(&eim->buckets[i].lock);
@@ -2005,6 +2028,164 @@ static int psnat_ensure_ecmp_locked(struct net *net, struct psnat_net *pnet)
 	return 0;
 }
 
+static struct psnat_policy *psnat_policy_match_dev_rcu(const struct psnat_net *pnet,
+						       const struct net_device *dev);
+
+/* Reverse translations are independent of the evictable EIM hint cache.
+ * Hold one reference per outbound flow, keyed by the actual translated port.
+ * A packet can reserve a port before confirmation but cannot open it yet.
+ */
+static bool psnat_eif_dead(const struct psnat_eif_entry *entry)
+{
+	return psnat_eim_anchor_dead(entry->ct, entry->born, jiffies) ||
+	       (nf_ct_is_confirmed(entry->ct) && nf_ct_is_expired(entry->ct) &&
+		!test_bit(IPS_OFFLOAD_BIT, &entry->ct->status));
+}
+
+static void psnat_eif_sweep(struct psnat_eim_table *table, bool drain)
+{
+	unsigned int i;
+
+	if (!atomic_read(&table->eif_count))
+		return;
+	for (i = 0; i < PSNAT_EIF_BUCKETS; i++) {
+		struct psnat_eif_bucket *bucket = &table->reverse[i];
+		struct psnat_eif_entry *entry;
+		struct hlist_node *tmp;
+		HLIST_HEAD(retired);
+
+		spin_lock_bh(&bucket->lock);
+		hlist_for_each_entry_safe(entry, tmp, &bucket->entries, node) {
+			if (!drain && !psnat_eif_dead(entry))
+				continue;
+			hlist_del(&entry->node);
+			hlist_add_head(&entry->node, &retired);
+			atomic_dec(&table->eif_count);
+		}
+		spin_unlock_bh(&bucket->lock);
+		hlist_for_each_entry_safe(entry, tmp, &retired, node) {
+			nf_ct_put(entry->ct);
+			kfree(entry);
+		}
+	}
+}
+
+static struct psnat_eif_bucket *psnat_eif_bucket(struct psnat_eim_table *table,
+						 __be32 addr, __be16 port)
+{
+	u32 hash = jhash_2words((__force u32)addr, (__force u16)port, table->hash_seed);
+
+	return &table->reverse[hash % PSNAT_EIF_BUCKETS];
+}
+
+static bool psnat_eif_matches(const struct psnat_eif_entry *entry, __be32 addr,
+			      __be16 port, u16 zone)
+{
+	const struct nf_conntrack_tuple *reply = &entry->ct->tuplehash[IP_CT_DIR_REPLY].tuple;
+
+	return reply->dst.u3.ip == addr && reply->dst.u.udp.port == port &&
+	       nf_ct_zone_id(nf_ct_zone(entry->ct), IP_CT_DIR_REPLY) == zone &&
+	       !psnat_eif_dead(entry);
+}
+
+/* Probe during port selection, then recheck and publish under the same lock.
+ * In contrast with ordinary SNAT, the remote endpoint cannot disambiguate
+ * two internal owners of a public UDP endpoint.
+ */
+static bool psnat_eif_available(struct psnat_eim_table *table, struct nf_conn *ct,
+				__be32 addr, __be16 port, u16 zone,
+				struct psnat_eif_entry *publish)
+{
+	struct psnat_eif_bucket *bucket = psnat_eif_bucket(table, addr, port);
+	const struct nf_conntrack_tuple *orig = &ct->tuplehash[IP_CT_DIR_ORIGINAL].tuple;
+	struct psnat_eif_entry *entry;
+	bool ok = true;
+
+	spin_lock_bh(&bucket->lock);
+	hlist_for_each_entry(entry, &bucket->entries, node) {
+		const struct nf_conntrack_tuple *other;
+
+		if (!psnat_eif_matches(entry, addr, port, zone))
+			continue;
+		other = &entry->ct->tuplehash[IP_CT_DIR_ORIGINAL].tuple;
+		if (other->src.u3.ip != orig->src.u3.ip ||
+		    other->src.u.udp.port != orig->src.u.udp.port) {
+			ok = false;
+			break;
+		}
+	}
+	if (ok && publish)
+		ok = atomic_add_unless(&table->eif_count, 1, PSNAT_EIF_LIMIT);
+	if (ok && publish) {
+		nf_conntrack_get(&ct->ct_general);
+		publish->ct = ct;
+		publish->born = jiffies;
+		hlist_add_head(&publish->node, &bucket->entries);
+	}
+	spin_unlock_bh(&bucket->lock);
+	return ok;
+}
+
+/* Reserved by the fw4 forward include shipped in the psnat package. */
+#define PSNAT_EIF_LABEL 127
+
+static unsigned int psnat_eif_dnat(void *priv, struct sk_buff *skb,
+				    const struct nf_hook_state *state)
+{
+	struct psnat_net *pnet = priv;
+	const struct psnat_policy *pol;
+	const struct nf_conntrack_tuple *tuple;
+	struct psnat_eif_bucket *bucket;
+	struct psnat_eif_entry *entry;
+	struct nf_nat_range2 range = { 0 };
+	enum ip_conntrack_info info;
+	struct nf_conn *ct = nf_ct_get(skb, &info);
+	u16 zone;
+
+	if (!state->in || !ct || info != IP_CT_NEW || nf_ct_protonum(ct) != IPPROTO_UDP ||
+	    nf_ct_is_confirmed(ct) || nf_nat_initialized(ct, NF_NAT_MANIP_DST))
+		return NF_ACCEPT;
+	pol = psnat_policy_match_dev_rcu(pnet, state->in);
+	if (!pol || !(pol->flags & PSNAT_POLICY_F_EIF_UDP))
+		return NF_ACCEPT;
+
+	tuple = &ct->tuplehash[IP_CT_DIR_ORIGINAL].tuple;
+	zone = nf_ct_zone_id(nf_ct_zone(ct), IP_CT_DIR_ORIGINAL);
+	bucket = psnat_eif_bucket(pnet->eim, tuple->dst.u3.ip, tuple->dst.u.udp.port);
+	spin_lock_bh(&bucket->lock);
+	hlist_for_each_entry(entry, &bucket->entries, node) {
+		const struct nf_conntrack_tuple *orig;
+
+		if (entry->policy_id != pol->id || entry->ifindex != state->in->ifindex ||
+		    !nf_ct_is_confirmed(entry->ct) ||
+		    !psnat_eif_matches(entry, tuple->dst.u3.ip, tuple->dst.u.udp.port, zone))
+			continue;
+		orig = &entry->ct->tuplehash[IP_CT_DIR_ORIGINAL].tuple;
+		range.flags = NF_NAT_RANGE_MAP_IPS | NF_NAT_RANGE_PROTO_SPECIFIED;
+		range.min_addr.ip = range.max_addr.ip = orig->src.u3.ip;
+		range.min_proto.udp.port = range.max_proto.udp.port = orig->src.u.udp.port;
+		break;
+	}
+	spin_unlock_bh(&bucket->lock);
+	if (!range.flags)
+		return NF_ACCEPT;
+	if (nf_nat_setup_info(ct, &range, NF_NAT_MANIP_DST) != NF_ACCEPT)
+		return NF_DROP;
+#ifdef CONFIG_NF_CONNTRACK_LABELS
+	if (ct->status & IPS_DST_NAT) {
+		struct nf_conn_labels *labels = nf_ct_labels_find(ct);
+
+		/* Only extend unconfirmed EIF flows. NAT setup may move ct->ext. */
+		if (!labels)
+			labels = nf_ct_ext_add(ct, NF_CT_EXT_LABELS, GFP_ATOMIC);
+		if (!labels)
+			return NF_DROP;
+		set_bit(PSNAT_EIF_LABEL, labels->bits);
+	}
+#endif
+	return NF_ACCEPT;
+}
+
 static void psnat_claim_reaper(struct work_struct *work)
 {
 	struct psnat_net *pnet = container_of(work, struct psnat_net, reaper.work);
@@ -2023,6 +2204,7 @@ static void psnat_claim_reaper(struct work_struct *work)
 	}
 
 	if (eim) {
+		psnat_eif_sweep(eim, false);
 		for (b = 0; b < PSNAT_EIM_BUCKETS; b++)
 			psnat_eim_sweep_bucket(eim, &eim->buckets[b], false);
 	}
@@ -2032,7 +2214,7 @@ static void psnat_claim_reaper(struct work_struct *work)
 
 	if (!READ_ONCE(pnet->reap_stop) &&
 	    ((claims && atomic_read(&claims->active) > 0) ||
-	     (eim && atomic_read(&eim->active) > 0) ||
+	     (eim && (atomic_read(&eim->active) || atomic_read(&eim->eif_count))) ||
 	     (ecmp && (atomic_read(&ecmp->inflight_active) > 0 ||
 		       atomic_read(&ecmp->dsts_active) > 0))))
 		schedule_delayed_work(&pnet->reaper, PSNAT_CLAIM_REAP_INTERVAL);
@@ -2200,6 +2382,9 @@ static int psnat_try_claim_port(unsigned short port, void *data)
 		return 1;
 	}
 	c->probes_used++;
+	if (c->proto == IPPROTO_UDP && (c->pol->flags & PSNAT_POLICY_F_EIF_UDP) &&
+	    !psnat_eif_available(c->eim, c->ct, c->public_ip, htons(port), c->zone_id, NULL))
+		return 1;
 
 	c->reply.dst.u3.ip = c->public_ip;
 	if (c->is_icmp)
@@ -2669,6 +2854,28 @@ static unsigned int psnat_hook(void *priv, struct sk_buff *skb,
 	}
 
 	ret = nf_nat_setup_info(ct, &range, NF_NAT_MANIP_SRC);
+	/* Only forwarded UDP creates an inbound mapping. Exclude router sockets,
+	 * hairpin traffic and flows already translated by port forwards.
+	 */
+	if (ret == NF_ACCEPT && proto == IPPROTO_UDP &&
+	    (pol->flags & PSNAT_POLICY_F_EIF_UDP) && skb->skb_iif &&
+	    skb->skb_iif != state->out->ifindex && !(ct->status & IPS_DST_NAT)) {
+		struct psnat_eif_entry *entry;
+		const struct nf_conntrack_tuple *reply = &ct->tuplehash[IP_CT_DIR_REPLY].tuple;
+
+		entry = kmalloc(sizeof(*entry), GFP_ATOMIC);
+		if (entry) {
+			entry->policy_id = pol->id;
+			entry->ifindex = state->out->ifindex;
+			if (!psnat_eif_available(ctx.eim, ct, reply->dst.u3.ip,
+						 reply->dst.u.udp.port, ctx.zone_id, entry)) {
+				kfree(entry);
+				ret = NF_DROP;
+			}
+		} else {
+			ret = NF_DROP;
+		}
+	}
 	rcu_read_unlock();
 
 	if (ret != NF_ACCEPT) {
@@ -2748,6 +2955,12 @@ static int psnat_ensure_hook_locked(struct net *net, struct psnat_net *pnet)
 		return err;
 	}
 
+	err = nf_nat_ipv4_register_fn(net, &pnet->dnat_hook);
+	if (err) {
+		nf_nat_ipv4_unregister_fn(net, &pnet->nat_hook);
+		nf_ct_netns_put(net, NFPROTO_IPV4);
+		return err;
+	}
 	WRITE_ONCE(pnet->hook_registered, true);
 	return 0;
 }
@@ -2757,6 +2970,7 @@ static void psnat_maybe_unhook_locked(struct net *net, struct psnat_net *pnet)
 	if (!pnet->hook_registered || pnet->policy_count > 0)
 		return;
 
+	nf_nat_ipv4_unregister_fn(net, &pnet->dnat_hook);
 	nf_nat_ipv4_unregister_fn(net, &pnet->nat_hook);
 	WRITE_ONCE(pnet->hook_registered, false);
 	synchronize_rcu();
@@ -2831,6 +3045,8 @@ static int psnat_cmd_set_policy(struct sk_buff *skb, struct genl_info *info)
 			return -EINVAL;
 	}
 	is_masq = (flags & PSNAT_POLICY_F_MASQUERADE) != 0;
+	if ((flags & PSNAT_POLICY_F_EIF_UDP) && !(flags & PSNAT_POLICY_F_EIM_UDP))
+		return -EINVAL;
 
 	if (info->attrs[PSNAT_ATTR_PUBLIC_IP])
 		public_ip = nla_get_be32(info->attrs[PSNAT_ATTR_PUBLIC_IP]);
@@ -2948,6 +3164,7 @@ static int psnat_cmd_set_policy(struct sk_buff *skb, struct genl_info *info)
 		return err;
 	}
 
+	pol->id = pnet->policy_gen;
 	old = psnat_policy_find_key_locked(pnet, pol->by_ifindex, pol->ifindex,
 					  pol->ifname);
 	if (old) {
@@ -2957,6 +3174,10 @@ static int psnat_cmd_set_policy(struct sk_buff *skb, struct genl_info *info)
 				     !(pol->flags & PSNAT_POLICY_F_ECMP);
 		__be32 old_ip = old->public_ip;
 
+		/* An identical hotplug refresh must not revoke active mappings. */
+		if (pol->flags == old->flags && pol->public_ip == old_ip &&
+		    !memcmp(pol->port_bits, old->port_bits, sizeof(pol->port_bits)))
+			pol->id = old->id;
 		list_replace_rcu(&old->list, &pol->list);
 		kvfree_rcu(old, rcu);
 		if (old_ip && old_ip != pol->public_ip)
@@ -3488,6 +3709,12 @@ static int __net_init psnat_net_init(struct net *net)
 	pnet->nat_hook.hooknum = NF_INET_POST_ROUTING;
 	pnet->nat_hook.priority = NF_IP_PRI_NAT_SRC - 10;
 	pnet->nat_hook.priv = pnet;
+	pnet->dnat_hook.hook = psnat_eif_dnat;
+	pnet->dnat_hook.pf = NFPROTO_IPV4;
+	pnet->dnat_hook.hooknum = NF_INET_PRE_ROUTING;
+	/* Give explicit fw4 port forwards precedence. */
+	pnet->dnat_hook.priority = NF_IP_PRI_NAT_DST + 2;
+	pnet->dnat_hook.priv = pnet;
 	pnet->ecmp_hook.hook = psnat_ecmp_in_hook;
 	pnet->ecmp_hook.pf = NFPROTO_IPV4;
 	pnet->ecmp_hook.hooknum = NF_INET_PRE_ROUTING;
@@ -3511,6 +3738,7 @@ static void __net_exit psnat_net_exit(struct net *net)
 		WRITE_ONCE(pnet->ecmp_hook_registered, false);
 	}
 	if (had_hook) {
+		nf_nat_ipv4_unregister_fn(net, &pnet->dnat_hook);
 		nf_nat_ipv4_unregister_fn(net, &pnet->nat_hook);
 		WRITE_ONCE(pnet->hook_registered, false);
 	}
@@ -3528,6 +3756,8 @@ static void __net_exit psnat_net_exit(struct net *net)
 	kvfree(pnet->claims);
 	pnet->claims = NULL;
 	psnat_eim_table_drain(pnet);
+	if (pnet->eim)
+		psnat_eif_sweep(pnet->eim, true);
 	kvfree(pnet->eim);
 	pnet->eim = NULL;
 	psnat_ecmp_table_drain(pnet);

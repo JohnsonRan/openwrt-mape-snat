@@ -137,6 +137,12 @@ grep -Fxq 'pppoe-wan' "$TMP/run/psnat.managed" || fail "test1-state"
 [ -f "$TMP/run/psnat.active" ] || fail "test1-active"
 echo "PASS: default enabled=1, PPPoE auto ingress-dev, masquerade ignores stale public_ip"
 
+echo 'UCI_wan_eim_udp=1' >> "$MOCK_UCI_SH"
+echo 'UCI_wan_eif_udp=1' >> "$MOCK_UCI_SH"
+"$TMP/psnat-sync" apply || fail "test1-eif"
+grep -Fq 'set --ifname pppoe-wan --masquerade --eim --eif --ecmp --ingress-dev eth0.2' "$MOCK_CTL_LOG" || fail "test1-eif-flags"
+echo "PASS: PPPoE applies UDP EIM, EIF and ECMP together"
+
 # Test 2: Failed replacement MUST preserve existing managed policy and return nonzero.
 : > "$MOCK_CTL_LOG"
 MOCK_SET_FAIL=1 "$TMP/psnat-sync" apply && fail "test2-should-fail"

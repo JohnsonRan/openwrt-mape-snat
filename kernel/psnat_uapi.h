@@ -15,10 +15,12 @@
 #define PSNAT_POLICY_F_ECMP		(1u << 1)
 #define PSNAT_POLICY_F_MASQUERADE	(1u << 2)
 #define PSNAT_POLICY_F_GATEWAY_ONLY	(1u << 3)
+#define PSNAT_POLICY_F_EIF_UDP		(1u << 4)
 #define PSNAT_POLICY_FLAGS_MASK		(PSNAT_POLICY_F_EIM_UDP | \
 					 PSNAT_POLICY_F_ECMP | \
 					 PSNAT_POLICY_F_MASQUERADE | \
-					 PSNAT_POLICY_F_GATEWAY_ONLY)
+					 PSNAT_POLICY_F_GATEWAY_ONLY | \
+					 PSNAT_POLICY_F_EIF_UDP)
 
 /* Byte-oriented wire format; independent of word size and endianness. */
 static inline void psnat_port_set(unsigned char *bits, unsigned int port)

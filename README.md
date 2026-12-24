@@ -33,9 +33,20 @@ backend for [luci-app-jp-ipoe](https://github.com/JohnsonRan/luci-app-jp-ipoe)
   zero extra probe traffic, and `NF_NETDEV_INGRESS` software-flowtable support
   for plain IPv4, 802.1Q/802.1AD VLAN, 4-in-6 (`IPPROTO_IPIP`), and PPPoE
   (`ETH_P_PPP_SES`, via `--ingress-dev`).
-- **UDP Endpoint-Independent Mapping (`--eim`)**: soft RFC 4787 Full-Cone
+- **UDP Endpoint-Independent Mapping (`--eim`)**: RFC 4787-style
   outbound port affinity per `(orig_zone, src_ip, src_port)` with safe fallback
   under port saturation.
+- **UDP Endpoint-Independent Filtering (`--eim --eif`, default off)**: allow a
+  new remote IP and port to reach a live, confirmed forwarded UDP mapping.
+  PSNAT still selects TCP and UDP ports, including with `--ecmp`. The reverse
+  lookup uses the WAN interface, conntrack zone, public IPv4 and UDP port.
+  Explicit fw4 DNAT rules take precedence. The OpenWrt package ships a
+  [forwarding rule](openwrt/README.md) for EIF using conntrack label 127.
+  Reserve ports used by router services and fixed forwards.
+  Different LAN endpoints require distinct public ports while EIF is active.
+  The reverse table holds up to 16,384 outbound flows per network namespace.
+  New EIF flows fail closed on exhaustion. Removing EIF stops new lookups,
+  while established conntrack translations continue until expiry.
 
 ## CLI examples
 

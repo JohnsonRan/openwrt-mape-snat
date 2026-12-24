@@ -163,8 +163,15 @@ return view.extend({
 		o.rmempty = false;
 		o.editable = true;
 
-		o = s.taboption('general', form.Flag, 'eim_udp', _('UDP EIM (Full-Cone)'),
+		o = s.taboption('general', form.Flag, 'eim_udp', _('UDP EIM'),
 			_('Keep a stable external UDP port per LAN endpoint across destinations (RFC 4787 Endpoint-Independent Mapping).'));
+		o.default = '0';
+		o.rmempty = false;
+		o.editable = true;
+
+		o = s.taboption('general', form.Flag, 'eif_udp', _('UDP EIF (Full Cone)'),
+			_('Allow any remote endpoint to reach active forwarded UDP mappings. Requires UDP EIM.'));
+		o.depends('eim_udp', '1');
 		o.default = '0';
 		o.rmempty = false;
 		o.editable = true;
@@ -378,6 +385,7 @@ return view.extend({
 				if (p.masquerade) badges.push(E('span', { 'class': 'psnat-badge' }, [ txt(_('Masquerade')) ]));
 				if (p.ecmp) badges.push(E('span', { 'class': 'psnat-badge' }, [ txt('ECMP') ]));
 				if (p.eim_udp) badges.push(E('span', { 'class': 'psnat-badge' }, [ txt('UDP EIM') ]));
+				if (p.eif_udp) badges.push(E('span', { 'class': 'psnat-badge' }, [ txt('UDP EIF') ]));
 				if (p.gateway_only) badges.push(E('span', { 'class': 'psnat-badge' }, [ txt(_('Gateway Only')) ]));
 				if (badges.length === 0) badges.push(E('span', {}, [ txt('-') ]));
 

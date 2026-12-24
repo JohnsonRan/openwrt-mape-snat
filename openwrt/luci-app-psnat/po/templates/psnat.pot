@@ -55,7 +55,13 @@ msgstr ""
 msgid "Only process gateway-routed public IPv4 destinations and skip same-subnet LAN and private/CGNAT ranges. Enable this when attaching to br-lan on a single-arm bypass router."
 msgstr ""
 
-msgid "UDP EIM (Full-Cone)"
+msgid "UDP EIF (Full Cone)"
+msgstr ""
+
+msgid "UDP EIF"
+msgstr ""
+
+msgid "Allow any remote endpoint to reach active forwarded UDP mappings. Requires UDP EIM."
 msgstr ""
 
 msgid "Keep a stable external UDP port per LAN endpoint across destinations (RFC 4787 Endpoint-Independent Mapping)."

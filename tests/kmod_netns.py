@@ -499,6 +499,72 @@ print(json.dumps({"count": len(names), "unique": len(set(names)), "intr": intr})
 '''
 
 
+def test_udp_eif():
+    """Send a first packet from an unrelated WAN IP and port to a live binding."""
+    def udp(ns, addr):
+        # A socket stays in its creation namespace after restoring the caller.
+        with open("/proc/self/ns/net", "rb") as current, open("/run/netns/" + ns, "rb") as target:
+            os.setns(target.fileno(), 0)
+            try:
+                sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                sock.bind(addr)
+                sock.settimeout(0.5)
+                return sock
+            finally:
+                os.setns(current.fileno(), 0)
+
+    def expect_timeout(sock):
+        try:
+            packet = sock.recvfrom(1024)
+        except socket.timeout:
+            return
+        raise RuntimeError(f"unexpected inbound datagram {packet}")
+
+    policy = ("set", "--ifname", "veth-mape", "--masquerade", "--ports", "31100-31101")
+    check(run_ctl("ns_router", *policy, "--eif")[0] != 0, "EIF requires EIM")
+    with udp("ns_wan", ("198.51.100.1", 9370)) as primary, \
+         udp("ns_wan", ("198.51.100.2", 9371)) as alternate, \
+         udp("ns_wan", ("198.51.100.2", 9372)) as other:
+        for enabled in (False, True):
+            flags = ["--eim", "--ecmp"]
+            if enabled:
+                flags.append("--eif")
+            rc, out, err = run_ctl("ns_router", *policy, *flags)
+            check(rc == 0 and json.loads(out)["eif_udp"] == enabled, (rc, out, err))
+            with udp("ns_lan", ("10.0.0.2", 31100 + int(enabled))) as client:
+                client.sendto(b"out", primary.getsockname())
+                data, public = primary.recvfrom(1024)
+                check(data == b"out" and public == ("100.64.0.2", 31100 + int(enabled)), public)
+                alternate.sendto(b"new", public)
+                if not enabled:
+                    expect_timeout(client)
+                    continue
+                check(client.recvfrom(1024) == (b"new", alternate.getsockname()), "EIF failed")
+                client.sendto(b"same", other.getsockname())
+                check(other.recvfrom(1024) == (b"same", public), "EIM changed")
+                # A second LAN host uses the same port towards a different peer.
+                # Ordinary SNAT can share it, but an EIF reverse lookup cannot.
+                netns_exec("ns_lan", ["ip", "addr", "add", "10.0.0.3/24", "dev", "veth-lan"])
+                try:
+                    with udp("ns_lan", ("10.0.0.3", 31101)) as second, \
+                         udp("ns_wan", ("198.51.100.2", 9374)) as third, \
+                         udp("ns_wan", ("198.51.100.1", 9375)) as distinct:
+                        second.sendto(b"second", distinct.getsockname())
+                        data, public2 = distinct.recvfrom(1024)
+                        check(data == b"second" and public2 != public, "ambiguous public port")
+                        third.sendto(b"one", public)
+                        third.sendto(b"two", public2)
+                        check(client.recv(64) == b"one" and second.recv(64) == b"two", "wrong owner")
+                finally:
+                    netns_exec("ns_lan", ["ip", "addr", "del", "10.0.0.3/24", "dev", "veth-lan"])
+                check(run_ctl("ns_router", *policy, "--eim")[0] == 0, "disable EIF")
+                with udp("ns_wan", ("198.51.100.2", 9373)) as fresh:
+                    fresh.sendto(b"closed", public)
+                    expect_timeout(client)
+    check(run_ctl("ns_router", "del", "--ifname", "veth-mape")[0] == 0, "cleanup EIF")
+    print("PASS: UDP EIM + ECMP, optional EIF, new source IP and port, policy revocation")
+
+
 def main():
     if sys.argv[1:] != ["--isolated"]:
         probe = subprocess.run(ctl_argv("stats"),
@@ -826,6 +892,22 @@ table ip fw4_sim {
         # multi-destination port reuse, hot reservation migration, saturation
         # fallback without artificial exhaustion, and non-UDP isolation.
         setup_psnat_link()
+        # Emulate fw4 without its optional blanket DNAT accept rule.
+        rule = pathlib.Path(__file__).resolve().parents[1] / "openwrt/psnat/files/psnat-eif.nft"
+        netns_exec("ns_router", ["nft", "-f", "-"], input_bytes=b"""
+table inet eif_test {
+    chain forward {
+        type filter hook forward priority filter; policy drop;
+        oifname "veth-mape" accept
+        ct state established,related accept
+""" + rule.read_bytes() + b"""
+    }
+}
+""")
+        try:
+            test_udp_eif()
+        finally:
+            netns_exec("ns_router", ["nft", "delete", "table", "inet", "eif_test"])
         rc, out, err = run_ctl("ns_router", "set", "--ifname", "veth-mape",
                                "--ip", "192.0.2.1", "--ports", "6000-6063", "--eim")
         check(rc == 0 and json.loads(out).get("eim_udp") is True, (rc, out, err))

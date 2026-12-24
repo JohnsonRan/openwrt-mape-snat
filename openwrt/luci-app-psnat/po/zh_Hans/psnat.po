@@ -57,8 +57,14 @@ msgstr "旁路由（仅网关流量）"
 msgid "Only process gateway-routed public IPv4 destinations and skip same-subnet LAN and private/CGNAT ranges. Enable this when attaching to br-lan on a single-arm bypass router."
 msgstr "仅处理经网关转发的公网 IPv4 目标，自动跳过同网段局域网和私有/CGNAT 网段。单臂旁路由绑定 br-lan 时请开启此项。"
 
-msgid "UDP EIM (Full-Cone)"
-msgstr "UDP EIM（Full-Cone）"
+msgid "UDP EIF (Full Cone)"
+msgstr "UDP EIF（完全圆锥型）"
+
+msgid "UDP EIF"
+msgstr "UDP EIF"
+
+msgid "Allow any remote endpoint to reach active forwarded UDP mappings. Requires UDP EIM."
+msgstr "允许任意远端通过现有的 UDP 转发映射回连。需要启用 UDP EIM。"
 
 msgid "Keep a stable external UDP port per LAN endpoint across destinations (RFC 4787 Endpoint-Independent Mapping)."
 msgstr "为同一局域网 UDP 端点在访问不同目标时尽量保持相同的外部源端口（RFC 4787 端点无关映射）。"

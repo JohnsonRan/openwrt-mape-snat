@@ -3,7 +3,7 @@ include $(TOPDIR)/rules.mk
 
 PKG_NAME:=luci-app-psnat
 PKG_VERSION:=0.6.0
-PKG_RELEASE:=1
+PKG_RELEASE:=2
 
 LUCI_TITLE:=LuCI support for PSNAT (Policy & ECMP-aware SNAT)
 LUCI_DESCRIPTION:=Configure PSNAT policies for PPPoE, DHCP, static WAN, and bypass routers, and monitor live ECMP/EIM kernel statistics.
