@@ -85,7 +85,7 @@ psnat-ctl --json ecmp
 
 | Command | Requirements | What runs |
 |---|---|---|
-| `make test` | make, C11 compiler and pthreads | Selector, hybrid order, reservations, exhaustion, 16-thread storm, EIM/claim lifecycle, and Netlink dump tests |
+| `make test` | make, C11 compiler and pthreads | Selector, hybrid order, reservations, exhaustion, 16-thread storm, EIM/claim lifecycle, EIM/EIF flow tracking, and Netlink dump tests |
 | `make coverage` | same | Compare linear, dispersed, mixed and hybrid orders at all 1,004 starts |
 | `sudo make netns` | Python 3, util-linux, iproute2, nftables, namespace privileges | Stock Linux SNAT conflict, control and destination reuse |
 | `sudo make kmod-netns` | Same + loaded `psnat.ko` (skips cleanly if absent) | 3-netns live data-plane suite: TCP/UDP/ICMP, EIM, ECMP, Masquerade, `--gateway-only`, `ETH_P_PPP_SES` ingress, `inetaddr` flush |

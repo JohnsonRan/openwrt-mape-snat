@@ -73,10 +73,11 @@
  */
 #define PSNAT_EIM_BINDINGS		65536
 #define PSNAT_EIM_IDLE_TTL		(120 * HZ)
-#define PSNAT_FLOW_UNCONFIRMED_GRACE	(2 * HZ)
-#define PSNAT_FLOW_SWEEP		256	/* flows checked per lock hold */
+#define PSNAT_FLOW_GRACE		(2 * HZ)
+#define PSNAT_REAP_LAG			(2 * HZ)	/* the reaper has seen every flow by then */
+#define PSNAT_FLOW_SWEEP		256	/* flows of a list checked per lock hold */
 #define PSNAT_FLOW_PRUNE		4	/* flows checked per new flow */
-#define PSNAT_FLOW_WALK			64	/* flows a packet looks at */
+#define PSNAT_FLOW_WALK			64	/* flows of a mapping a packet looks at */
 #define PSNAT_ECMP_INFLIGHT_BUCKETS	256
 #define PSNAT_ECMP_INFLIGHT_WAYS		4
 #define PSNAT_ECMP_INFLIGHT_TIMEOUT	((5 * HZ) / 2)
@@ -172,6 +173,7 @@ struct psnat_flows {
 	struct list_head list;
 	unsigned int count;
 	unsigned int unchecked;		/* what is left of the current sweep */
+	unsigned long last_confirmed;	/* when a live confirmed flow was last seen */
 };
 
 /* One internal UDP endpoint and the public port it uses for every remote. */
@@ -439,12 +441,17 @@ static bool psnat_flow_dead(const struct psnat_flow *flow)
 
 	if (nf_ct_is_dying(ct) || refcount_read(&ct->ct_general.use) <= 1)
 		return true;
+	/* A flow that was confirmed only just may still show its old timeout on
+	 * this CPU, which looks expired.
+	 */
+	if (time_before(jiffies, flow->born + PSNAT_FLOW_GRACE))
+		return false;
 	/* If an unconfirmed packet is dropped after NAT setup, both claim and
-	 * EIM tables hold a ref (use == 2). Release the flow after a short grace
-	 * window so psnat_claim_reaper observes use <= 1 and reclaims ct.
+	 * EIM tables hold a ref (use == 2). Release the flow so that
+	 * psnat_claim_reaper observes use <= 1 and reclaims ct.
 	 */
 	if (!nf_ct_is_confirmed(ct))
-		return time_after_eq(jiffies, flow->born + PSNAT_FLOW_UNCONFIRMED_GRACE);
+		return true;
 	/* Conntrack may take a minute to collect an expired entry. The timeout of
 	 * an offloaded one is not kept up to date.
 	 */
@@ -461,6 +468,7 @@ static void psnat_flows_init(struct psnat_flows *flows)
 	INIT_LIST_HEAD(&flows->list);
 	flows->count = 0;
 	flows->unchecked = 0;
+	flows->last_confirmed = jiffies - PSNAT_REAP_LAG;
 }
 
 /* Best effort: without memory, only the idle timer keeps the binding. */
@@ -493,6 +501,8 @@ static void psnat_flows_prune(struct psnat_flows *flows, unsigned int n,
 			list_move_tail(&flow->node, retired);
 			flows->count--;
 		} else {
+			if (nf_ct_is_confirmed(flow->ct))
+				flows->last_confirmed = jiffies;
 			list_move_tail(&flow->node, &flows->list);
 		}
 	}
@@ -636,6 +646,7 @@ static void psnat_eim_flush_ip(struct psnat_net *pnet, __be32 ip)
 		}
 		spin_unlock_bh(&bucket->lock);
 		psnat_flows_put(&retired);
+		cond_resched();
 	}
 }
 
@@ -656,7 +667,7 @@ static void psnat_maybe_drain_eim_locked(struct psnat_net *pnet)
 	psnat_eim_table_drain(pnet);
 }
 
-/* Only the reaper ends a binding, so one that is still here is valid. */
+/* The reaper ends idle bindings, so one that is still here is valid. */
 static bool psnat_eim_lookup(struct psnat_net *pnet,
 			    const struct psnat_eim_key *key, u16 *port_out)
 {
@@ -693,6 +704,11 @@ static bool psnat_eim_make_room_locked(struct psnat_net *pnet,
 		struct list_head *flows = &binding->flows.list;
 
 		if (list_empty(flows)) {
+			/* Inbound flows are not in this list. The reaper refreshes
+			 * the binding for them.
+			 */
+			if (time_before(jiffies, binding->last_live + PSNAT_REAP_LAG))
+				continue;
 			if (!idle || time_before(binding->last_live, idle->last_live))
 				idle = binding;
 		} else if (list_is_singular(flows) &&
@@ -2064,15 +2080,17 @@ static bool psnat_eif_map_live(const struct psnat_eif_map *map, bool confirmed)
 {
 	unsigned int left = PSNAT_FLOW_WALK;
 	const struct psnat_flow *flow;
-	bool opened = !confirmed;
 
 	list_for_each_entry_reverse(flow, &map->flows.list, node) {
-		/* So many ended since the last sweep. Leave the rest to the next
-		 * one, unless none of them ever got out.
+		/* So many ended or did not get out since the last sweep. Go by
+		 * what the sweep has seen.
 		 */
-		if (!left--)
-			return opened;
-		opened |= nf_ct_is_confirmed(flow->ct);
+		if (!left--) {
+			if (!confirmed || time_before(jiffies, map->flows.last_confirmed +
+							       PSNAT_REAP_LAG))
+				return true;
+			break;
+		}
 		if (!psnat_flow_dead(flow) &&
 		    (!confirmed || nf_ct_is_confirmed(flow->ct)))
 			return true;
@@ -2162,7 +2180,7 @@ static void psnat_eif_sweep(struct psnat_eim_table *table, bool drain, __be32 ip
 					psnat_eif_settle(map, flow, false, &retired);
 				if (psnat_flows_sweep(&map->flows, first, &more, &retired))
 					psnat_eif_keep_binding(table, map);
-				else
+				else if (!map->waiting.count)
 					psnat_eif_free_map(table, map, &retired);
 			}
 			spin_unlock_bh(&bucket->lock);

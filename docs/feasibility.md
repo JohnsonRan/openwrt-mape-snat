@@ -183,17 +183,18 @@ model as an atomic conntrack allocator.
   outbound packet (REQ-5). The number of references has no fixed limit. An ended
   flow counts towards `nf_conntrack_max` until its reference is dropped, so every
   new flow also checks the four flows of its binding that were not checked for
-  the longest time. That keeps the excess to a fraction of the live flows in a
-  flood. The reaper checks all of them every 500 ms, 256 per lock hold. The only
-  exceptions to the lifetime are a failed atomic allocation, which leaves a flow
-  untracked, and a table with 65,536 bindings. A new one then replaces the longest
-  idle binding of its bucket or, failing that, one with a single unanswered flow.
-  If there is none either, the new endpoint gets no binding. Unconfirmed flows expire
-  after a 2s grace window so aborted packets do not deadlock with
-  `mape_claim_table`. EIF mappings track outbound and answered inbound flows the
-  same way, but at most 64 inbound flows without an answer, because remote hosts
-  can create those at will. One that 64 newer flows push out before the internal
-  host answers stays untracked. Disabling or removing
+  the longest time. The reaper checks all of them every 500 ms, 256 of a binding
+  per lock hold. In a flood, the excess is about what arrives in that time. The
+  lifetime has these exceptions: a failed atomic allocation leaves a flow
+  untracked, a changed port set or an EIF port that belongs to another endpoint
+  moves the binding, and the table holds 65,536 bindings. A new one then replaces
+  the longest idle binding of its bucket or, failing that, one with a single
+  unanswered flow. If there is none either, the new endpoint gets no binding.
+  Unconfirmed flows expire after a 2s grace window so aborted packets do not
+  deadlock with `mape_claim_table`. EIF mappings track outbound and answered
+  inbound flows the same way, but at most 64 inbound flows without an answer,
+  because remote hosts can create those at will. One that 64 newer flows push out
+  before the internal host answers stays untracked. Disabling or removing
   the last `--eim` policy drains cached entries after `synchronize_rcu()`, and
   netns teardown drains and frees the EIM table before `nf_ct_netns_put()`.
 

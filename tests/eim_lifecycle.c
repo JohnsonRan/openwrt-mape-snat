@@ -22,7 +22,7 @@ enum {
 	EIM_BUCKETS = 4096,
 	EIM_BINDINGS = 65536,
 	EIM_IDLE_TTL = 120,
-	FLOW_UNCONFIRMED_GRACE = 2,
+	FLOW_GRACE = 2,
 	FLOW_PRUNE = 4,
 	WORKERS = 16,
 };
@@ -254,8 +254,10 @@ static bool flow_dead(const struct flow *flow, uint64_t now)
 
 	if (atomic_load(&ct->dying) || atomic_load(&ct->refcount) <= 1)
 		return true;
+	if (now < flow->born + FLOW_GRACE)
+		return false;
 	if (!atomic_load(&ct->confirmed))
-		return now >= flow->born + FLOW_UNCONFIRMED_GRACE;
+		return true;
 	return ct->expires_at && now >= ct->expires_at;
 }
 
@@ -750,7 +752,7 @@ static void test_unconfirmed_grace_and_confirmed_longevity(void)
 	eim_sweep(&eim, 101, false);
 	claim_sweep(&claims, false);
 	assert(atomic_load(&live_ct_allocs) == 1);
-	eim_sweep(&eim, 100 + FLOW_UNCONFIRMED_GRACE, false);
+	eim_sweep(&eim, 100 + FLOW_GRACE, false);
 	claim_sweep(&claims, false);
 	assert(atomic_load(&live_ct_allocs) == 0);
 
