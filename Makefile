@@ -4,12 +4,13 @@ OUT := $(CURDIR)/build
 PROBE := $(OUT)/probe
 
 .PHONY: test ctl netns kmod-netns vm-test coverage probe kmod clean
-test: $(OUT)/selector-test $(OUT)/concurrent $(OUT)/claim-lifecycle $(OUT)/eim-lifecycle $(OUT)/eim-flows $(OUT)/psnat-ctl $(OUT)/ctl-dump
+test: $(OUT)/selector-test $(OUT)/concurrent $(OUT)/claim-lifecycle $(OUT)/eim-lifecycle $(OUT)/eim-flows $(OUT)/ecmp-learning $(OUT)/psnat-ctl $(OUT)/ctl-dump
 	$(OUT)/selector-test
 	$(OUT)/concurrent
 	$(OUT)/claim-lifecycle
 	$(OUT)/eim-lifecycle
 	$(OUT)/eim-flows
+	$(OUT)/ecmp-learning
 	$(OUT)/ctl-dump
 	python3 tests/ctl_dump.py
 	sh tests/psnat-sync.sh
@@ -48,6 +49,20 @@ $(OUT)/eim-flows: tests/eim_flows.c tests/kernel_shim.h kernel/psnat.c kernel/ps
 		/^\/\* Reserved by the fw4 rules/ { p = 0 } \
 		p' kernel/psnat.c > $(OUT)/eim_flows.h
 	$(CC) $(CFLAGS) -std=c11 -O2 -Wall -Wextra -Werror -UNDEBUG -Ikernel -Itests -I$(OUT) $< -o $@
+
+# So does this one.
+$(OUT)/ecmp-learning: tests/ecmp_learning.c tests/kernel_shim.h kernel/psnat.c
+	mkdir -p $(OUT)
+	awk '/^#define PSNAT_ECMP_/ { print } \
+		/^struct psnat_ecmp_inflight_key \{/ { p = 1 } \
+		/^static inline u32 psnat_ecmp_inflight_hash\(/ { p = 1 } \
+		/^static void psnat_ecmp_sweep\(/ { p = 1 } \
+		/^static u16 psnat_ecmp_claim_candidate\(/ { p = 1 } \
+		/^static unsigned int psnat_hook\(/ { p = 0 } \
+		/^#ifdef CONFIG_NETFILTER_INGRESS/ { p = 0 } \
+		/^static void psnat_maybe_disable_ecmp_locked\(/ { p = 0 } \
+		p' kernel/psnat.c > $(OUT)/ecmp_learning.h
+	$(CC) $(CFLAGS) -std=c11 -O2 -Wall -Wextra -Werror -UNDEBUG -Itests -I$(OUT) $< -o $@
 
 $(OUT)/concurrent: tests/concurrent.c kernel/selector.h
 	mkdir -p $(OUT)
