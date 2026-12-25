@@ -36,7 +36,8 @@ backend for [luci-app-jp-ipoe](https://github.com/JohnsonRan/luci-app-jp-ipoe)
 - **UDP Endpoint-Independent Mapping (`--eim`)**: RFC 4787-style
   outbound port affinity per `(orig_zone, src_ip, src_port)` with safe fallback
   under port saturation. A binding keeps its public port while any flow uses it
-  and for two minutes after the last one ends. It tracks up to 64 flows.
+  and for two minutes after the last one ends. Up to 65,536 bindings exist per
+  network namespace. A new one can only replace a binding that no flow uses.
 - **UDP Endpoint-Independent Filtering (`--eim --eif`, default off)**: allow a
   new remote IP and port to reach a live, confirmed forwarded UDP mapping.
   PSNAT still selects TCP and UDP ports, including with `--ecmp`. The reverse
@@ -48,10 +49,9 @@ backend for [luci-app-jp-ipoe](https://github.com/JohnsonRan/luci-app-jp-ipoe)
   UDP sent by the router itself stays closed unless `--eif-cgroups` lists the
   cgroup v2 path of the service, `services/<name>`. This gives LAN devices
   behind a transparent proxy Full Cone for the traffic the proxy sends directly.
-  Each public port has one owner, and any answered flow in either direction
-  keeps the mapping open. Up to 16,384 mappings exist per network namespace.
-  When no exclusive port or table entry is left, new flows fall back to
-  ordinary SNAT without inbound access. Removing EIF stops new lookups, while
+  Each public port has one owner, and any outbound or answered inbound flow
+  keeps the mapping open. When no exclusive port is left, new flows fall back
+  to ordinary SNAT without inbound access. Removing EIF stops new lookups, while
   established conntrack translations continue until expiry. Losing the public
   address ends them. `--eif` needs a kernel with `CONFIG_NF_CONNTRACK_LABELS`.
 

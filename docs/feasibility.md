@@ -166,7 +166,7 @@ model as an atomic conntrack allocator.
   across policy reinstalls. Namespace teardown cancels the unhook worker,
   unregisters the hook, waits for RCU, cancels the reaper and drains all claims.
 - **Opt-in soft UDP Endpoint-Independent Mapping (`--eim`):** Policies with
-  `MAPE_POLICY_F_EIM_UDP` maintain a per-netns 512-bucket × 4-way table
+  `MAPE_POLICY_F_EIM_UDP` maintain a per-netns hash table
   keyed by `(orig_zone_id, proto, src_ip, src_port, public_ip)` alongside an
   O(1) netns-wide per-port `port_use` reference counter and a policy-local
   `port_bits` bitmap. Inbound filtering remains address- and port-dependent
@@ -176,17 +176,20 @@ model as an atomic conntrack allocator.
   `orig_port` if legal and unowned) and Pass 2 falls back to normal hybrid sharing
   if all ports already have active EIM entries, preserving full 240-port v6plus /
   1,008-port OCN capacity. Concurrent first-flow misses publish before
-  `nf_nat_setup_info()` so racing CPUs converge on the winner's port; bucket
-  eviction prefers anchor-less idle entries and then unassured entries, never
-  evicting live `IPS_ASSURED` mappings. Each slot holds up to 64 `nf_conn` anchor
-  references. In a full slot, a new flow replaces the unconfirmed or unassured
-  anchor that expires first, and assured anchors keep their place. The 120s idle
-  TTL starts when the last anchor ends, so a binding never expires under a live
-  tracked flow (RFC 4787 REQ-1, REQ-6) and lasts at least two minutes after its
-  last outbound packet (REQ-5). A flow beyond the 64 is not tracked. Its binding
-  can only be lost if all tracked flows end first and no new flow follows within
-  the TTL. Unconfirmed anchors expire after a 2s grace window so aborted packets
-  do not deadlock with `mape_claim_table`. Disabling or removing
+  `nf_nat_setup_info()` so racing CPUs converge on the winner's port. A binding
+  holds a reference to every `nf_conn` that uses it. The 120s idle TTL starts
+  when the last of them ends or expires, so a binding never expires under a
+  live flow (RFC 4787 REQ-1, REQ-6) and lasts at least two minutes after its last
+  outbound packet (REQ-5). The references are kept in a list without a fixed
+  limit, bounded by `nf_conntrack_max`; the reaper checks up to 1,024 of each
+  binding every 500 ms and rotates through longer lists. The only exceptions to
+  the lifetime are a failed atomic allocation, which leaves a flow untracked, and
+  a table with 65,536 bindings, where a new one replaces the longest idle binding
+  of its bucket. A binding with flows is never replaced. Unconfirmed flows expire
+  after a 2s grace window so aborted packets do not deadlock with
+  `mape_claim_table`. EIF mappings track outbound and answered inbound flows the
+  same way, but at most 64 inbound flows without an answer, because remote hosts
+  can create those at will. Disabling or removing
   the last `--eim` policy drains cached entries after `synchronize_rcu()`, and
   netns teardown drains and frees the EIM table before `nf_ct_netns_put()`.
 
