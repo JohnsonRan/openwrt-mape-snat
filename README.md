@@ -35,7 +35,10 @@ backend for [luci-app-jp-ipoe](https://github.com/JohnsonRan/luci-app-jp-ipoe)
   (`ETH_P_PPP_SES`, via `--ingress-dev`).
 - **UDP Endpoint-Independent Mapping (`--eim`)**: RFC 4787-style
   outbound port affinity per `(orig_zone, src_ip, src_port)` with safe fallback
-  under port saturation.
+  under port saturation. A binding keeps its public port while any flow uses it
+  and for two minutes after the last one ends. Up to 65,536 bindings exist per
+  network namespace. In a full table, a new one replaces a binding that is idle or
+  has a single unanswered flow.
 - **UDP Endpoint-Independent Filtering (`--eim --eif`, default off)**: allow a
   new remote IP and port to reach a live, confirmed forwarded UDP mapping.
   PSNAT still selects TCP and UDP ports, including with `--ecmp`. The reverse
@@ -47,10 +50,9 @@ backend for [luci-app-jp-ipoe](https://github.com/JohnsonRan/luci-app-jp-ipoe)
   UDP sent by the router itself stays closed unless `--eif-cgroups` lists the
   cgroup v2 path of the service, `services/<name>`. This gives LAN devices
   behind a transparent proxy Full Cone for the traffic the proxy sends directly.
-  Each public port has one owner, and any answered flow in either direction
-  keeps the mapping open. Up to 16,384 mappings exist per network namespace.
-  When no exclusive port or table entry is left, new flows fall back to
-  ordinary SNAT without inbound access. Removing EIF stops new lookups, while
+  Each public port has one owner, and any tracked outbound or answered inbound
+  flow keeps the mapping open. When no exclusive port is left, new flows fall
+  back to ordinary SNAT without inbound access. Removing EIF stops new lookups, while
   established conntrack translations continue until expiry. Losing the public
   address ends them. `--eif` needs a kernel with `CONFIG_NF_CONNTRACK_LABELS`.
 
@@ -83,12 +85,12 @@ psnat-ctl --json ecmp
 
 | Command | Requirements | What runs |
 |---|---|---|
-| `make test` | make, C11 compiler and pthreads | Selector, hybrid order, reservations, exhaustion, 16-thread storm, EIM/claim lifecycle, and Netlink dump tests |
+| `make test` | make, C11 compiler and pthreads | Selector, hybrid order, reservations, exhaustion, 16-thread storm, EIM/claim lifecycle, EIM/EIF flow tracking, and Netlink dump tests |
 | `make coverage` | same | Compare linear, dispersed, mixed and hybrid orders at all 1,004 starts |
 | `sudo make netns` | Python 3, util-linux, iproute2, nftables, namespace privileges | Stock Linux SNAT conflict, control and destination reuse |
 | `sudo make kmod-netns` | Same + loaded `psnat.ko` (skips cleanly if absent) | 3-netns live data-plane suite: TCP/UDP/ICMP, EIM, ECMP, Masquerade, `--gateway-only`, `ETH_P_PPP_SES` ingress, `inetaddr` flush |
 | `sh tools/build-vm-kernel.sh` | `virtme-ng`, curl, kernel build dependencies | Build the Linux 6.18.67 VM kernel (`virtme-ng` defaults + `tools/vm-kernel.config`) |
-| `make vm-test` | `virtme-ng`, QEMU/KVM and built Linux 6.18.67 VM kernel | Disposable 4-vCPU KVM run (`LOCKDEP` + `PROVE_RCU`) loading `psnat_probe.ko` / `psnat.ko`, running `kmod_netns.py` twice + `dmesg` check; with `JP_IPOE_DIR=<luci-app-jp-ipoe>`, also runs live `nft` ↔ `kmod` backend switching |
+| `make vm-test` | `virtme-ng`, QEMU/KVM and built Linux 6.18.67 VM kernel | Disposable 4-vCPU KVM run (`LOCKDEP` + `PROVE_RCU`) loading `psnat_probe.ko` / `psnat.ko`, running `kmod_netns.py` twice next to the two-minute `eim_lifetime_netns.py` + `dmesg` check; with `JP_IPOE_DIR=<luci-app-jp-ipoe>`, also runs live `nft` ↔ `kmod` backend switching |
 | `make probe` | Matching kernel build tree, toolchain, nm | Compile and modpost-verify `psnat_probe.ko` and `psnat.ko`; no insertion |
 | `make clean` | make | Remove local build outputs |
 
