@@ -47,6 +47,7 @@
 #include <net/sock.h>
 #include <net/udp.h>
 #include <net/netfilter/nf_conntrack.h>
+#include <net/netfilter/nf_conntrack_acct.h>
 #include <net/netfilter/nf_conntrack_core.h>
 #include <net/netfilter/nf_conntrack_zones.h>
 #include <net/netfilter/nf_nat.h>
@@ -66,11 +67,19 @@
 #define PSNAT_CLAIM_WAYS			8
 #define PSNAT_EXTEND_BURST		16
 #define PSNAT_CLAIM_REAP_INTERVAL	(HZ / 2)
-#define PSNAT_EIM_BUCKETS		512
-#define PSNAT_EIM_WAYS			4
-#define PSNAT_EIM_ANCHORS		2
-#define PSNAT_EIM_IDLE_TTL		(120 * HZ)
-#define PSNAT_EIM_UNCONFIRMED_GRACE	(2 * HZ)
+#define PSNAT_EIM_BUCKETS		4096
+/* A public address has no more ports than this. A binding outlives its flows by
+ * two minutes, so nf_conntrack_max does not stop a LAN host that uses a new
+ * source for every packet.
+ */
+#define PSNAT_EIM_BINDINGS		65536
+/* Two minutes, however long before the last flow ended the reaper saw it. */
+#define PSNAT_EIM_IDLE_TTL		(120 * HZ + PSNAT_CLAIM_REAP_INTERVAL)
+#define PSNAT_FLOW_GRACE		(2 * HZ)
+#define PSNAT_REAP_LAG			(2 * HZ)	/* the reaper has seen every flow by then */
+#define PSNAT_FLOW_SWEEP		256	/* flows of a list checked per lock hold */
+#define PSNAT_FLOW_PRUNE		4	/* flows checked per new flow */
+#define PSNAT_FLOW_WALK			64	/* flows of a mapping a packet looks at */
 #define PSNAT_ECMP_INFLIGHT_BUCKETS	2048
 #define PSNAT_ECMP_INFLIGHT_TIMEOUT	((5 * HZ) / 2)
 #define PSNAT_ECMP_DST_BUCKETS		4096
@@ -167,38 +176,45 @@ struct psnat_eim_key {
 	u8 pad[3];
 };
 
-struct psnat_eim_slot {
+/* A conntrack entry that keeps an EIM binding or an EIF mapping alive. */
+struct psnat_flow {
+	struct list_head node;
+	struct nf_conn *ct;
+	unsigned long born;
+};
+
+/* Flows that are new or were just found alive are at the end. */
+struct psnat_flows {
+	struct list_head list;
+	unsigned int count;
+	unsigned int unchecked;		/* what is left of the current sweep */
+	unsigned long last_confirmed;	/* when a live confirmed flow was last seen */
+};
+
+/* One internal UDP endpoint and the public port it uses for every remote. */
+struct psnat_eim_binding {
+	struct hlist_node node;
+	struct psnat_flows flows;
 	struct psnat_eim_key key;
-	u16 public_port; /* host order; 0 = unused */
-	u16 pad;
-	unsigned long last_used;
-	struct nf_conn *anchors[PSNAT_EIM_ANCHORS];
-	unsigned long anchor_born[PSNAT_EIM_ANCHORS];
+	u16 public_port; /* host order */
+	unsigned long last_live;	/* last time a flow used it */
+	unsigned long last_inbound;	/* the same for inbound flows, not in the list */
 };
 
 struct psnat_eim_bucket {
 	spinlock_t lock;
-	struct psnat_eim_slot slots[PSNAT_EIM_WAYS];
+	struct hlist_head bindings;
 };
 
-#define PSNAT_EIF_BUCKETS		1024
-#define PSNAT_EIF_MAPS			16384
-#define PSNAT_EIF_FLOWS			32768
-#define PSNAT_EIF_MAP_FLOWS		64
-
-/* One tracked conntrack entry that keeps its mapping alive. */
-struct psnat_eif_flow {
-	struct hlist_node node;
-	struct nf_conn *ct;
-	unsigned long born;
-	bool inbound;
-};
+#define PSNAT_EIF_BUCKETS		4096
+/* Remote hosts create these at will, unlike flows the inside has sent on. */
+#define PSNAT_EIF_WAITING		64	/* per mapping */
 
 /* One public UDP endpoint and the single internal endpoint that owns it. */
 struct psnat_eif_map {
 	struct hlist_node node;
-	struct hlist_head flows;
-	unsigned int n_flows;
+	struct psnat_flows flows;	/* outbound, or inbound and answered */
+	struct psnat_flows waiting;	/* inbound, not answered when last seen */
 	u32 policy_id;
 	int ifindex;
 	__be32 public_ip;
@@ -218,7 +234,6 @@ struct psnat_eif_bucket {
 struct psnat_eim_table {
 	struct psnat_eif_bucket reverse[PSNAT_EIF_BUCKETS];
 	atomic_t eif_maps;
-	atomic_t eif_flows;
 	u32 hash_seed;
 	atomic_t active;
 	atomic_t port_use[65536];
@@ -448,19 +463,116 @@ static inline u32 psnat_eim_hash(const struct psnat_eim_table *eim,
 	       (PSNAT_EIM_BUCKETS - 1);
 }
 
-static inline bool psnat_eim_anchor_dead(struct nf_conn *ct, unsigned long born,
-					unsigned long now)
+static bool psnat_flow_dead(const struct psnat_flow *flow)
 {
+	struct nf_conn *ct = flow->ct;
+
 	if (nf_ct_is_dying(ct) || refcount_read(&ct->ct_general.use) <= 1)
 		return true;
-	/* If an unconfirmed packet is dropped after NAT setup, both claim and
-	 * EIM tables hold a ref (use == 2). Release the EIM anchor after a short
-	 * grace window so psnat_claim_reaper observes use <= 1 and reclaims ct.
-	 * Confirmed flows keep their anchor for their entire conntrack lifetime
-	 * (including while hardware/software flow-offloaded).
+	/* A flow that was confirmed only just may still show its old timeout on
+	 * this CPU, which looks expired.
 	 */
-	return !nf_ct_is_confirmed(ct) &&
-	       time_after_eq(now, born + PSNAT_EIM_UNCONFIRMED_GRACE);
+	if (time_before(jiffies, flow->born + PSNAT_FLOW_GRACE))
+		return false;
+	/* If an unconfirmed packet is dropped after NAT setup, both claim and
+	 * EIM tables hold a ref (use == 2). Release the flow so that
+	 * psnat_claim_reaper observes use <= 1 and reclaims ct.
+	 */
+	if (!nf_ct_is_confirmed(ct))
+		return true;
+	/* Conntrack may take a minute to collect an expired entry. The timeout of
+	 * an offloaded one is not kept up to date.
+	 */
+	return nf_ct_is_expired(ct) && !test_bit(IPS_OFFLOAD_BIT, &ct->status);
+}
+
+static bool psnat_flow_answered(const struct psnat_flow *flow)
+{
+	const struct nf_conn_acct *acct;
+
+	if (test_bit(IPS_SEEN_REPLY_BIT, &flow->ct->status))
+		return true;
+	/* The flowtable does not set that bit if it takes over before the reply,
+	 * but with accounting it counts the packets.
+	 */
+	if (!test_bit(IPS_OFFLOAD_BIT, &flow->ct->status))
+		return false;
+	acct = nf_conn_acct_find(flow->ct);
+	return acct && atomic64_read(&acct->counter[IP_CT_DIR_REPLY].packets) > 0;
+}
+
+static void psnat_flows_init(struct psnat_flows *flows)
+{
+	INIT_LIST_HEAD(&flows->list);
+	flows->count = 0;
+	flows->unchecked = 0;
+	flows->last_confirmed = jiffies - PSNAT_REAP_LAG;
+}
+
+/* Best effort: without memory, only the idle timer keeps the binding. */
+static bool psnat_flow_add(struct psnat_flows *flows, struct nf_conn *ct)
+{
+	struct psnat_flow *flow = kmalloc(sizeof(*flow), GFP_ATOMIC);
+
+	if (!flow)
+		return false;
+	nf_conntrack_get(&ct->ct_general);
+	flow->ct = ct;
+	flow->born = jiffies;
+	list_add_tail(&flow->node, &flows->list);
+	flows->count++;
+	return true;
+}
+
+/* Check the n flows that were not checked for the longest time. A dead flow
+ * still counts towards nf_conntrack_max until it is dropped here, so this also
+ * runs for every new flow. The reaper alone could not keep up with a flood.
+ */
+static void psnat_flows_prune(struct psnat_flows *flows, unsigned int n,
+			      struct list_head *retired)
+{
+	for (n = min(n, flows->count); n; n--) {
+		struct psnat_flow *flow = list_first_entry(&flows->list,
+							   struct psnat_flow, node);
+
+		if (psnat_flow_dead(flow)) {
+			list_move_tail(&flow->node, retired);
+			flows->count--;
+		} else {
+			if (nf_ct_is_confirmed(flow->ct))
+				flows->last_confirmed = jiffies;
+			list_move_tail(&flow->node, &flows->list);
+		}
+	}
+}
+
+/* Check the next part of a list and return true if flows are left. The caller
+ * repeats this for as long as it sets more, and releases the lock in between.
+ */
+static bool psnat_flows_sweep(struct psnat_flows *flows, bool first, bool *more,
+			      struct list_head *retired)
+{
+	unsigned int n;
+
+	if (first)
+		flows->unchecked = flows->count;
+	n = min_t(unsigned int, flows->unchecked, PSNAT_FLOW_SWEEP);
+	psnat_flows_prune(flows, n, retired);
+	flows->unchecked -= n;
+	if (flows->unchecked)
+		*more = true;
+	return flows->count > 0;
+}
+
+/* Drop conntrack references outside the bucket lock. */
+static void psnat_flows_put(struct list_head *retired)
+{
+	struct psnat_flow *flow, *tmp;
+
+	list_for_each_entry_safe(flow, tmp, retired, node) {
+		nf_ct_put(flow->ct);
+		kfree(flow);
+	}
 }
 
 static struct psnat_eim_table *psnat_eim_table_alloc(void)
@@ -482,74 +594,61 @@ static struct psnat_eim_table *psnat_eim_table_alloc(void)
 	return eim;
 }
 
-static bool psnat_eim_slot_prune_locked(struct psnat_eim_slot *slot,
-				       unsigned long now,
-				       struct nf_conn **to_put,
-				       unsigned int *n_put)
+static struct psnat_eim_binding *
+psnat_eim_find_locked(struct psnat_eim_bucket *bucket, const struct psnat_eim_key *key)
 {
-	bool live = false;
-	unsigned int a;
+	struct psnat_eim_binding *binding;
 
-	for (a = 0; a < PSNAT_EIM_ANCHORS; a++) {
-		struct nf_conn *ct = slot->anchors[a];
-
-		if (!ct)
-			continue;
-		if (psnat_eim_anchor_dead(ct, slot->anchor_born[a], now)) {
-			to_put[(*n_put)++] = ct;
-			slot->anchors[a] = NULL;
-		} else {
-			live = true;
-		}
+	hlist_for_each_entry(binding, &bucket->bindings, node) {
+		if (!memcmp(&binding->key, key, sizeof(*key)))
+			return binding;
 	}
-	return live;
+	return NULL;
 }
 
-static void psnat_eim_slot_clear_locked(struct psnat_eim_table *eim,
-				       struct psnat_eim_slot *slot,
-				       struct nf_conn **to_put,
-				       unsigned int *n_put)
+static void psnat_eim_free_locked(struct psnat_eim_table *eim,
+				  struct psnat_eim_binding *binding,
+				  struct list_head *retired)
 {
-	unsigned int a;
-
-	for (a = 0; a < PSNAT_EIM_ANCHORS; a++) {
-		if (slot->anchors[a]) {
-			to_put[(*n_put)++] = slot->anchors[a];
-			slot->anchors[a] = NULL;
-		}
-	}
-	if (slot->public_port) {
-		atomic_dec(&eim->port_use[slot->public_port]);
-		atomic_dec(&eim->active);
-		slot->public_port = 0;
-	}
+	list_splice(&binding->flows.list, retired);
+	hlist_del(&binding->node);
+	atomic_dec(&eim->port_use[binding->public_port]);
+	atomic_dec(&eim->active);
+	kfree(binding);
 }
 
+/* RFC 4787 REQ-1, REQ-5 and REQ-6: a binding stays while any flow uses it and
+ * for two more minutes, however long ago its last new flow was.
+ */
 static void psnat_eim_sweep_bucket(struct psnat_eim_table *eim,
 				  struct psnat_eim_bucket *bucket,
 				  bool drain_all)
 {
-	struct nf_conn *to_put[PSNAT_EIM_WAYS * PSNAT_EIM_ANCHORS + 1];
-	unsigned long now = jiffies;
-	unsigned int n_put = 0, i;
+	bool first = true, more;
 
-	spin_lock_bh(&bucket->lock);
-	for (i = 0; i < PSNAT_EIM_WAYS; i++) {
-		struct psnat_eim_slot *slot = &bucket->slots[i];
+	if (hlist_empty(&bucket->bindings))
+		return;
+	do {
+		struct psnat_eim_binding *binding;
+		struct hlist_node *tmp;
+		LIST_HEAD(retired);
 
-		if (!slot->public_port)
-			continue;
-		if (drain_all) {
-			psnat_eim_slot_clear_locked(eim, slot, to_put, &n_put);
-		} else if (!psnat_eim_slot_prune_locked(slot, now, to_put, &n_put) &&
-			   time_after_eq(now, slot->last_used + PSNAT_EIM_IDLE_TTL)) {
-			psnat_eim_slot_clear_locked(eim, slot, to_put, &n_put);
+		more = false;
+		spin_lock_bh(&bucket->lock);
+		hlist_for_each_entry_safe(binding, tmp, &bucket->bindings, node) {
+			if (drain_all)
+				psnat_eim_free_locked(eim, binding, &retired);
+			else if (psnat_flows_sweep(&binding->flows, first, &more, &retired))
+				binding->last_live = jiffies;
+			else if (time_after_eq(jiffies,
+					       binding->last_live + PSNAT_EIM_IDLE_TTL))
+				psnat_eim_free_locked(eim, binding, &retired);
 		}
-	}
-	spin_unlock_bh(&bucket->lock);
-
-	for (i = 0; i < n_put; i++)
-		nf_ct_put(to_put[i]);
+		spin_unlock_bh(&bucket->lock);
+		psnat_flows_put(&retired);
+		first = false;
+		cond_resched();
+	} while (more);
 }
 
 static void psnat_eim_table_drain(struct psnat_net *pnet)
@@ -567,27 +666,25 @@ static void psnat_eim_table_drain(struct psnat_net *pnet)
 static void psnat_eim_flush_ip(struct psnat_net *pnet, __be32 ip)
 {
 	struct psnat_eim_table *eim = smp_load_acquire(&pnet->eim);
-	unsigned int b, i;
+	unsigned int b;
 
 	if (!eim || !ip)
 		return;
 
 	for (b = 0; b < PSNAT_EIM_BUCKETS; b++) {
 		struct psnat_eim_bucket *bucket = &eim->buckets[b];
-		struct nf_conn *to_put[PSNAT_EIM_WAYS * PSNAT_EIM_ANCHORS];
-		unsigned int n_put = 0;
+		struct psnat_eim_binding *binding;
+		struct hlist_node *tmp;
+		LIST_HEAD(retired);
 
 		spin_lock_bh(&bucket->lock);
-		for (i = 0; i < PSNAT_EIM_WAYS; i++) {
-			struct psnat_eim_slot *slot = &bucket->slots[i];
-
-			if (slot->public_port && slot->key.public_ip == ip)
-				psnat_eim_slot_clear_locked(eim, slot, to_put, &n_put);
+		hlist_for_each_entry_safe(binding, tmp, &bucket->bindings, node) {
+			if (binding->key.public_ip == ip)
+				psnat_eim_free_locked(eim, binding, &retired);
 		}
 		spin_unlock_bh(&bucket->lock);
-
-		for (i = 0; i < n_put; i++)
-			nf_ct_put(to_put[i]);
+		psnat_flows_put(&retired);
+		cond_resched();
 	}
 }
 
@@ -608,112 +705,65 @@ static void psnat_maybe_drain_eim_locked(struct psnat_net *pnet)
 	psnat_eim_table_drain(pnet);
 }
 
+/* The reaper ends idle bindings, so one that is still here is valid. */
 static bool psnat_eim_lookup(struct psnat_net *pnet,
 			    const struct psnat_eim_key *key, u16 *port_out)
 {
 	struct psnat_eim_table *eim = smp_load_acquire(&pnet->eim);
-	struct nf_conn *to_put[PSNAT_EIM_WAYS * PSNAT_EIM_ANCHORS + 1];
+	struct psnat_eim_binding *binding;
 	struct psnat_eim_bucket *bucket;
-	unsigned long now = jiffies;
-	unsigned int n_put = 0, i;
-	bool found = false;
 
 	if (!eim)
 		return false;
 
 	bucket = &eim->buckets[psnat_eim_hash(eim, key)];
 	spin_lock_bh(&bucket->lock);
-	for (i = 0; i < PSNAT_EIM_WAYS; i++) {
-		struct psnat_eim_slot *slot = &bucket->slots[i];
-
-		if (!slot->public_port)
-			continue;
-		if (!psnat_eim_slot_prune_locked(slot, now, to_put, &n_put) &&
-		    time_after_eq(now, slot->last_used + PSNAT_EIM_IDLE_TTL)) {
-			psnat_eim_slot_clear_locked(eim, slot, to_put, &n_put);
-			continue;
-		}
-		if (!memcmp(&slot->key, key, sizeof(*key))) {
-			*port_out = slot->public_port;
-			found = true;
-			break;
-		}
-	}
+	binding = psnat_eim_find_locked(bucket, key);
+	if (binding)
+		*port_out = binding->public_port;
 	spin_unlock_bh(&bucket->lock);
 
-	for (i = 0; i < n_put; i++)
-		nf_ct_put(to_put[i]);
-
-	return found;
+	return binding != NULL;
 }
 
-static int psnat_eim_anchor_tier(const struct nf_conn *ct)
+/* A full table means that someone creates endpoints in bulk. Replace the binding
+ * that has been without a flow for the longest time or, failing that, one with a
+ * single unanswered flow.
+ */
+static bool psnat_eim_make_room_locked(struct psnat_net *pnet,
+				       struct psnat_eim_table *eim,
+				       struct psnat_eim_bucket *bucket,
+				       struct list_head *retired)
 {
-	if (!nf_ct_is_confirmed(ct))
-		return 0;
-	if (!test_bit(IPS_ASSURED_BIT, &ct->status))
-		return 1;
-	return 2;
-}
+	struct psnat_eim_binding *binding, *idle = NULL, *unanswered = NULL;
 
-static bool psnat_eim_slot_assured_locked(const struct psnat_eim_slot *slot)
-{
-	unsigned int a;
+	if (likely(atomic_read(&eim->active) < PSNAT_EIM_BINDINGS))
+		return true;
+	hlist_for_each_entry(binding, &bucket->bindings, node) {
+		const struct psnat_flow *flow;
 
-	for (a = 0; a < PSNAT_EIM_ANCHORS; a++) {
-		struct nf_conn *ct = slot->anchors[a];
-
-		if (ct && test_bit(IPS_ASSURED_BIT, &ct->status))
-			return true;
-	}
-	return false;
-}
-
-static void psnat_eim_slot_add_anchor_locked(struct psnat_eim_slot *slot,
-					    struct nf_conn *ct,
-					    unsigned long now,
-					    struct nf_conn **to_put,
-					    unsigned int *n_put)
-{
-	unsigned int a, victim = 0;
-	int victim_tier;
-	unsigned long victim_exp;
-
-	for (a = 0; a < PSNAT_EIM_ANCHORS; a++) {
-		if (slot->anchors[a] == ct)
-			return;
-	}
-	for (a = 0; a < PSNAT_EIM_ANCHORS; a++) {
-		if (!slot->anchors[a]) {
-			nf_conntrack_get(&ct->ct_general);
-			slot->anchors[a] = ct;
-			slot->anchor_born[a] = now;
-			return;
+		if (time_before(jiffies, binding->last_inbound + PSNAT_REAP_LAG))
+			continue;
+		if (list_empty(&binding->flows.list)) {
+			if (!idle || time_before(binding->last_live, idle->last_live))
+				idle = binding;
+			continue;
 		}
+		if (!list_is_singular(&binding->flows.list))
+			continue;
+		flow = list_first_entry(&binding->flows.list, struct psnat_flow, node);
+		/* Without accounting, nobody knows if an offloaded flow has a reply. */
+		if (!psnat_flow_answered(flow) &&
+		    !test_bit(IPS_OFFLOAD_BIT, &flow->ct->status))
+			unanswered = binding;	/* the last one is the oldest */
 	}
-
-	victim_tier = psnat_eim_anchor_tier(slot->anchors[0]);
-	victim_exp = victim_tier > 0 ? nf_ct_expires(slot->anchors[0]) : 0;
-	for (a = 1; a < PSNAT_EIM_ANCHORS; a++) {
-		int tier = psnat_eim_anchor_tier(slot->anchors[a]);
-		unsigned long exp = tier > 0 ? nf_ct_expires(slot->anchors[a]) : 0;
-
-		if (tier < victim_tier ||
-		    (tier == victim_tier &&
-		     (exp < victim_exp ||
-		      (exp == victim_exp &&
-		       time_before(slot->anchor_born[a],
-				   slot->anchor_born[victim]))))) {
-			victim = a;
-			victim_tier = tier;
-			victim_exp = exp;
-		}
-	}
-
-	to_put[(*n_put)++] = slot->anchors[victim];
-	nf_conntrack_get(&ct->ct_general);
-	slot->anchors[victim] = ct;
-	slot->anchor_born[victim] = now;
+	if (!idle)
+		idle = unanswered;
+	if (!idle)
+		return false;
+	psnat_eim_free_locked(eim, idle, retired);
+	atomic64_inc(&pnet->stats.eim_evictions);
+	return true;
 }
 
 static u16 psnat_eim_publish(struct psnat_net *pnet,
@@ -722,13 +772,10 @@ static u16 psnat_eim_publish(struct psnat_net *pnet,
 			    const u8 *allowed_bits, bool *anchored)
 {
 	struct psnat_eim_table *eim = smp_load_acquire(&pnet->eim);
-	struct nf_conn *to_put[PSNAT_EIM_WAYS * PSNAT_EIM_ANCHORS + 1];
+	struct psnat_eim_binding *binding;
 	struct psnat_eim_bucket *bucket;
-	unsigned long now = jiffies;
-	unsigned int n_put = 0, i;
-	int match_idx = -1, free_idx = -1, idle_victim = -1, unassured_victim = -1;
+	LIST_HEAD(retired);
 	u16 result = port;
-	bool evicted = false;
 
 	*anchored = false;
 	if (!eim || !port)
@@ -736,98 +783,47 @@ static u16 psnat_eim_publish(struct psnat_net *pnet,
 
 	bucket = &eim->buckets[psnat_eim_hash(eim, key)];
 	spin_lock_bh(&bucket->lock);
-	for (i = 0; i < PSNAT_EIM_WAYS; i++) {
-		struct psnat_eim_slot *slot = &bucket->slots[i];
-		bool live;
+	binding = psnat_eim_find_locked(bucket, key);
+	if (binding && binding->public_port != port) {
+		bool allowed = allowed_bits &&
+			       psnat_port_test(allowed_bits, binding->public_port);
 
-		if (!slot->public_port) {
-			if (free_idx < 0)
-				free_idx = (int)i;
-			continue;
+		if (allowed) {
+			/* A concurrent publisher was first. */
+			binding->last_live = jiffies;
+			result = binding->public_port;
+			goto out;
 		}
-		live = psnat_eim_slot_prune_locked(slot, now, to_put, &n_put);
-		if (!live && time_after_eq(now, slot->last_used + PSNAT_EIM_IDLE_TTL)) {
-			psnat_eim_slot_clear_locked(eim, slot, to_put, &n_put);
-			if (free_idx < 0)
-				free_idx = (int)i;
-			continue;
-		}
-		if (!memcmp(&slot->key, key, sizeof(*key))) {
-			match_idx = (int)i;
-			continue;
-		}
-		if (!live) {
-			if (idle_victim < 0 ||
-			    time_before(slot->last_used,
-					bucket->slots[idle_victim].last_used))
-				idle_victim = (int)i;
-		} else if (!psnat_eim_slot_assured_locked(slot)) {
-			if (unassured_victim < 0 ||
-			    time_before(slot->last_used,
-					bucket->slots[unassured_victim].last_used))
-				unassured_victim = (int)i;
-		}
+		/* It may use a different policy or generation. Keep our claim
+		 * then, its port is not legal here.
+		 */
+		if (!force_update)
+			goto out;
+		psnat_eim_free_locked(eim, binding, &retired);
+		binding = NULL;
 	}
-
-	if (match_idx >= 0) {
-		struct psnat_eim_slot *slot = &bucket->slots[match_idx];
-
-		if (slot->public_port == port) {
-			slot->last_used = now;
-			psnat_eim_slot_add_anchor_locked(slot, ct, now, to_put,
-							&n_put);
-			*anchored = true;
-		} else if (force_update &&
-			   (!allowed_bits ||
-			    !psnat_port_test(allowed_bits, slot->public_port))) {
-			psnat_eim_slot_clear_locked(eim, slot, to_put, &n_put);
-			slot->key = *key;
-			slot->public_port = port;
-			slot->last_used = now;
-			atomic_inc(&eim->port_use[port]);
-			atomic_inc(&eim->active);
-			psnat_eim_slot_add_anchor_locked(slot, ct, now, to_put,
-							&n_put);
-			*anchored = true;
-		} else if (allowed_bits && psnat_port_test(allowed_bits, slot->public_port)) {
-			/* A concurrent publisher may use a different policy or
-			 * generation. Keep our claim unless its port is legal here.
-			 */
-			slot->last_used = now;
-			result = slot->public_port;
-		}
-	} else {
-		int idx = free_idx >= 0 ? free_idx :
-			  (idle_victim >= 0 ? idle_victim : unassured_victim);
-
-		if (idx >= 0) {
-			struct psnat_eim_slot *slot = &bucket->slots[idx];
-
-			if (free_idx < 0) {
-				psnat_eim_slot_clear_locked(eim, slot, to_put,
-							   &n_put);
-				evicted = true;
-			}
-			slot->key = *key;
-			slot->public_port = port;
-			slot->last_used = now;
-			atomic_inc(&eim->port_use[port]);
-			atomic_inc(&eim->active);
-			psnat_eim_slot_add_anchor_locked(slot, ct, now, to_put,
-							&n_put);
-			*anchored = true;
-		}
+	if (!binding) {
+		if (!psnat_eim_make_room_locked(pnet, eim, bucket, &retired))
+			goto out;
+		binding = kmalloc(sizeof(*binding), GFP_ATOMIC);
+		if (!binding)
+			goto out;
+		psnat_flows_init(&binding->flows);
+		binding->key = *key;
+		binding->public_port = port;
+		binding->last_inbound = jiffies - PSNAT_REAP_LAG;
+		hlist_add_head(&binding->node, &bucket->bindings);
+		atomic_inc(&eim->port_use[port]);
+		atomic_inc(&eim->active);
 	}
+	binding->last_live = jiffies;
+	psnat_flows_prune(&binding->flows, PSNAT_FLOW_PRUNE, &retired);
+	*anchored = psnat_flow_add(&binding->flows, ct);
+out:
 	spin_unlock_bh(&bucket->lock);
+	psnat_flows_put(&retired);
 
-	for (i = 0; i < n_put; i++)
-		nf_ct_put(to_put[i]);
-
-	if (evicted)
-		atomic64_inc(&pnet->stats.eim_evictions);
-
-	if (*anchored && !READ_ONCE(pnet->reap_stop) &&
-	    !delayed_work_pending(&pnet->reaper))
+	if (!READ_ONCE(pnet->reap_stop) && !delayed_work_pending(&pnet->reaper))
 		schedule_delayed_work(&pnet->reaper, PSNAT_CLAIM_REAP_INTERVAL);
 
 	return result;
@@ -838,28 +834,20 @@ static void psnat_eim_forget(struct psnat_net *pnet,
 			    const struct psnat_eim_key *key, u16 port)
 {
 	struct psnat_eim_table *eim = smp_load_acquire(&pnet->eim);
-	struct nf_conn *to_put[PSNAT_EIM_ANCHORS];
+	struct psnat_eim_binding *binding;
 	struct psnat_eim_bucket *bucket;
-	unsigned int n_put = 0, i;
+	LIST_HEAD(retired);
 
 	if (!eim)
 		return;
 
 	bucket = &eim->buckets[psnat_eim_hash(eim, key)];
 	spin_lock_bh(&bucket->lock);
-	for (i = 0; i < PSNAT_EIM_WAYS; i++) {
-		struct psnat_eim_slot *slot = &bucket->slots[i];
-
-		if (slot->public_port == port &&
-		    !memcmp(&slot->key, key, sizeof(*key))) {
-			psnat_eim_slot_clear_locked(eim, slot, to_put, &n_put);
-			break;
-		}
-	}
+	binding = psnat_eim_find_locked(bucket, key);
+	if (binding && binding->public_port == port)
+		psnat_eim_free_locked(eim, binding, &retired);
 	spin_unlock_bh(&bucket->lock);
-
-	for (i = 0; i < n_put; i++)
-		nf_ct_put(to_put[i]);
+	psnat_flows_put(&retired);
 }
 
 /* Restart the idle timer of a cached binding. Caller has BHs disabled. */
@@ -867,17 +855,13 @@ static void psnat_eim_touch(struct psnat_eim_table *eim,
 			   const struct psnat_eim_key *key, u16 port)
 {
 	struct psnat_eim_bucket *bucket = &eim->buckets[psnat_eim_hash(eim, key)];
-	unsigned int i;
+	struct psnat_eim_binding *binding;
 
 	spin_lock(&bucket->lock);
-	for (i = 0; i < PSNAT_EIM_WAYS; i++) {
-		struct psnat_eim_slot *slot = &bucket->slots[i];
-
-		if (slot->public_port == port &&
-		    !memcmp(&slot->key, key, sizeof(*key))) {
-			slot->last_used = jiffies;
-			break;
-		}
+	binding = psnat_eim_find_locked(bucket, key);
+	if (binding && binding->public_port == port) {
+		binding->last_live = jiffies;
+		binding->last_inbound = jiffies;
 	}
 	spin_unlock(&bucket->lock);
 }
@@ -887,34 +871,28 @@ static void psnat_eim_detach_anchor(struct psnat_net *pnet,
 				   struct nf_conn *ct)
 {
 	struct psnat_eim_table *eim = smp_load_acquire(&pnet->eim);
-	struct nf_conn *put_ct = NULL;
+	struct psnat_eim_binding *binding;
 	struct psnat_eim_bucket *bucket;
-	unsigned int i, a;
+	struct psnat_flow *flow;
+	LIST_HEAD(retired);
 
 	if (!eim)
 		return;
 
 	bucket = &eim->buckets[psnat_eim_hash(eim, key)];
 	spin_lock_bh(&bucket->lock);
-	for (i = 0; i < PSNAT_EIM_WAYS; i++) {
-		struct psnat_eim_slot *slot = &bucket->slots[i];
-
-		if (!slot->public_port || memcmp(&slot->key, key, sizeof(*key)))
-			continue;
-		for (a = 0; a < PSNAT_EIM_ANCHORS; a++) {
-			if (slot->anchors[a] == ct) {
-				put_ct = ct;
-				slot->anchors[a] = NULL;
+	binding = psnat_eim_find_locked(bucket, key);
+	if (binding) {
+		list_for_each_entry_reverse(flow, &binding->flows.list, node) {
+			if (flow->ct == ct) {
+				list_move(&flow->node, &retired);
+				binding->flows.count--;
 				break;
 			}
 		}
-		if (put_ct)
-			break;
 	}
 	spin_unlock_bh(&bucket->lock);
-
-	if (put_ct)
-		nf_ct_put(put_ct);
+	psnat_flows_put(&retired);
 }
 
 static inline u32 psnat_ecmp_inflight_hash(const struct psnat_ecmp_table *ecmp,
@@ -2161,79 +2139,68 @@ static int psnat_ensure_ecmp_locked(struct net *net, struct psnat_net *pnet)
 static struct psnat_policy *psnat_policy_match_dev_rcu(const struct psnat_net *pnet,
 						       const struct net_device *dev);
 
-/* Reverse translations are independent of the evictable EIM hint cache.
- * Each public endpoint has one owner. The conntrack entries using it, in either
- * direction, keep it alive.
+/* Each public endpoint has one owner. The conntrack entries using it, in either
+ * direction, keep it alive. An inbound flow counts only once the internal host
+ * has answered it, so packets that nobody asked for do not hold a mapping open
+ * (RFC 4787 REQ-6).
  */
-static bool psnat_eif_flow_dead(const struct psnat_eif_flow *flow)
-{
-	struct nf_conn *ct = flow->ct;
-
-	return psnat_eim_anchor_dead(ct, flow->born, jiffies) ||
-	       (nf_ct_is_confirmed(ct) && nf_ct_is_expired(ct) &&
-		!test_bit(IPS_OFFLOAD_BIT, &ct->status));
-}
-
-/* An inbound flow counts only once the internal host has answered it, so a
- * remote sender alone cannot hold a mapping open (RFC 4787 REQ-6).
- */
-static bool psnat_eif_flow_live(const struct psnat_eif_flow *flow)
-{
-	return !psnat_eif_flow_dead(flow) &&
-	       (!flow->inbound ||
-		test_bit(IPS_SEEN_REPLY_BIT, &flow->ct->status));
-}
-
 static bool psnat_eif_map_live(const struct psnat_eif_map *map, bool confirmed)
 {
-	const struct psnat_eif_flow *flow;
+	unsigned int left = PSNAT_FLOW_WALK;
+	const struct psnat_flow *flow;
 
-	hlist_for_each_entry(flow, &map->flows, node) {
-		if (psnat_eif_flow_live(flow) &&
+	list_for_each_entry_reverse(flow, &map->flows.list, node) {
+		/* So many ended or did not get out since the last sweep. Go by
+		 * what the sweep has seen.
+		 */
+		if (!left--) {
+			if (!confirmed || time_before(jiffies, map->flows.last_confirmed +
+							       PSNAT_REAP_LAG))
+				return true;
+			break;
+		}
+		if (!psnat_flow_dead(flow) &&
 		    (!confirmed || nf_ct_is_confirmed(flow->ct)))
+			return true;
+	}
+	list_for_each_entry(flow, &map->waiting.list, node) {
+		if (psnat_flow_answered(flow) && !psnat_flow_dead(flow))
 			return true;
 	}
 	return false;
 }
 
-static void psnat_eif_unlink_flow(struct psnat_eim_table *table,
-				  struct psnat_eif_map *map,
-				  struct psnat_eif_flow *flow,
-				  struct hlist_head *retired)
-{
-	hlist_del(&flow->node);
-	hlist_add_head(&flow->node, retired);
-	map->n_flows--;
-	atomic_dec(&table->eif_flows);
-}
-
 static void psnat_eif_free_map(struct psnat_eim_table *table,
 			       struct psnat_eif_map *map,
-			       struct hlist_head *retired)
+			       struct list_head *retired)
 {
-	struct psnat_eif_flow *flow;
-	struct hlist_node *tmp;
-
-	hlist_for_each_entry_safe(flow, tmp, &map->flows, node)
-		psnat_eif_unlink_flow(table, map, flow, retired);
+	list_splice(&map->flows.list, retired);
+	list_splice(&map->waiting.list, retired);
 	hlist_del(&map->node);
 	atomic_dec(&table->eif_maps);
 	kfree(map);
 }
 
-/* Drop conntrack references outside the bucket lock. */
-static void psnat_eif_put_retired(struct hlist_head *retired)
+/* Take a flow off the waiting list once it is answered or dead, or with force in
+ * any case.
+ */
+static void psnat_eif_settle(struct psnat_eif_map *map, struct psnat_flow *flow,
+			     bool force, struct list_head *retired)
 {
-	struct psnat_eif_flow *flow;
-	struct hlist_node *tmp;
+	bool dead = psnat_flow_dead(flow);
 
-	hlist_for_each_entry_safe(flow, tmp, retired, node) {
-		nf_ct_put(flow->ct);
-		kfree(flow);
+	if (!dead && psnat_flow_answered(flow)) {
+		list_move_tail(&flow->node, &map->flows.list);
+		map->flows.count++;
+	} else if (dead || force) {
+		list_move_tail(&flow->node, retired);
+	} else {
+		return;
 	}
+	map->waiting.count--;
 }
 
-/* Inbound flows do not anchor the EIM slot. Without this, an endpoint that only
+/* Inbound flows do not anchor the EIM binding. Without this, an endpoint that only
  * has inbound flows left would get another port for its next outbound flow.
  */
 static void psnat_eif_keep_binding(struct psnat_eim_table *table,
@@ -2259,34 +2226,36 @@ static void psnat_eif_sweep(struct psnat_eim_table *table, bool drain, __be32 ip
 		return;
 	for (i = 0; i < PSNAT_EIF_BUCKETS; i++) {
 		struct psnat_eif_bucket *bucket = &table->reverse[i];
-		struct psnat_eif_flow *flow;
-		struct psnat_eif_map *map;
-		struct hlist_node *next, *tmp;
-		HLIST_HEAD(retired);
+		bool first = true, more;
 
-		spin_lock_bh(&bucket->lock);
-		hlist_for_each_entry_safe(map, next, &bucket->maps, node) {
-			bool inbound = false;
+		if (hlist_empty(&bucket->maps))
+			continue;
+		do {
+			struct psnat_flow *flow, *tmp;
+			struct psnat_eif_map *map;
+			struct hlist_node *next;
+			LIST_HEAD(retired);
 
-			if (drain) {
-				if (!ip || map->public_ip == ip)
+			more = false;
+			spin_lock_bh(&bucket->lock);
+			hlist_for_each_entry_safe(map, next, &bucket->maps, node) {
+				if (drain) {
+					if (!ip || map->public_ip == ip)
+						psnat_eif_free_map(table, map, &retired);
+					continue;
+				}
+				list_for_each_entry_safe(flow, tmp, &map->waiting.list, node)
+					psnat_eif_settle(map, flow, false, &retired);
+				if (psnat_flows_sweep(&map->flows, first, &more, &retired))
+					psnat_eif_keep_binding(table, map);
+				else if (!map->waiting.count)
 					psnat_eif_free_map(table, map, &retired);
-				continue;
 			}
-			hlist_for_each_entry_safe(flow, tmp, &map->flows, node) {
-				if (psnat_eif_flow_dead(flow))
-					psnat_eif_unlink_flow(table, map, flow,
-							      &retired);
-				else
-					inbound |= flow->inbound;
-			}
-			if (!psnat_eif_map_live(map, false))
-				psnat_eif_free_map(table, map, &retired);
-			else if (inbound)
-				psnat_eif_keep_binding(table, map);
-		}
-		spin_unlock_bh(&bucket->lock);
-		psnat_eif_put_retired(&retired);
+			spin_unlock_bh(&bucket->lock);
+			psnat_flows_put(&retired);
+			first = false;
+			cond_resched();
+		} while (more);
 	}
 }
 
@@ -2423,44 +2392,23 @@ static bool psnat_eif_port_busy(struct psnat_eim_table *table, const struct nf_c
 	return sk && sk != own_sk;
 }
 
-/* Best effort: a full table only makes the mapping lifetime less exact.
- * Remote hosts can create inbound flows, so those may use half of the table.
+/* Best effort: a flow that is not tracked only makes the mapping lifetime less
+ * exact. Of the inbound flows without an answer, the newest are kept.
  */
-static bool psnat_eif_track_locked(struct psnat_eim_table *table,
-				   struct psnat_eif_map *map, struct nf_conn *ct,
-				   bool inbound, struct hlist_head *retired)
+static void psnat_eif_track_inbound_locked(struct psnat_eif_map *map,
+					   struct nf_conn *ct,
+					   struct list_head *retired)
 {
-	struct psnat_eif_flow *flow;
-
-	if (map->n_flows >= PSNAT_EIF_MAP_FLOWS) {
-		hlist_for_each_entry(flow, &map->flows, node) {
-			if (!psnat_eif_flow_live(flow))
-				break;
-		}
-		if (!flow)
-			return false;
-		psnat_eif_unlink_flow(table, map, flow, retired);
-	}
-	if (inbound && atomic_read(&table->eif_flows) >= PSNAT_EIF_FLOWS / 2)
-		return false;
-	if (!atomic_add_unless(&table->eif_flows, 1, PSNAT_EIF_FLOWS))
-		return false;
-	flow = kmalloc(sizeof(*flow), GFP_ATOMIC);
-	if (!flow) {
-		atomic_dec(&table->eif_flows);
-		return false;
-	}
-	nf_conntrack_get(&ct->ct_general);
-	flow->ct = ct;
-	flow->born = jiffies;
-	flow->inbound = inbound;
-	hlist_add_head(&flow->node, &map->flows);
-	map->n_flows++;
-	return true;
+	while (map->waiting.count >= PSNAT_EIF_WAITING)
+		psnat_eif_settle(map, list_first_entry(&map->waiting.list,
+						       struct psnat_flow, node),
+				 true, retired);
+	psnat_flows_prune(&map->flows, PSNAT_FLOW_PRUNE, retired);
+	psnat_flow_add(&map->waiting, ct);
 }
 
 /* Open the reverse mapping of a translated outbound flow. When the port belongs
- * to another endpoint or the table is full, the flow stays ordinary SNAT.
+ * to another endpoint, the flow stays ordinary SNAT.
  * sk is the router socket that sends it, or NULL for a forwarded flow.
  */
 static void psnat_eif_publish(struct psnat_eim_table *table, struct nf_conn *ct,
@@ -2473,7 +2421,7 @@ static void psnat_eif_publish(struct psnat_eim_table *table, struct nf_conn *ct,
 	__be16 port = reply->dst.u.udp.port;
 	struct psnat_eif_bucket *bucket = psnat_eif_bucket(table, addr, port);
 	struct psnat_eif_map *map;
-	HLIST_HEAD(retired);
+	LIST_HEAD(retired);
 
 	spin_lock_bh(&bucket->lock);
 	map = psnat_eif_find_locked(bucket, addr, port, zone);
@@ -2484,13 +2432,11 @@ static void psnat_eif_publish(struct psnat_eim_table *table, struct nf_conn *ct,
 		map = NULL;
 	}
 	if (!map) {
-		if (!atomic_add_unless(&table->eif_maps, 1, PSNAT_EIF_MAPS))
-			goto out;
 		map = kzalloc(sizeof(*map), GFP_ATOMIC);
-		if (!map) {
-			atomic_dec(&table->eif_maps);
+		if (!map)
 			goto out;
-		}
+		psnat_flows_init(&map->flows);
+		psnat_flows_init(&map->waiting);
 		map->public_ip = addr;
 		map->public_port = port;
 		map->zone_id = zone;
@@ -2498,6 +2444,7 @@ static void psnat_eif_publish(struct psnat_eim_table *table, struct nf_conn *ct,
 		map->src_port = orig->src.u.udp.port;
 		map->src_zone_id = nf_ct_zone_id(nf_ct_zone(ct), IP_CT_DIR_ORIGINAL);
 		hlist_add_head(&map->node, &bucket->maps);
+		atomic_inc(&table->eif_maps);
 	}
 	map->policy_id = pol->id;
 	map->ifindex = ifindex;
@@ -2505,12 +2452,12 @@ static void psnat_eif_publish(struct psnat_eim_table *table, struct nf_conn *ct,
 		sock_diag_save_cookie(sk, map->owner_cookie);
 	else
 		memset(map->owner_cookie, 0, sizeof(map->owner_cookie));
-	if (!psnat_eif_track_locked(table, map, ct, false, &retired) &&
-	    hlist_empty(&map->flows))
+	psnat_flows_prune(&map->flows, PSNAT_FLOW_PRUNE, &retired);
+	if (!psnat_flow_add(&map->flows, ct) && !psnat_eif_map_live(map, false))
 		psnat_eif_free_map(table, map, &retired);
 out:
 	spin_unlock_bh(&bucket->lock);
-	psnat_eif_put_retired(&retired);
+	psnat_flows_put(&retired);
 }
 
 /* Reserved by the fw4 rules shipped in the psnat package. */
@@ -2527,7 +2474,7 @@ static unsigned int psnat_eif_dnat(void *priv, struct sk_buff *skb,
 	struct nf_nat_range2 range = { 0 };
 	enum ip_conntrack_info info;
 	struct nf_conn *ct = nf_ct_get(skb, &info);
-	HLIST_HEAD(retired);
+	LIST_HEAD(retired);
 	struct sock *sk;
 	__u32 cookie[2] = { 0 };
 	bool local;
@@ -2598,9 +2545,9 @@ static unsigned int psnat_eif_dnat(void *priv, struct sk_buff *skb,
 	map = psnat_eif_find_locked(bucket, tuple->dst.u3.ip, tuple->dst.u.udp.port, zone);
 	if (map && map->src_ip == range.min_addr.ip &&
 	    map->src_port == range.min_proto.udp.port)
-		psnat_eif_track_locked(pnet->eim, map, ct, true, &retired);
+		psnat_eif_track_inbound_locked(map, ct, &retired);
 	spin_unlock_bh(&bucket->lock);
-	psnat_eif_put_retired(&retired);
+	psnat_flows_put(&retired);
 	return NF_ACCEPT;
 }
 
@@ -2648,8 +2595,8 @@ static unsigned int psnat_eif_local_in(void *priv, struct sk_buff *skb,
 	spin_lock_bh(&bucket->lock);
 	map = psnat_eif_find_locked(bucket, orig->dst.u3.ip, orig->dst.u.udp.port,
 				    nf_ct_zone_id(nf_ct_zone(ct), IP_CT_DIR_ORIGINAL));
-	/* A mapping tracks a limited number of flows and may end before the last
-	 * one. A flow the service has answered then goes on like any other.
+	/* A mapping may end before the last inbound flow, which it tracks only as
+	 * best it can. A flow the service has answered then goes on like any other.
 	 */
 	if (map && psnat_eif_map_live(map, true))
 		ok = !sock_diag_check_cookie(sk, map->owner_cookie);
