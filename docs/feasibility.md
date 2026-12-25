@@ -178,11 +178,15 @@ model as an atomic conntrack allocator.
   1,008-port OCN capacity. Concurrent first-flow misses publish before
   `nf_nat_setup_info()` so racing CPUs converge on the winner's port; bucket
   eviction prefers anchor-less idle entries and then unassured entries, never
-  evicting live `IPS_ASSURED` mappings. Each slot holds up to 2 `nf_conn` anchor
-  references (replacing unconfirmed, unassured, or soonest-expiring anchors once
-  full) so long-lived confirmed flows (including offloaded flows) retain EIM past
-  the 120s idle TTL, while unconfirmed anchors expire after a 2s grace window so
-  aborted packets do not deadlock with `mape_claim_table`. Disabling or removing
+  evicting live `IPS_ASSURED` mappings. Each slot holds up to 64 `nf_conn` anchor
+  references. In a full slot, a new flow replaces the unconfirmed or unassured
+  anchor that expires first, and assured anchors keep their place. The 120s idle
+  TTL starts when the last anchor ends, so a binding never expires under a live
+  tracked flow (RFC 4787 REQ-1, REQ-6) and lasts at least two minutes after its
+  last outbound packet (REQ-5). A flow beyond the 64 is not tracked. Its binding
+  can only be lost if all tracked flows end first and no new flow follows within
+  the TTL. Unconfirmed anchors expire after a 2s grace window so aborted packets
+  do not deadlock with `mape_claim_table`. Disabling or removing
   the last `--eim` policy drains cached entries after `synchronize_rcu()`, and
   netns teardown drains and frees the EIM table before `nf_ct_netns_put()`.
 

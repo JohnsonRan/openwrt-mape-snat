@@ -35,7 +35,8 @@ backend for [luci-app-jp-ipoe](https://github.com/JohnsonRan/luci-app-jp-ipoe)
   (`ETH_P_PPP_SES`, via `--ingress-dev`).
 - **UDP Endpoint-Independent Mapping (`--eim`)**: RFC 4787-style
   outbound port affinity per `(orig_zone, src_ip, src_port)` with safe fallback
-  under port saturation.
+  under port saturation. A binding keeps its public port while any flow uses it
+  and for two minutes after the last one ends. It tracks up to 64 flows.
 - **UDP Endpoint-Independent Filtering (`--eim --eif`, default off)**: allow a
   new remote IP and port to reach a live, confirmed forwarded UDP mapping.
   PSNAT still selects TCP and UDP ports, including with `--ecmp`. The reverse
@@ -88,7 +89,7 @@ psnat-ctl --json ecmp
 | `sudo make netns` | Python 3, util-linux, iproute2, nftables, namespace privileges | Stock Linux SNAT conflict, control and destination reuse |
 | `sudo make kmod-netns` | Same + loaded `psnat.ko` (skips cleanly if absent) | 3-netns live data-plane suite: TCP/UDP/ICMP, EIM, ECMP, Masquerade, `--gateway-only`, `ETH_P_PPP_SES` ingress, `inetaddr` flush |
 | `sh tools/build-vm-kernel.sh` | `virtme-ng`, curl, kernel build dependencies | Build the Linux 6.18.67 VM kernel (`virtme-ng` defaults + `tools/vm-kernel.config`) |
-| `make vm-test` | `virtme-ng`, QEMU/KVM and built Linux 6.18.67 VM kernel | Disposable 4-vCPU KVM run (`LOCKDEP` + `PROVE_RCU`) loading `psnat_probe.ko` / `psnat.ko`, running `kmod_netns.py` twice + `dmesg` check; with `JP_IPOE_DIR=<luci-app-jp-ipoe>`, also runs live `nft` ↔ `kmod` backend switching |
+| `make vm-test` | `virtme-ng`, QEMU/KVM and built Linux 6.18.67 VM kernel | Disposable 4-vCPU KVM run (`LOCKDEP` + `PROVE_RCU`) loading `psnat_probe.ko` / `psnat.ko`, running `kmod_netns.py` twice next to the two-minute `eim_lifetime_netns.py` + `dmesg` check; with `JP_IPOE_DIR=<luci-app-jp-ipoe>`, also runs live `nft` ↔ `kmod` backend switching |
 | `make probe` | Matching kernel build tree, toolchain, nm | Compile and modpost-verify `psnat_probe.ko` and `psnat.ko`; no insertion |
 | `make clean` | make | Remove local build outputs |
 

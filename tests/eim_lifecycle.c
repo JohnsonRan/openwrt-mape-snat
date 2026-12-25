@@ -22,7 +22,7 @@ enum {
 	CLAIM_WAYS = 8,
 	EIM_BUCKETS = 512,
 	EIM_WAYS = 4,
-	EIM_ANCHORS = 2,
+	EIM_ANCHORS = 64,
 	EIM_IDLE_TTL = 120,
 	EIM_UNCONFIRMED_GRACE = 2,
 	WORKERS = 16,
@@ -111,7 +111,8 @@ struct eim_slot {
 	struct eim_key key;
 	uint16_t public_port;
 	uint16_t pad;
-	uint64_t last_used;
+	uint64_t last_used;	/* last new flow, for eviction */
+	uint64_t last_live;	/* last time a flow existed, for expiry */
 	struct mock_ct *anchors[EIM_ANCHORS];
 	uint64_t anchor_born[EIM_ANCHORS];
 };
@@ -263,6 +264,8 @@ static bool eim_slot_prune_locked(struct eim_slot *slot, uint64_t now,
 			live = true;
 		}
 	}
+	if (live)
+		slot->last_live = now;
 	return live;
 }
 
@@ -308,7 +311,7 @@ static void eim_sweep(struct eim_table *eim, uint64_t now, bool drain_all)
 			if (drain_all) {
 				eim_slot_clear_locked(eim, slot, to_put, &n_put);
 			} else if (!eim_slot_prune_locked(slot, now, to_put, &n_put) &&
-				   now >= slot->last_used + EIM_IDLE_TTL) {
+				   now >= slot->last_live + EIM_IDLE_TTL) {
 				eim_slot_clear_locked(eim, slot, to_put, &n_put);
 			}
 		}
@@ -357,7 +360,7 @@ static bool eim_lookup(struct eim_table *eim, const struct eim_key *key,
 		if (!slot->public_port)
 			continue;
 		if (!eim_slot_prune_locked(slot, now, to_put, &n_put) &&
-		    now >= slot->last_used + EIM_IDLE_TTL) {
+		    now >= slot->last_live + EIM_IDLE_TTL) {
 			eim_slot_clear_locked(eim, slot, to_put, &n_put);
 			continue;
 		}
@@ -394,48 +397,48 @@ static bool eim_slot_assured_locked(const struct eim_slot *slot)
 	return false;
 }
 
-static void eim_slot_add_anchor(struct eim_slot *slot, struct mock_ct *ct,
+static bool eim_slot_add_anchor(struct eim_slot *slot, struct mock_ct *ct,
 				uint64_t now, struct mock_ct **to_put,
 				unsigned int *n_put)
 {
-	int victim = 0;
-	int victim_tier;
-	uint64_t victim_exp;
+	int victim = -1;
+	int victim_tier = 0;
+	uint64_t victim_exp = 0;
 
-	for (int a = 0; a < EIM_ANCHORS; a++) {
-		if (slot->anchors[a] == ct)
-			return;
-	}
+	eim_slot_prune_locked(slot, now, to_put, n_put);
 	for (int a = 0; a < EIM_ANCHORS; a++) {
 		if (!slot->anchors[a]) {
 			ct_get(ct);
 			slot->anchors[a] = ct;
 			slot->anchor_born[a] = now;
-			return;
+			return true;
 		}
 	}
 
-	victim_tier = eim_anchor_tier(slot->anchors[0]);
-	victim_exp = victim_tier > 0 ? slot->anchors[0]->expires_at : 0;
-	for (int a = 1; a < EIM_ANCHORS; a++) {
+	/* An assured flow keeps its place, even if the new one is not tracked. */
+	for (int a = 0; a < EIM_ANCHORS; a++) {
 		int tier = eim_anchor_tier(slot->anchors[a]);
 		uint64_t exp = tier > 0 ? slot->anchors[a]->expires_at : 0;
 
-		if (tier < victim_tier ||
-		    (tier == victim_tier &&
-		     (exp < victim_exp ||
-		      (exp == victim_exp &&
-		       slot->anchor_born[a] < slot->anchor_born[victim])))) {
+		if (tier < 2 &&
+		    (victim < 0 || tier < victim_tier ||
+		     (tier == victim_tier &&
+		      (exp < victim_exp ||
+		       (exp == victim_exp &&
+			slot->anchor_born[a] < slot->anchor_born[victim]))))) {
 			victim = a;
 			victim_tier = tier;
 			victim_exp = exp;
 		}
 	}
+	if (victim < 0)
+		return false;
 
 	to_put[(*n_put)++] = slot->anchors[victim];
 	ct_get(ct);
 	slot->anchors[victim] = ct;
 	slot->anchor_born[victim] = now;
+	return true;
 }
 
 static uint16_t eim_publish(struct eim_table *eim, const struct eim_key *key,
@@ -462,7 +465,7 @@ static uint16_t eim_publish(struct eim_table *eim, const struct eim_key *key,
 			continue;
 		}
 		live = eim_slot_prune_locked(slot, now, to_put, &n_put);
-		if (!live && now >= slot->last_used + EIM_IDLE_TTL) {
+		if (!live && now >= slot->last_live + EIM_IDLE_TTL) {
 			eim_slot_clear_locked(eim, slot, to_put, &n_put);
 			if (free_idx < 0)
 				free_idx = i;
@@ -473,7 +476,7 @@ static uint16_t eim_publish(struct eim_table *eim, const struct eim_key *key,
 			continue;
 		}
 		if (!live) {
-			if (idle_victim < 0 || slot->last_used < bk->slots[idle_victim].last_used)
+			if (idle_victim < 0 || slot->last_live < bk->slots[idle_victim].last_live)
 				idle_victim = i;
 		} else if (!eim_slot_assured_locked(slot)) {
 			if (unassured_victim < 0 || slot->last_used < bk->slots[unassured_victim].last_used)
@@ -486,20 +489,21 @@ static uint16_t eim_publish(struct eim_table *eim, const struct eim_key *key,
 
 		if (slot->public_port == port) {
 			slot->last_used = now;
-			eim_slot_add_anchor(slot, ct, now, to_put, &n_put);
-			*anchored = true;
+			slot->last_live = now;
+			*anchored = eim_slot_add_anchor(slot, ct, now, to_put, &n_put);
 		} else if (force_update &&
 			   (!allowed_bits || !psnat_port_test(allowed_bits, slot->public_port))) {
 			eim_slot_clear_locked(eim, slot, to_put, &n_put);
 			slot->key = *key;
 			slot->public_port = port;
 			slot->last_used = now;
+			slot->last_live = now;
 			atomic_fetch_add(&eim->port_use[port], 1);
 			atomic_fetch_add(&eim->active, 1);
-			eim_slot_add_anchor(slot, ct, now, to_put, &n_put);
-			*anchored = true;
+			*anchored = eim_slot_add_anchor(slot, ct, now, to_put, &n_put);
 		} else if (allowed_bits && psnat_port_test(allowed_bits, slot->public_port)) {
 			slot->last_used = now;
+			slot->last_live = now;
 			result = slot->public_port;
 		}
 	} else {
@@ -516,10 +520,10 @@ static uint16_t eim_publish(struct eim_table *eim, const struct eim_key *key,
 			slot->key = *key;
 			slot->public_port = port;
 			slot->last_used = now;
+			slot->last_live = now;
 			atomic_fetch_add(&eim->port_use[port], 1);
 			atomic_fetch_add(&eim->active, 1);
-			eim_slot_add_anchor(slot, ct, now, to_put, &n_put);
-			*anchored = true;
+			*anchored = eim_slot_add_anchor(slot, ct, now, to_put, &n_put);
 		}
 	}
 	pthread_mutex_unlock(&bk->lock);
@@ -797,7 +801,9 @@ static void test_unconfirmed_grace_and_confirmed_longevity(void)
 	claim_sweep(&claims, false);
 	assert(atomic_load(&live_ct_allocs) == 0);
 
-	/* Confirmed long-lived flow survives far past IDLE_TTL until dying + IDLE_TTL. */
+	/* A confirmed flow keeps its binding far past IDLE_TTL, and IDLE_TTL starts
+	 * when the flow ends, not when it began (RFC 4787 REQ-5).
+	 */
 	struct mock_ct *ct_long = ct_alloc();
 	atomic_store(&ct_long->confirmed, true);
 	eim_publish(&eim, &k, 5000, ct_long, 200, false, NULL, &dummy_anc);
@@ -806,37 +812,95 @@ static void test_unconfirmed_grace_and_confirmed_longevity(void)
 	assert(eim_lookup(&eim, &k, 200 + EIM_IDLE_TTL * 10, &got) && got == 5000);
 	atomic_store(&ct_long->dying, true);
 	ct_put(ct_long);
-	eim_sweep(&eim, 200 + EIM_IDLE_TTL * 10, false);
+	eim_sweep(&eim, 200 + EIM_IDLE_TTL * 11 - 1, false);
 	assert(atomic_load(&live_ct_allocs) == 0);
-	assert(atomic_load(&eim.active) == 0);
-
-	/* Anchor replacement when full: 3rd longer-lived flow replaces shorter anchor. */
-	struct mock_ct *ca = ct_alloc(), *cb = ct_alloc(), *cc = ct_alloc();
-	atomic_store(&ca->confirmed, true);
-	atomic_store(&ca->assured, true);
-	ca->expires_at = 5000;
-	atomic_store(&cb->confirmed, true);
-	atomic_store(&cb->assured, false); /* weaker than ca & cc */
-	cb->expires_at = 600;
-	atomic_store(&cc->confirmed, true);
-	atomic_store(&cc->assured, true);
-	cc->expires_at = 9000;
-	eim_publish(&eim, &k, 5000, ca, 300, false, NULL, &dummy_anc);
-	eim_publish(&eim, &k, 5000, cb, 301, false, NULL, &dummy_anc);
-	eim_publish(&eim, &k, 5000, cc, 302, false, NULL, &dummy_anc);
-	/* cb was replaced so freeing cb+ca leaves cc keeping slot live past IDLE_TTL. */
-	atomic_store(&ca->dying, true); ct_put(ca);
-	atomic_store(&cb->dying, true); ct_put(cb);
-	eim_sweep(&eim, 302 + EIM_IDLE_TTL * 2, false);
-	assert(eim_lookup(&eim, &k, 302 + EIM_IDLE_TTL * 2, &got) && got == 5000);
-	atomic_store(&cc->dying, true); ct_put(cc);
-	eim_sweep(&eim, 302 + EIM_IDLE_TTL * 3, false);
+	assert(eim_lookup(&eim, &k, 200 + EIM_IDLE_TTL * 11 - 1, &got) && got == 5000);
+	eim_sweep(&eim, 200 + EIM_IDLE_TTL * 11, false);
 	assert(atomic_load(&eim.active) == 0);
 
 	eim_table_destroy(&eim);
 	claim_table_destroy(&claims);
 	assert(atomic_load(&live_ct_allocs) == 0);
 	puts("PASS: unconfirmed 2s grace avoids claim-vs-EIM deadlock; confirmed anchor survives past idle TTL");
+}
+
+static struct mock_ct *confirmed_ct(bool assured, uint64_t expires_at)
+{
+	struct mock_ct *ct = ct_alloc();
+
+	atomic_store(&ct->confirmed, true);
+	atomic_store(&ct->assured, assured);
+	ct->expires_at = expires_at;
+	return ct;
+}
+
+static void ct_end(struct mock_ct *ct)
+{
+	atomic_store(&ct->dying, true);
+	ct_put(ct);
+}
+
+/* RFC 4787 REQ-1: the binding stays as long as any of its flows does. */
+static void test_binding_outlives_other_flows(void)
+{
+	struct eim_table eim;
+	struct eim_key k = make_eim_key(0x0a00000au, 41641);
+	struct mock_ct *cts[EIM_ANCHORS + 2];
+	const int n = EIM_ANCHORS;
+	uint64_t now = 1000;
+	uint16_t got = 0;
+	bool anc;
+
+	eim_table_init(&eim, 5);
+
+	/* A VPN client probes many servers at once and keeps talking to the first.
+	 * No flow is assured yet, and the first one is the first to expire.
+	 */
+	for (int i = 0; i < 20; i++) {
+		cts[i] = confirmed_ct(false, now + 60 + (uint64_t)i);
+		eim_publish(&eim, &k, 5000, cts[i], now, false, NULL, &anc);
+		assert(anc);
+	}
+	atomic_store(&cts[0]->assured, true);
+	for (int i = 1; i < 20; i++)
+		ct_end(cts[i]);
+	now += EIM_IDLE_TTL * 3;
+	eim_sweep(&eim, now, false);
+	assert(eim_lookup(&eim, &k, now, &got) && got == 5000);
+	ct_end(cts[0]);
+
+	/* In a full slot, a new flow replaces the unassured one that expires first. */
+	for (int i = 0; i < n; i++) {
+		cts[i] = confirmed_ct(i != 7 && i != 9, now + (i == 7 ? 30 : 60));
+		eim_publish(&eim, &k, 5000, cts[i], now, false, NULL, &anc);
+		assert(anc);
+	}
+	cts[n] = confirmed_ct(true, now + 60);
+	eim_publish(&eim, &k, 5000, cts[n], now, false, NULL, &anc);
+	assert(anc && atomic_load(&cts[7]->refcount) == 1 && atomic_load(&cts[9]->refcount) == 2);
+
+	/* Assured flows keep their place, so the flow that finds only those is not
+	 * tracked. Any one of the tracked flows still holds the binding.
+	 */
+	atomic_store(&cts[9]->assured, true);
+	cts[n + 1] = confirmed_ct(false, now + 60);
+	eim_publish(&eim, &k, 5000, cts[n + 1], now, false, NULL, &anc);
+	assert(!anc && atomic_load(&cts[n + 1]->refcount) == 1);
+	for (int i = 0; i < n + 2; i++) {
+		if (i != 20)
+			ct_end(cts[i]);
+	}
+	now += EIM_IDLE_TTL * 3;
+	eim_sweep(&eim, now, false);
+	assert(eim_lookup(&eim, &k, now, &got) && got == 5000);
+
+	ct_end(cts[20]);
+	eim_sweep(&eim, now + EIM_IDLE_TTL, false);
+	assert(atomic_load(&eim.active) == 0);
+
+	eim_table_destroy(&eim);
+	assert(atomic_load(&live_ct_allocs) == 0);
+	puts("PASS: an EIM binding stays while any of its flows does, assured flows keep their anchor");
 }
 
 static void test_bucket_eviction(void)
@@ -1169,6 +1233,7 @@ int main(void)
 {
 	test_pass1_pass2_migration_and_conflict();
 	test_unconfirmed_grace_and_confirmed_longevity();
+	test_binding_outlives_other_flows();
 	test_bucket_eviction();
 	test_concurrent_eim_storm();
 	test_concurrent_same_key_race();
