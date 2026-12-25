@@ -31,7 +31,7 @@ backend for [luci-app-jp-ipoe](https://github.com/JohnsonRan/luci-app-jp-ipoe)
   destinations (`>= 50 ms`) per `(proto, public_ip, dst_ip, dst_port)` over a
   30-minute sliding window with adaptive 80% exploit / 20% explore selection,
   up to 65,536 destinations and up to 512 learned ports each, allocated on
-  demand (at most about 20 MiB), zero extra probe traffic, and `NF_NETDEV_INGRESS` software-flowtable
+  demand (at most about 17 MiB on 64-bit), zero extra probe traffic, and `NF_NETDEV_INGRESS` software-flowtable
   support for plain IPv4, 802.1Q/802.1AD VLAN, 4-in-6 (`IPPROTO_IPIP`), and
   PPPoE (`ETH_P_PPP_SES`, via `--ingress-dev`).
 - **UDP Endpoint-Independent Mapping (`--eim`)**: RFC 4787-style

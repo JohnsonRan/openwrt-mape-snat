@@ -39,6 +39,8 @@ $(OUT)/ecmp-learning: tests/ecmp_learning.c tests/kernel_shim.h kernel/psnat.c
 		/^struct psnat_ecmp_inflight_key \{/ { p = 1 } \
 		/^static inline u32 psnat_ecmp_inflight_hash\(/ { p = 1 } \
 		/^static void psnat_ecmp_sweep\(/ { p = 1 } \
+		/^static u16 psnat_ecmp_claim_candidate\(/ { p = 1 } \
+		/^static unsigned int psnat_hook\(/ { p = 0 } \
 		/^#ifdef CONFIG_NETFILTER_INGRESS/ { p = 0 } \
 		/^static void psnat_maybe_disable_ecmp_locked\(/ { p = 0 } \
 		p' kernel/psnat.c > $(OUT)/ecmp_learning.h

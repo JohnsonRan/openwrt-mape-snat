@@ -21,6 +21,7 @@
 
 #define CTL_BUF_CAP 131072U
 #define DUMP_RETRIES 5
+#define ECMP_DUMP_RETRIES 2
 #define MAX_POLICY_ATTRS (PSNAT_ATTR_MAX + 1)
 
 struct nla_buf {
@@ -1171,7 +1172,7 @@ static int cmd_ecmp(struct genl_client *ctl, uint16_t fid, bool json, uint32_t l
 				 PSNAT_GENL_VERSION, NULL, 0,
 				 on_dump_ecmp, &list, &nl_err) == 0)
 			break;
-		if (nl_err == EAGAIN && attempt + 1 < DUMP_RETRIES) {
+		if (nl_err == EAGAIN && attempt + 1 < ECMP_DUMP_RETRIES) {
 			free(list.items);
 			memset(&list, 0, sizeof(list));
 			continue;

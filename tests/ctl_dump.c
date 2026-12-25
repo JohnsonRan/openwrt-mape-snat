@@ -271,7 +271,7 @@ int main(void)
 	puts("PASS: persistent NLM_F_DUMP_INTR fails after the retry limit");
 
 	assert(run_get(ECMP_INTR_ALWAYS, &printed, NULL, NULL, NULL, NULL, buf, sizeof(buf)) == 0 &&
-	       sends == DUMP_RETRIES);
+	       sends == ECMP_DUMP_RETRIES);
 	assert(strstr(buf, "\"dst_port\":443") && strstr(buf, "\"dst_port\":80") &&
 	       strstr(buf, "\"dst_port\":8443"));
 	for (const char *p = buf; (p = strstr(p, "\"dst_port\":")); p++)

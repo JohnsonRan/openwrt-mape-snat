@@ -77,20 +77,22 @@
 /* Limits per netns for flows being timed, destinations, and learned ports beyond
  * the first few of each destination. All are allocated on demand. The limits stop
  * a LAN host that opens connections in bulk from taking all the memory: about
- * 20 MiB in total on 64-bit. In a full table, a new flow or destination replaces
+ * 17 MiB in total on 64-bit. In a full table, a new flow or destination replaces
  * an old one of its bucket, and a new port only a worse one.
  */
-#define PSNAT_ECMP_INFLIGHT_MAX		65536
+#define PSNAT_ECMP_INFLIGHT_MAX		16384
 #define PSNAT_ECMP_DST_MAX		65536
 #define PSNAT_ECMP_EXTRA_PORTS_MAX	(256 * 1024)
 /* A learned port stays busy for its destination while the flow that measured it
  * lives, so these bound how many long-lived (proxy) flows per destination can
  * run before new ones find every preferred port taken and fall back. Trying all
- * of them takes no more than half of the default probe budget. Trying more than
- * PSNAT_ECMP_FAST_TRIES is rate limited.
+ * of them takes no more than half of the default probe budget. Going on after
+ * PSNAT_ECMP_FAST_PROBES busy ones is limited to PSNAT_ECMP_DEEP_BURST flows per
+ * 125 ms, so that a flood does not cost too much.
  */
 #define PSNAT_ECMP_TOP_PORTS		512
-#define PSNAT_ECMP_FAST_TRIES		128
+#define PSNAT_ECMP_FAST_PROBES		128
+#define PSNAT_ECMP_DEEP_BURST		64
 #define PSNAT_ECMP_FIRST_PORTS		4
 #define PSNAT_ECMP_MIN_PORTS		4
 #define PSNAT_ECMP_EXPLORE_DENOM		5
@@ -971,31 +973,42 @@ psnat_ecmp_dst_find_locked(struct psnat_ecmp_table *ecmp,
 	return NULL;
 }
 
-/* Double the port list. If this fails, a new port can only replace a worse one. */
-static bool psnat_ecmp_dst_grow(struct psnat_ecmp_table *ecmp,
-				struct psnat_ecmp_dst *dst)
+/* n must have room for all ports in use. */
+static bool psnat_ecmp_dst_resize(struct psnat_ecmp_table *ecmp,
+				  struct psnat_ecmp_dst *dst, unsigned int n)
 {
-	unsigned int n = dst->n_ports ? dst->n_ports * 2 : PSNAT_ECMP_FIRST_PORTS;
-	unsigned int extra = dst->n_ports;	/* as many as there are, except at first */
+	unsigned int old = dst->n_ports ? dst->n_ports : PSNAT_ECMP_FIRST_PORTS;
 	struct psnat_ecmp_port *ports;
+	unsigned int i, used = 0;
 
-	if (n > PSNAT_ECMP_TOP_PORTS)
-		return false;
-	if (extra && atomic_add_return(extra, &ecmp->extra_ports) >
-			     PSNAT_ECMP_EXTRA_PORTS_MAX)
-		goto undo;
 	ports = kcalloc(n, sizeof(*ports), GFP_NOWAIT | __GFP_NOWARN);
 	if (!ports)
-		goto undo;
-	if (dst->n_ports)
-		memcpy(ports, dst->ports, dst->n_ports * sizeof(*ports));
+		return false;
+	for (i = 0; i < dst->n_ports; i++) {
+		if (dst->ports[i].port)
+			ports[used++] = dst->ports[i];
+	}
 	kfree(dst->ports);
 	dst->ports = ports;
 	dst->n_ports = n;
+	atomic_add((int)n - (int)old, &ecmp->extra_ports);
 	return true;
-undo:
-	atomic_sub(extra, &ecmp->extra_ports);
-	return false;
+}
+
+/* Double a full port list. A list may only take a small part of what is left for
+ * all, so that destinations that come later can still learn. If this fails, a new
+ * port can only replace a worse one.
+ */
+static bool psnat_ecmp_dst_grow(struct psnat_ecmp_table *ecmp,
+				struct psnat_ecmp_dst *dst)
+{
+	int left = PSNAT_ECMP_EXTRA_PORTS_MAX - atomic_read(&ecmp->extra_ports);
+
+	if (!dst->n_ports)
+		return psnat_ecmp_dst_resize(ecmp, dst, PSNAT_ECMP_FIRST_PORTS);
+	if (dst->n_ports >= PSNAT_ECMP_TOP_PORTS || (int)dst->n_ports > left / 256)
+		return false;
+	return psnat_ecmp_dst_resize(ecmp, dst, dst->n_ports * 2);
 }
 
 static struct psnat_ecmp_table *psnat_ecmp_table_alloc(void)
@@ -1214,7 +1227,7 @@ static void psnat_ecmp_record(struct psnat_net *pnet,
 	bool is_bad = is_timeout || obs_us >= PSNAT_ECMP_RETRANS_US;
 	int match_p = -1, free_p = -1, worst_p = -1;
 	u32 worst_sc = 0;
-	unsigned int i, fresh_cnt = 0;
+	unsigned int i, fresh_cnt = 0, used = 0;
 
 	if (!ecmp || !port)
 		return;
@@ -1284,6 +1297,7 @@ static void psnat_ecmp_record(struct psnat_net *pnet,
 				free_p = (int)i;
 			continue;
 		}
+		used++;
 		if (p->fails == 0)
 			fresh_cnt++;
 		if (p->port == port) {
@@ -1345,6 +1359,11 @@ static void psnat_ecmp_record(struct psnat_net *pnet,
 			p->last_fail = is_bad ? now : 0;
 		}
 	}
+	/* Give back the room that expired ports have left. */
+	for (i = dst->n_ports; i > PSNAT_ECMP_FIRST_PORTS && used < i / 4;)
+		i /= 2;
+	if (i < dst->n_ports)
+		psnat_ecmp_dst_resize(ecmp, dst, i);
 	if (fresh_cnt >= PSNAT_ECMP_MIN_PORTS)
 		dst->warmed = true;
 	else if (fresh_cnt == 0)
@@ -3074,6 +3093,46 @@ static __be32 psnat_dev_select_ipv4_rcu(const struct net_device *dev, __be32 dst
 	return fallback;
 }
 
+/* Try the learned ports from the best to the worst. Returns 0 if none is free. The
+ * busy ones are left in ctx, so that the ordinary search does not try them again.
+ */
+static u16 psnat_ecmp_claim_candidate(struct psnat_policy *pol,
+				      struct psnat_ecmp_cands *cands,
+				      unsigned int n_cands,
+				      struct psnat_candidate_ctx *ctx)
+{
+	unsigned int n_tries = n_cands, n_busy = 0, i;
+	u16 found = 0;
+
+	/* Each busy candidate costs a probe. Keep half of an explicit budget for the
+	 * ordinary search so a saturated destination cannot drop flows while other
+	 * ports are free.
+	 */
+	if (!pol->auto_budget)
+		n_tries = min(n_tries, max(pol->budget / 2, 1u));
+
+	for (i = 0; i < n_tries; i++) {
+		u32 before_probes = ctx->probes_used;
+		u16 cand;
+
+		if (n_busy == PSNAT_ECMP_FAST_PROBES && !__ratelimit(&pol->ecmp_limit))
+			break;
+		cand = psnat_ecmp_cand_next(cands);
+		if (!psnat_port_test(pol->port_bits, cand))
+			continue;
+		if (!psnat_try_claim_port(cand, ctx)) {
+			found = cand;
+			break;
+		}
+		/* The end of the heap is free by at least one item per port tried. */
+		if (ctx->probes_used > before_probes)
+			cands->heap[n_cands - ++n_busy] = cand;
+	}
+	ctx->skip_ecmp = &cands->heap[n_cands - n_busy];
+	ctx->n_skip_ecmp = n_busy;
+	return found;
+}
+
 static unsigned int psnat_hook(void *priv, struct sk_buff *skb,
 				   const struct nf_hook_state *state)
 {
@@ -3259,46 +3318,20 @@ static unsigned int psnat_hook(void *priv, struct sk_buff *skb,
 
 		if (rc != PSNAT_FOUND) {
 			bool tracked = false, explore = false;
-			unsigned int n_cands, n_total, n_busy = 0, ci;
+			unsigned int n_cands;
 
 			n_cands = psnat_ecmp_pick_candidates(pnet, &ecmp_dkey,
 							    pol->port_bits, &cands,
 							    &tracked, &explore);
-			n_total = n_cands;
-			/* Each busy candidate costs a probe. Keep half of an explicit
-			 * budget for the ordinary search so a saturated destination
-			 * cannot drop flows while other ports are free.
-			 */
-			if (n_cands > 0 && !pol->auto_budget)
-				n_cands = min_t(unsigned int, n_cands,
-						max_t(u32, pol->budget / 2, 1));
 			if (n_cands > 0) {
 				if (use_eim)
 					ctx.eim_filter = PSNAT_EIM_FREE_ONLY;
-				for (ci = 0; ci < n_cands; ci++) {
-					u32 before_probes = ctx.probes_used;
-					u16 cand;
-
-					if (ci == PSNAT_ECMP_FAST_TRIES &&
-					    !__ratelimit(&pol->ecmp_limit))
-						break;
-					cand = psnat_ecmp_cand_next(&cands);
-					if (!psnat_port_test(pol->port_bits, cand))
-						continue;
-					if (!psnat_try_claim_port(cand, &ctx)) {
-						port = cand;
-						rc = PSNAT_FOUND;
-						ecmp_hit = true;
-						break;
-					}
-					/* The end of the heap is free by at least one
-					 * item per port tried.
-					 */
-					if (ctx.probes_used > before_probes)
-						cands.heap[n_total - ++n_busy] = cand;
+				port = psnat_ecmp_claim_candidate(pol, &cands, n_cands,
+								  &ctx);
+				if (port) {
+					rc = PSNAT_FOUND;
+					ecmp_hit = true;
 				}
-				ctx.skip_ecmp = &cands.heap[n_total - n_busy];
-				ctx.n_skip_ecmp = n_busy;
 				ctx.eim_filter = PSNAT_EIM_ANY;
 				if (!ecmp_hit)
 					ecmp_fallback = true;
@@ -3745,7 +3778,7 @@ static int psnat_cmd_set_policy(struct sk_buff *skb, struct genl_info *info)
 	pol->auto_budget = !budget;
 	pol->budget = min_t(u32, count, budget ?: PSNAT_DEFAULT_BUDGET);
 	ratelimit_state_init(&pol->extend_limit, HZ / 8, PSNAT_EXTEND_BURST);
-	ratelimit_state_init(&pol->ecmp_limit, HZ / 8, PSNAT_EXTEND_BURST);
+	ratelimit_state_init(&pol->ecmp_limit, HZ / 8, PSNAT_ECMP_DEEP_BURST);
 	/* Count throttling via budget_miss instead of logging in the packet path. */
 	ratelimit_set_flags(&pol->extend_limit, RATELIMIT_MSG_ON_RELEASE);
 	ratelimit_set_flags(&pol->ecmp_limit, RATELIMIT_MSG_ON_RELEASE);
