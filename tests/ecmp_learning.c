@@ -2,147 +2,7 @@
 /* Runs the ECMP learning code of kernel/psnat.c itself, which the Makefile
  * copies to ecmp_learning.h, with userspace stand-ins for the kernel API.
  */
-#include <assert.h>
-#include <stdbool.h>
-#include <stddef.h>
-#include <stdint.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
-
-typedef uint8_t u8;
-typedef uint16_t u16, __be16;
-typedef uint32_t u32, __be32;
-typedef uint64_t u64;
-typedef struct { int v; } atomic_t;
-typedef struct { bool held; } spinlock_t;
-
-struct hlist_node { struct hlist_node *next, **pprev; };
-struct hlist_head { struct hlist_node *first; };
-
-#define HLIST_HEAD(name) struct hlist_head name = { NULL }
-#define hlist_entry_safe(ptr, type, member) \
-	((ptr) ? (type *)((char *)(ptr) - offsetof(type, member)) : NULL)
-#define hlist_for_each_entry(pos, head, member) \
-	for (pos = hlist_entry_safe((head)->first, __typeof__(*pos), member); pos; \
-	     pos = hlist_entry_safe(pos->member.next, __typeof__(*pos), member))
-#define hlist_for_each_entry_safe(pos, n, head, member) \
-	for (pos = hlist_entry_safe((head)->first, __typeof__(*pos), member); \
-	     pos && ((n = pos->member.next), 1); \
-	     pos = hlist_entry_safe(n, __typeof__(*pos), member))
-#define hlist_empty(head) (!(head)->first)
-
-#define HZ 250
-#define IPPROTO_UDP 17
-#define PSNAT_CLAIM_REAP_INTERVAL (HZ / 2)
-#define likely(x) (x)
-#define READ_ONCE(x) (x)
-#define cond_resched() ((void)0)
-#define delayed_work_pending(work) (*(work) != 0)
-#define schedule_delayed_work(work, delay) ((void)(*(work) = (delay)))
-#define U32_MAX UINT32_MAX
-#define max(a, b) ((a) > (b) ? (a) : (b))
-#define time_after_eq(a, b) ((long)((a) - (b)) >= 0)
-#define time_before(a, b) ((long)((a) - (b)) < 0)
-#define atomic_read(a) ((a)->v)
-#define atomic_set(a, n) ((void)((a)->v = (n)))
-#define atomic_inc(a) ((void)(a)->v++)
-#define atomic_dec(a) ((void)(a)->v--)
-#define atomic_inc_return(a) (++(a)->v)
-#define atomic64_inc(a) ((void)(*(a))++)
-#define smp_load_acquire(p) (*(p))
-#define GFP_ATOMIC 0
-#define GFP_KERNEL 0
-#define __GFP_NOWARN 0
-#define sort(base, n, size, cmp, swap) qsort(base, n, size, cmp)
-
-static unsigned long jiffies = 1000000;
-static unsigned int live_allocs;
-static bool fail_alloc;
-
-static void hlist_del(struct hlist_node *n)
-{
-	*n->pprev = n->next;
-	if (n->next)
-		n->next->pprev = n->pprev;
-	n->next = NULL;
-	n->pprev = NULL;
-}
-
-static void hlist_add_head(struct hlist_node *n, struct hlist_head *h)
-{
-	n->next = h->first;
-	if (h->first)
-		h->first->pprev = &n->next;
-	h->first = n;
-	n->pprev = &h->first;
-}
-
-static void spin_lock_init(spinlock_t *lock)
-{
-	lock->held = false;
-}
-
-static void spin_lock_bh(spinlock_t *lock)
-{
-	assert(!lock->held);
-	lock->held = true;
-}
-
-static void spin_unlock_bh(spinlock_t *lock)
-{
-	assert(lock->held);
-	lock->held = false;
-}
-
-static void *kcalloc(size_t n, size_t size, int flags)
-{
-	(void)flags;
-	if (fail_alloc)
-		return NULL;
-	live_allocs++;
-	return calloc(n, size);
-}
-
-#define kmalloc_array(n, size, flags) kcalloc(n, size, flags)
-#define kmalloc(size, flags) kcalloc(1, size, flags)
-#define kzalloc(size, flags) kcalloc(1, size, flags)
-#define kvzalloc(size, flags) calloc(1, size)
-
-static void kfree(void *p)
-{
-	if (!p)
-		return;
-	assert(live_allocs);
-	live_allocs--;
-	free(p);
-}
-
-static u32 rnd(void)
-{
-	static u32 x = 2463534242u;
-
-	x ^= x << 13;
-	x ^= x >> 17;
-	return x ^= x << 5;
-}
-
-#define get_random_u32() rnd()
-#define get_random_u32_below(n) (rnd() % (n))
-
-static u64 ktime_get_ns(void)
-{
-	return (u64)jiffies * (1000000000 / HZ);
-}
-
-static u32 jhash(const void *key, size_t len, u32 seed)
-{
-	const u8 *p = key;
-
-	while (len--)
-		seed = (seed ^ *p++) * 16777619u;
-	return seed ^ seed >> 15;
-}
+#include "kernel_shim.h"
 
 static bool psnat_port_test(const u8 *bits, u16 port)
 {
@@ -152,9 +12,9 @@ static bool psnat_port_test(const u8 *bits, u16 port)
 struct psnat_ecmp_table;
 struct psnat_net {
 	struct psnat_ecmp_table *ecmp;
-	struct { u64 ecmp_samples, ecmp_timeouts; } stats;
+	struct { atomic64_t ecmp_samples, ecmp_timeouts; } stats;
 	bool reap_stop;
-	int reaper;
+	struct delayed_work reaper;
 };
 
 #include "ecmp_learning.h"
@@ -201,7 +61,8 @@ static void drain(void)
 	assert(atomic_read(&net.ecmp->dsts_active) == 0);
 	assert(atomic_read(&net.ecmp->inflight_active) == 0);
 	assert(atomic_read(&net.ecmp->udp_inflight_active) == 0);
-	assert(live_allocs == 0);
+	assert(atomic_read(&net.ecmp->extra_ports) == 0);
+	assert(live_allocs == 0 && !locks_held);
 }
 
 static void test_port_list_grows_on_demand(void)
@@ -227,10 +88,107 @@ static void test_port_list_grows_on_demand(void)
 	puts("PASS: the ECMP port list of a destination grows on demand up to its limit");
 }
 
+/* Ports come in the order of their round-trip time, after a few near-best ones. */
+static void test_candidate_order(void)
+{
+	struct psnat_ecmp_dst_key key = dst_key(1);
+	unsigned int first[PSNAT_ECMP_TIER_MAX] = { 0 }, picks = 0;
+
+	/* Port 1000 + i takes 100 ms + i * 100 us. Learn them in a mixed order. */
+	for (unsigned int i = 0; i < 400; i++)
+		psnat_ecmp_record(&net, &key, (u16)(1000 + i * 171 % 400),
+				  100000 + i * 171 % 400 * 100, false, false);
+	dst_find(1)->baseline_rtt_us = 130000;
+	for (int round = 0; round < 1000; round++) {
+		struct psnat_ecmp_cands cands;
+		bool tracked, explore;
+		unsigned int n = psnat_ecmp_pick_candidates(&net, &key, all_ports, &cands,
+							    &tracked, &explore);
+
+		if (explore)
+			continue;
+		/* The faster half of 100 to 130 ms. */
+		assert(n == 151);
+		picks++;
+		for (unsigned int i = 0; i < n; i++) {
+			u16 port = psnat_ecmp_cand_next(&cands);
+
+			if (i >= PSNAT_ECMP_TIER_MAX) {
+				assert(port == 1000 + i);
+				continue;
+			}
+			assert(port >= 1000 && port < 1000 + PSNAT_ECMP_TIER_MAX);
+			if (i == 0)
+				first[port - 1000]++;
+		}
+		kfree(cands.heap);
+	}
+	assert(picks > 700 && picks < 900);
+	for (unsigned int i = 0; i < PSNAT_ECMP_TIER_MAX; i++)
+		assert(first[i] > picks / 8);
+	drain();
+	puts("PASS: ECMP tries the fastest ports first and rotates among the best");
+}
+
+/* A port that no flow has confirmed for half an hour is forgotten, also when the
+ * 32-bit time stamps wrap around.
+ */
+static void test_ports_expire(void)
+{
+	struct psnat_ecmp_dst_key key = dst_key(1);
+	const unsigned long start = jiffies;
+	struct psnat_ecmp_cands cands;
+	bool tracked, explore;
+
+	for (int wrap = 0; wrap < 2; wrap++) {
+		if (wrap)
+			jiffies = (1UL << 32) - PSNAT_ECMP_PORT_TTL / 2;
+		for (u16 port = 1000; port < 1016; port++)
+			psnat_ecmp_record(&net, &key, port, 100000, false, true);
+		jiffies += PSNAT_ECMP_PORT_TTL - 1;
+		for (u16 port = 1000; port < 1008; port++)
+			psnat_ecmp_record(&net, &key, port, 100000, false, true);
+		assert(learned(dst_find(1)) == 16);
+		jiffies++;
+		psnat_ecmp_pick_candidates(&net, &key, all_ports, &cands, &tracked, &explore);
+		kfree(cands.heap);
+		assert(tracked && learned(dst_find(1)) == 8);
+		for (unsigned int i = 0; i < dst_find(1)->n_ports; i++)
+			assert(dst_find(1)->ports[i].port < 1008);
+		drain();
+	}
+	jiffies = start;
+	puts("PASS: ECMP forgets ports that were not used for 30 minutes");
+}
+
+/* However many ports are learned, the memory stays bounded. */
+static void test_port_limit(void)
+{
+	struct psnat_ecmp_dst_key key;
+	unsigned int extra;
+
+	for (u32 ip = 1; ip <= 2000; ip++) {
+		key = dst_key(ip);
+		for (unsigned int i = 0; i < PSNAT_ECMP_TOP_PORTS; i++)
+			psnat_ecmp_record(&net, &key, (u16)(1000 + i), 100000, false, true);
+	}
+	extra = (unsigned int)atomic_read(&net.ecmp->extra_ports);
+	assert(extra <= PSNAT_ECMP_EXTRA_PORTS_MAX && extra > PSNAT_ECMP_EXTRA_PORTS_MAX / 2);
+	assert(learned(dst_find(1)) == PSNAT_ECMP_TOP_PORTS);
+	/* Later destinations still learn a few ports, and better ones replace worse. */
+	assert(learned(dst_find(2000)) >= PSNAT_ECMP_FIRST_PORTS);
+	for (u16 port = 5000; port < 5000 + PSNAT_ECMP_TOP_PORTS; port++)
+		psnat_ecmp_record(&net, &key, port, 60000, false, true);
+	for (unsigned int i = 0; i < dst_find(2000)->n_ports; i++)
+		assert(dst_find(2000)->ports[i].port >= 5000);
+	drain();
+	puts("PASS: learned ports have a limit across all destinations");
+}
+
 static void test_no_memory(void)
 {
 	struct psnat_ecmp_dst_key key = dst_key(1);
-	struct psnat_ecmp_cand *cands = NULL;
+	struct psnat_ecmp_cands cands;
 	bool tracked, explore;
 
 	fail_alloc = true;
@@ -244,7 +202,7 @@ static void test_no_memory(void)
 		psnat_ecmp_record(&net, &key, port, 100000, false, true);
 	assert(learned(dst_find(1)) == PSNAT_ECMP_FIRST_PORTS);
 	assert(!psnat_ecmp_pick_candidates(&net, &key, all_ports, &cands, &tracked, &explore));
-	assert(tracked && explore && !cands);
+	assert(tracked && explore && !cands.heap);
 
 	fail_alloc = false;
 	for (u16 port = 1000; port < 1016; port++)
@@ -253,7 +211,7 @@ static void test_no_memory(void)
 	psnat_ecmp_record(&net, &key, 2000, 200000, false, true);
 	assert(learned(dst_find(1)) == 16);
 	assert(!psnat_ecmp_pick_candidates(&net, &key, all_ports, &cands, &tracked, &explore));
-	assert(tracked && explore && !cands);
+	assert(tracked && explore && !cands.heap);
 	fail_alloc = false;
 	drain();
 	puts("PASS: without memory, ECMP explores and keeps what it has learned");
@@ -268,25 +226,25 @@ static void test_many_long_lived_flows(void)
 	unsigned int hits = 0, fallbacks = 0;
 
 	for (int i = 0; i < NEW_FLOWS; i++) {
-		struct psnat_ecmp_cand *cands = NULL;
+		struct psnat_ecmp_cands cands;
 		bool tracked, explore, hit = false;
 		unsigned int n;
 		u16 port = 0;
 
 		jiffies += LIFE / FLOWS;
 		n = psnat_ecmp_pick_candidates(&net, &key, all_ports, &cands, &tracked, &explore);
-		assert(n <= PSNAT_ECMP_TOP_PORTS && !n == !cands);
+		assert(n <= PSNAT_ECMP_TOP_PORTS && !n == !cands.heap);
 		for (unsigned int c = 0; c < n && !hit; c++) {
-			port = cands[c].port;
+			port = psnat_ecmp_cand_next(&cands);
 			hit = time_after_eq(jiffies, busy[port]);
 		}
-		kfree(cands);
+		kfree(cands.heap);
 		while (!hit && (!port || time_before(jiffies, busy[port])))
-			port = (u16)(1024 + rnd() % 64512);
-		busy[port] = jiffies + LIFE / 2 + rnd() % LIFE;
+			port = (u16)(1024 + get_random_u32() % 64512);
+		busy[port] = jiffies + LIFE / 2 + get_random_u32() % LIFE;
 		/* Every fourth port is on the fast path. */
 		psnat_ecmp_record(&net, &key, port,
-				  (port % 4 ? 140000 : 130000) + rnd() % 2000, false, !hit);
+				  (port % 4 ? 140000 : 130000) + get_random_u32() % 2000, false, !hit);
 		if (i >= NEW_FLOWS / 2) {
 			hits += hit;
 			fallbacks += n && !hit;
@@ -302,6 +260,8 @@ static void test_many_destinations(void)
 {
 	enum { TRACKED = 20000 };
 	struct psnat_ecmp_dst_key key = dst_key(1);
+	unsigned int old = 0, recent = 0;
+	int gen;
 
 	for (u16 port = 1000; port < 1000 + PSNAT_ECMP_MIN_PORTS; port++)
 		psnat_ecmp_record(&net, &key, port, 100000, false, true);
@@ -312,7 +272,22 @@ static void test_many_destinations(void)
 	for (u32 ip = 1; ip <= TRACKED; ip++)
 		assert(dst_find(ip));
 
-	/* A flood of others replaces those without enough measurements first. */
+	/* A flood of others replaces those without enough measurements first, and of
+	 * these the ones that were not used for the longest time.
+	 */
+	jiffies++;
+	key = dst_key(2);
+	psnat_ecmp_record(&net, &key, 1000, 100000, false, true);
+	for (u32 ip = 500000; ip < 500000 + PSNAT_ECMP_DST_MAX - TRACKED + 2000; ip++) {
+		key = dst_key(ip);
+		psnat_ecmp_record(&net, &key, 1000, 100000, false, true);
+	}
+	assert(dst_find(2));
+	for (u32 ip = 3; ip <= TRACKED; ip++)
+		old += !dst_find(ip);
+	for (u32 ip = 500000; ip < 500000 + PSNAT_ECMP_DST_MAX - TRACKED + 2000; ip++)
+		recent += !dst_find(ip);
+	assert(old > 1500 && recent < 100);
 	for (u32 ip = 1000000; ip < 1000000 + 4 * PSNAT_ECMP_DST_MAX; ip++) {
 		key = dst_key(ip);
 		psnat_ecmp_record(&net, &key, 1000, 100000, false, true);
@@ -322,7 +297,9 @@ static void test_many_destinations(void)
 	assert(dst_find(1) && dst_find(1)->warmed);
 
 	jiffies += PSNAT_ECMP_DST_IDLE_TTL;
+	gen = atomic_read(&net.ecmp->gen);
 	psnat_ecmp_sweep(&net, net.ecmp);
+	assert(atomic_read(&net.ecmp->gen) != gen);
 	assert(atomic_read(&net.ecmp->dsts_active) == 0 && live_allocs == 0);
 	puts("PASS: ECMP tracks 20,000 destinations, and a flood does not replace a used one");
 }
@@ -351,7 +328,7 @@ static void test_flows_being_timed(void)
 		key = flow_key(i, (u16)i, 1);
 		psnat_ecmp_inflight_put(&net, &key, i + 1, i & 2);
 	}
-	assert(net.reaper && atomic_read(&net.ecmp->inflight_active) == PENDING);
+	assert(net.reaper.pending && atomic_read(&net.ecmp->inflight_active) == PENDING);
 	assert(atomic_read(&net.ecmp->udp_inflight_active) == PENDING / 2);
 	for (u32 i = 0; i < PENDING; i++) {
 		key = flow_key(i, (u16)i, 1);
@@ -386,16 +363,21 @@ static void test_flows_being_timed(void)
 	key = flow_key(5000, 1, 1);
 	psnat_ecmp_inflight_put(&net, &key, 1, false);
 	psnat_ecmp_sweep(&net, net.ecmp);
-	assert(net.stats.ecmp_timeouts == 0);
+	assert(net.stats.ecmp_timeouts.v == 0);
 	jiffies++;
 	psnat_ecmp_sweep(&net, net.ecmp);
-	assert(net.stats.ecmp_timeouts == 1000 && live_allocs == 1);
+	assert(net.stats.ecmp_timeouts.v == 1000 && live_allocs == 1);
 
-	/* A flood stays within the limit. */
+	/* A flood stays within the limit and replaces the oldest ones. */
 	for (u32 i = 0; i < 4 * PSNAT_ECMP_INFLIGHT_MAX; i++) {
 		key = flow_key(10000 + i, 1, 1);
 		psnat_ecmp_inflight_put(&net, &key, 1, false);
 	}
+	for (u32 i = 4 * PSNAT_ECMP_INFLIGHT_MAX - 1000; i < 4 * PSNAT_ECMP_INFLIGHT_MAX - 1; i++) {
+		key = flow_key(10000 + i, 1, 1);
+		assert(psnat_ecmp_inflight_pop(net.ecmp, &key, 1, &t, &explored));
+	}
+	key = flow_key(10000 + 4 * PSNAT_ECMP_INFLIGHT_MAX - 1, 1, 1);
 	assert(atomic_read(&net.ecmp->inflight_active) <=
 	       PSNAT_ECMP_INFLIGHT_MAX + PSNAT_ECMP_INFLIGHT_BUCKETS);
 	assert(psnat_ecmp_inflight_pop(net.ecmp, &key, 1, &t, &explored));
@@ -406,28 +388,28 @@ static void test_flows_being_timed(void)
 static void test_random_operations(void)
 {
 	for (int i = 0; i < 300000; i++) {
-		struct psnat_ecmp_dst_key key = dst_key(1 + rnd() % (i % 2 ? 20 : 3000));
-		struct psnat_ecmp_inflight_key flow = flow_key(key.remote_ip, (u16)(rnd() % 64), 1);
-		struct psnat_ecmp_cand *cands = NULL;
+		struct psnat_ecmp_dst_key key = dst_key(1 + get_random_u32() % (i % 2 ? 20 : 3000));
+		struct psnat_ecmp_inflight_key flow = flow_key(key.remote_ip, (u16)(get_random_u32() % 64), 1);
+		struct psnat_ecmp_cands cands;
 		bool tracked, explore;
 		unsigned int n;
 		u64 t;
 
 		if (i % 50 == 0)
 			jiffies += (unsigned long)(i / 100000) * HZ;
-		fail_alloc = rnd() % 5 == 0;
+		fail_alloc = get_random_u32() % 5 == 0;
 		n = psnat_ecmp_pick_candidates(&net, &key, all_ports, &cands, &tracked, &explore);
-		assert(n <= PSNAT_ECMP_TOP_PORTS && !n == !cands);
+		assert(n <= PSNAT_ECMP_TOP_PORTS && !n == !cands.heap);
 		for (unsigned int c = 0; c < n; c++)
-			assert(cands[c].port);
-		kfree(cands);
+			assert(psnat_ecmp_cand_next(&cands));
+		kfree(cands.heap);
 		psnat_ecmp_inflight_put(&net, &flow, 1, false);
-		if (rnd() & 1)
-			psnat_ecmp_inflight_pop(net.ecmp, &flow, rnd() & 1, &t, &explore);
+		if (get_random_u32() & 1)
+			psnat_ecmp_inflight_pop(net.ecmp, &flow, get_random_u32() & 1, &t, &explore);
 		if (i % 5000 == 0)
 			psnat_ecmp_sweep(&net, net.ecmp);
-		psnat_ecmp_record(&net, &key, (u16)(1024 + rnd() % 2000), rnd() % 200000,
-				  rnd() % 16 == 0, rnd() & 1);
+		psnat_ecmp_record(&net, &key, (u16)(1024 + get_random_u32() % 2000), get_random_u32() % 200000,
+				  get_random_u32() % 16 == 0, get_random_u32() & 1);
 	}
 	fail_alloc = false;
 	assert(atomic_read(&net.ecmp->dsts_active) > 1000);
@@ -441,6 +423,9 @@ int main(void)
 	net.ecmp = psnat_ecmp_table_alloc();
 	assert(net.ecmp);
 	test_port_list_grows_on_demand();
+	test_candidate_order();
+	test_ports_expire();
+	test_port_limit();
 	test_no_memory();
 	test_many_long_lived_flows();
 	test_many_destinations();

@@ -1406,8 +1406,8 @@ table inet eif_input_test {
         check(rc == 0, err)
         time.sleep(1.1)
 
-        # Back-to-back 8-probe burst (<1s so earlier ports stay in TCP CLOSE): with 128 candidates
-        # and 8 warmed fast ports, probes #5..#8 step through candidates #5..#8 with zero fallbacks.
+        # Back-to-back 8-probe burst (<1s so earlier ports stay in TCP CLOSE): with
+        # 8 warmed fast ports, probes #5..#8 step through candidates #5..#8 with zero fallbacks.
         st_pre_burst = read_stats()
         burst_probes = [lan_call({"op": "tcp_probe_once", "host": "198.51.100.1", "port": 9210})
                         for _ in range(8)]

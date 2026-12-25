@@ -33,7 +33,7 @@ $(OUT)/eim-lifecycle: tests/eim_lifecycle.c kernel/selector.h kernel/psnat_uapi.
 	$(CC) $(CFLAGS) -std=c11 -O2 -Wall -Wextra -Werror -UNDEBUG -pthread -Ikernel $< -o $@
 
 # This test compiles the kernel code itself, not a model of it.
-$(OUT)/ecmp-learning: tests/ecmp_learning.c kernel/psnat.c
+$(OUT)/ecmp-learning: tests/ecmp_learning.c tests/kernel_shim.h kernel/psnat.c
 	mkdir -p $(OUT)
 	awk '/^#define PSNAT_ECMP_/ { print } \
 		/^struct psnat_ecmp_inflight_key \{/ { p = 1 } \
@@ -42,7 +42,7 @@ $(OUT)/ecmp-learning: tests/ecmp_learning.c kernel/psnat.c
 		/^#ifdef CONFIG_NETFILTER_INGRESS/ { p = 0 } \
 		/^static void psnat_maybe_disable_ecmp_locked\(/ { p = 0 } \
 		p' kernel/psnat.c > $(OUT)/ecmp_learning.h
-	$(CC) $(CFLAGS) -std=c11 -O2 -Wall -Wextra -Werror -UNDEBUG -I$(OUT) $< -o $@
+	$(CC) $(CFLAGS) -std=c11 -O2 -Wall -Wextra -Werror -UNDEBUG -Itests -I$(OUT) $< -o $@
 
 $(OUT)/concurrent: tests/concurrent.c kernel/selector.h
 	mkdir -p $(OUT)
