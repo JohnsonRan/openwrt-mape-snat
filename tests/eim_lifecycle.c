@@ -23,7 +23,7 @@ enum {
 	EIM_BINDINGS = 65536,
 	EIM_IDLE_TTL = 120,
 	FLOW_UNCONFIRMED_GRACE = 2,
-	FLOW_SWEEP = 1024,
+	FLOW_PRUNE = 4,
 	WORKERS = 16,
 };
 
@@ -31,6 +31,7 @@ struct mock_ct {
 	atomic_int refcount;
 	atomic_bool confirmed;
 	atomic_bool dying;
+	bool answered;
 	uint64_t expires_at;	/* 0 = never */
 };
 
@@ -110,9 +111,15 @@ struct flow {
 	uint64_t born;
 };
 
+struct flows {
+	struct flow *first;
+	struct flow **end;
+	unsigned int count;
+};
+
 struct eim_binding {
 	struct eim_binding *next;
-	struct flow *flows;
+	struct flows flows;
 	struct eim_key key;
 	uint16_t public_port;
 	uint64_t last_live;
@@ -252,7 +259,15 @@ static bool flow_dead(const struct flow *flow, uint64_t now)
 	return ct->expires_at && now >= ct->expires_at;
 }
 
-static void flow_add(struct flow **flows, struct mock_ct *ct, uint64_t now)
+static void flows_append(struct flows *flows, struct flow *flow)
+{
+	flow->next = NULL;
+	*flows->end = flow;
+	flows->end = &flow->next;
+	flows->count++;
+}
+
+static void flow_add(struct flows *flows, struct mock_ct *ct, uint64_t now)
 {
 	struct flow *flow = malloc(sizeof(*flow));
 
@@ -260,33 +275,27 @@ static void flow_add(struct flow **flows, struct mock_ct *ct, uint64_t now)
 	ct_get(ct);
 	flow->ct = ct;
 	flow->born = now;
-	flow->next = *flows;
-	*flows = flow;
+	flows_append(flows, flow);
 }
 
-/* Checked flows go behind those that this sweep does not reach. */
-static bool flows_prune(struct flow **flows, uint64_t now, struct flow **retired)
+/* Check the first n flows. Live ones go to the end. */
+static void flows_prune(struct flows *flows, unsigned int n, uint64_t now,
+			struct flow **retired)
 {
-	struct flow *todo = *flows, *live = NULL, **live_end = &live, **end = flows;
+	for (n = n < flows->count ? n : flows->count; n; n--) {
+		struct flow *flow = flows->first;
 
-	for (int left = FLOW_SWEEP; left && todo; left--) {
-		struct flow *flow = todo;
-
-		todo = flow->next;
+		flows->first = flow->next;
+		if (!flows->first)
+			flows->end = &flows->first;
+		flows->count--;
 		if (flow_dead(flow, now)) {
 			flow->next = *retired;
 			*retired = flow;
 		} else {
-			*live_end = flow;
-			live_end = &flow->next;
+			flows_append(flows, flow);
 		}
 	}
-	*live_end = NULL;
-	*flows = todo;
-	while (*end)
-		end = &(*end)->next;
-	*end = live;
-	return *flows != NULL;
 }
 
 static void flows_put(struct flow *retired)
@@ -318,12 +327,9 @@ static void eim_free_locked(struct eim_table *eim, struct eim_binding **pos,
 			    struct flow **retired)
 {
 	struct eim_binding *binding = *pos;
-	struct flow **end = &binding->flows;
 
-	while (*end)
-		end = &(*end)->next;
-	*end = *retired;
-	*retired = binding->flows;
+	*binding->flows.end = *retired;
+	*retired = binding->flows.first;
 	*pos = binding->next;
 	atomic_fetch_sub(&eim->port_use[binding->public_port], 1);
 	atomic_fetch_sub(&eim->active, 1);
@@ -355,7 +361,9 @@ static void eim_sweep(struct eim_table *eim, uint64_t now, bool drain_all)
 				eim_free_locked(eim, pos, &retired);
 				continue;
 			}
-			if (flows_prune(&binding->flows, now, &retired)) {
+			/* The kernel does this in parts and drops the lock in between. */
+			flows_prune(&binding->flows, binding->flows.count, now, &retired);
+			if (binding->flows.count) {
 				binding->last_live = now;
 			} else if (now >= binding->last_live + EIM_IDLE_TTL) {
 				eim_free_locked(eim, pos, &retired);
@@ -409,14 +417,22 @@ static bool eim_lookup(struct eim_table *eim, const struct eim_key *key,
 static bool eim_make_room_locked(struct eim_table *eim, struct eim_bucket *bk,
 				 struct flow **retired)
 {
-	struct eim_binding **idle = NULL;
+	struct eim_binding **idle = NULL, **unanswered = NULL;
 
 	if (atomic_load(&eim->active) < EIM_BINDINGS)
 		return true;
 	for (struct eim_binding **pos = &bk->bindings; *pos; pos = &(*pos)->next) {
-		if (!(*pos)->flows && (!idle || (*pos)->last_live < (*idle)->last_live))
-			idle = pos;
+		struct flows *flows = &(*pos)->flows;
+
+		if (!flows->count) {
+			if (!idle || (*pos)->last_live < (*idle)->last_live)
+				idle = pos;
+		} else if (flows->count == 1 && !flows->first->ct->answered) {
+			unanswered = pos;
+		}
 	}
+	if (!idle)
+		idle = unanswered;
 	if (!idle)
 		return false;
 	eim_free_locked(eim, idle, retired);
@@ -454,6 +470,7 @@ static uint16_t eim_publish(struct eim_table *eim, const struct eim_key *key,
 			goto out;
 		binding = calloc(1, sizeof(*binding));
 		assert(binding != NULL);
+		binding->flows.end = &binding->flows.first;
 		binding->key = *key;
 		binding->public_port = port;
 		binding->next = bk->bindings;
@@ -462,6 +479,7 @@ static uint16_t eim_publish(struct eim_table *eim, const struct eim_key *key,
 		atomic_fetch_add(&eim->active, 1);
 	}
 	binding->last_live = now;
+	flows_prune(&binding->flows, FLOW_PRUNE, now, &retired);
 	flow_add(&binding->flows, ct, now);
 	*anchored = true;
 out:
@@ -771,7 +789,7 @@ static struct mock_ct *confirmed_ct(uint64_t expires_at)
 /* RFC 4787 REQ-1: the binding stays as long as any of its flows does. */
 static void test_any_flow_holds_the_binding(void)
 {
-	enum { FLOWS = 3 * FLOW_SWEEP };
+	enum { FLOWS = 3000 };
 	static struct mock_ct *cts[FLOWS];
 	const int lasting[] = { 0, 70, FLOWS / 2, FLOWS - 1 };
 	struct eim_key k = make_eim_key(0x0a00000au, 41641);
@@ -809,7 +827,39 @@ static void test_any_flow_holds_the_binding(void)
 
 	eim_table_destroy(&eim);
 	assert(atomic_load(&live_ct_allocs) == 0);
-	puts("PASS: any one of 3072 flows holds its EIM binding, which ends two minutes after it");
+	puts("PASS: any one of 3000 flows holds its EIM binding, which ends two minutes after it");
+}
+
+/* Ended flows still count towards nf_conntrack_max while a binding holds them.
+ * New flows alone must keep their number down, as a flood can hold up the reaper.
+ */
+static void test_flood_does_not_pile_up(void)
+{
+	enum { RATE = 5000, LIFE = 60, LIVE = RATE * LIFE };
+	struct mock_ct **cts = calloc(LIVE, sizeof(*cts));
+	struct eim_key k = make_eim_key(0x0a00000bu, 41641);
+	struct eim_table eim;
+	bool anc;
+
+	assert(cts != NULL);
+	eim_table_init(&eim, 6);
+	for (unsigned int i = 0; i < 4 * LIVE; i++) {
+		struct mock_ct **slot = &cts[i % LIVE];
+
+		if (*slot)
+			ct_put(*slot);
+		*slot = confirmed_ct(1000 + i / RATE + LIFE);
+		eim_publish(&eim, &k, 5000, *slot, 1000 + i / RATE, false, NULL, &anc);
+		assert(atomic_load(&live_ct_allocs) < LIVE + LIVE / 2);
+	}
+	eim_sweep(&eim, 1000 + 5 * LIFE, false);
+	for (int i = 0; i < LIVE; i++)
+		ct_put(cts[i]);
+	assert(atomic_load(&live_ct_allocs) == 0);
+
+	eim_table_destroy(&eim);
+	free(cts);
+	puts("PASS: a flood of new flows on one EIM binding does not pile up ended ones");
 }
 
 static void test_crowded_bucket_and_full_table(void)
@@ -817,10 +867,12 @@ static void test_crowded_bucket_and_full_table(void)
 	enum { CROWD = 32 };
 	struct eim_key keys[CROWD], k;
 	struct mock_ct *ct = confirmed_ct(0), *gone = confirmed_ct(1);
+	struct mock_ct *silent = confirmed_ct(0);
 	struct eim_table eim;
 	uint16_t port = 0;
 	bool anc;
 
+	ct->answered = true;
 	/* Endpoints that share a bucket do not push each other out. */
 	eim_table_init(&eim, 0x55u);
 	for (uint32_t ip = 0x0a010000u, found = 0; found < CROWD; ip++) {
@@ -833,7 +885,7 @@ static void test_crowded_bucket_and_full_table(void)
 	for (int i = 0; i < CROWD; i++)
 		assert(eim_lookup(&eim, &keys[i], &port) && port == 20000 + i);
 
-	/* In a full table, a new endpoint replaces an idle one, never a live one. */
+	/* In a full table, a new endpoint replaces an idle one. */
 	for (uint32_t i = 0; atomic_load(&eim.active) < EIM_BINDINGS; i++) {
 		k = make_eim_key(0x0a020000u + i, 40000);
 		eim_publish(&eim, &k, 30000, gone, 100, false, NULL, &anc);
@@ -851,11 +903,25 @@ static void test_crowded_bucket_and_full_table(void)
 	eim_sweep(&eim, 101 + EIM_IDLE_TTL, false);
 	assert(atomic_load(&eim.active) == CROWD + 1000);
 
+	/* Without an idle one, it replaces one that nobody has answered. */
+	for (uint32_t i = 0; atomic_load(&eim.active) < EIM_BINDINGS; i++) {
+		k = make_eim_key(0x0a040000u + i, 40000);
+		eim_publish(&eim, &k, 30000, silent, 300, false, NULL, &anc);
+	}
+	for (uint32_t i = 0; i < 1000; i++) {
+		k = make_eim_key(0x0a050000u + i, 40000);
+		eim_publish(&eim, &k, 30001, ct, 301, false, NULL, &anc);
+	}
+	assert(atomic_load(&eim.evictions) == 2000);
+	for (int i = 0; i < CROWD; i++)
+		assert(eim_lookup(&eim, &keys[i], &port) && port == 20000 + i);
+
 	eim_table_destroy(&eim);
 	ct_put(ct);
 	ct_put(gone);
+	ct_put(silent);
 	assert(atomic_load(&live_ct_allocs) == 0);
-	puts("PASS: a crowded bucket evicts nothing, a full table only idle EIM bindings");
+	puts("PASS: a crowded bucket evicts nothing, a full table no EIM binding in use");
 }
 
 struct storm_arg {
@@ -1116,6 +1182,7 @@ int main(void)
 	test_pass1_pass2_migration_and_conflict();
 	test_unconfirmed_grace_and_confirmed_longevity();
 	test_any_flow_holds_the_binding();
+	test_flood_does_not_pile_up();
 	test_crowded_bucket_and_full_table();
 	test_concurrent_eim_storm();
 	test_concurrent_same_key_race();

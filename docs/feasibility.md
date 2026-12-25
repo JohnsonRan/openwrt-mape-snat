@@ -180,16 +180,20 @@ model as an atomic conntrack allocator.
   holds a reference to every `nf_conn` that uses it. The 120s idle TTL starts
   when the last of them ends or expires, so a binding never expires under a
   live flow (RFC 4787 REQ-1, REQ-6) and lasts at least two minutes after its last
-  outbound packet (REQ-5). The references are kept in a list without a fixed
-  limit, bounded by `nf_conntrack_max`; the reaper checks up to 1,024 of each
-  binding every 500 ms and rotates through longer lists. The only exceptions to
-  the lifetime are a failed atomic allocation, which leaves a flow untracked, and
-  a table with 65,536 bindings, where a new one replaces the longest idle binding
-  of its bucket. A binding with flows is never replaced. Unconfirmed flows expire
+  outbound packet (REQ-5). The number of references has no fixed limit. An ended
+  flow counts towards `nf_conntrack_max` until its reference is dropped, so every
+  new flow also checks the four flows of its binding that were not checked for
+  the longest time. That keeps the excess to a fraction of the live flows in a
+  flood. The reaper checks all of them every 500 ms, 256 per lock hold. The only
+  exceptions to the lifetime are a failed atomic allocation, which leaves a flow
+  untracked, and a table with 65,536 bindings. A new one then replaces the longest
+  idle binding of its bucket or, failing that, one with a single unanswered flow.
+  If there is none either, the new endpoint gets no binding. Unconfirmed flows expire
   after a 2s grace window so aborted packets do not deadlock with
   `mape_claim_table`. EIF mappings track outbound and answered inbound flows the
   same way, but at most 64 inbound flows without an answer, because remote hosts
-  can create those at will. Disabling or removing
+  can create those at will. One that 64 newer flows push out before the internal
+  host answers stays untracked. Disabling or removing
   the last `--eim` policy drains cached entries after `synchronize_rcu()`, and
   netns teardown drains and frees the EIM table before `nf_ct_netns_put()`.
 
