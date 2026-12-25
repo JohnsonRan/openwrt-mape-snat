@@ -2064,11 +2064,15 @@ static bool psnat_eif_map_live(const struct psnat_eif_map *map, bool confirmed)
 {
 	unsigned int left = PSNAT_FLOW_WALK;
 	const struct psnat_flow *flow;
+	bool opened = !confirmed;
 
 	list_for_each_entry_reverse(flow, &map->flows.list, node) {
-		/* So many ended since the last sweep. Leave it to the next one. */
+		/* So many ended since the last sweep. Leave the rest to the next
+		 * one, unless none of them ever got out.
+		 */
 		if (!left--)
-			return true;
+			return opened;
+		opened |= nf_ct_is_confirmed(flow->ct);
 		if (!psnat_flow_dead(flow) &&
 		    (!confirmed || nf_ct_is_confirmed(flow->ct)))
 			return true;

@@ -921,7 +921,7 @@ static void test_crowded_bucket_and_full_table(void)
 	ct_put(gone);
 	ct_put(silent);
 	assert(atomic_load(&live_ct_allocs) == 0);
-	puts("PASS: a crowded bucket evicts nothing, a full table no EIM binding in use");
+	puts("PASS: a crowded bucket evicts nothing, a full table no answered EIM binding");
 }
 
 struct storm_arg {
