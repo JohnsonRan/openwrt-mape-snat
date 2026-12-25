@@ -4,11 +4,12 @@ OUT := $(CURDIR)/build
 PROBE := $(OUT)/probe
 
 .PHONY: test ctl netns kmod-netns vm-test coverage probe kmod clean
-test: $(OUT)/selector-test $(OUT)/concurrent $(OUT)/claim-lifecycle $(OUT)/eim-lifecycle $(OUT)/psnat-ctl $(OUT)/ctl-dump
+test: $(OUT)/selector-test $(OUT)/concurrent $(OUT)/claim-lifecycle $(OUT)/eim-lifecycle $(OUT)/ecmp-learning $(OUT)/psnat-ctl $(OUT)/ctl-dump
 	$(OUT)/selector-test
 	$(OUT)/concurrent
 	$(OUT)/claim-lifecycle
 	$(OUT)/eim-lifecycle
+	$(OUT)/ecmp-learning
 	$(OUT)/ctl-dump
 	python3 tests/ctl_dump.py
 	sh tests/psnat-sync.sh
@@ -30,6 +31,18 @@ $(OUT)/claim-lifecycle: tests/claim_lifecycle.c kernel/selector.h
 $(OUT)/eim-lifecycle: tests/eim_lifecycle.c kernel/selector.h kernel/psnat_uapi.h
 	mkdir -p $(OUT)
 	$(CC) $(CFLAGS) -std=c11 -O2 -Wall -Wextra -Werror -UNDEBUG -pthread -Ikernel $< -o $@
+
+# This test compiles the kernel code itself, not a model of it.
+$(OUT)/ecmp-learning: tests/ecmp_learning.c kernel/psnat.c
+	mkdir -p $(OUT)
+	awk '/^#define PSNAT_ECMP_/ { print } \
+		/^struct psnat_ecmp_inflight_key \{/ { p = 1 } \
+		/^static inline u32 psnat_ecmp_inflight_hash\(/ { p = 1 } \
+		/^static void psnat_ecmp_sweep\(/ { p = 1 } \
+		/^#ifdef CONFIG_NETFILTER_INGRESS/ { p = 0 } \
+		/^static void psnat_maybe_disable_ecmp_locked\(/ { p = 0 } \
+		p' kernel/psnat.c > $(OUT)/ecmp_learning.h
+	$(CC) $(CFLAGS) -std=c11 -O2 -Wall -Wextra -Werror -UNDEBUG -I$(OUT) $< -o $@
 
 $(OUT)/concurrent: tests/concurrent.c kernel/selector.h
 	mkdir -p $(OUT)
