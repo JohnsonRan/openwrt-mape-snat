@@ -187,14 +187,17 @@ model as an atomic conntrack allocator.
   per lock hold. In a flood, the excess is about what arrives in that time. The
   lifetime has these exceptions: a failed atomic allocation leaves a flow
   untracked, a changed port set or an EIF port that belongs to another endpoint
-  moves the binding, and the table holds 65,536 bindings. A new one then replaces
+  moves the binding, losing the public address ends it, and the table holds
+  65,536 bindings. A new one then replaces
   the longest idle binding of its bucket or, failing that, one with a single
   unanswered flow. If there is none either, the new endpoint gets no binding.
   Unconfirmed flows expire after a 2s grace window so aborted packets do not
   deadlock with `mape_claim_table`. EIF mappings track outbound and answered
   inbound flows the same way, but at most 64 inbound flows without an answer,
   because remote hosts can create those at will. One that 64 newer flows push out
-  before the internal host answers stays untracked. Disabling or removing
+  before the internal host answers stays untracked. The flowtable does not mark
+  the answer to an inbound flow that it took over before. Such a flow only counts
+  as answered with `nf_conntrack_acct` and a flowtable with `counter`. Disabling or removing
   the last `--eim` policy drains cached entries after `synchronize_rcu()`, and
   netns teardown drains and frees the EIM table before `nf_ct_netns_put()`.
 

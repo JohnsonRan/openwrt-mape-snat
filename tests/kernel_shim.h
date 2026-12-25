@@ -33,6 +33,7 @@ typedef struct { bool held; } spinlock_t;
 #define U32_MAX UINT32_MAX
 #define U64_MAX UINT64_MAX
 #define PSNAT_CLAIM_REAP_INTERVAL (HZ / 2)
+#define __force
 #define likely(x) (x)
 #define unlikely(x) (x)
 #define READ_ONCE(x) (x)
@@ -58,9 +59,8 @@ typedef struct { bool held; } spinlock_t;
 #define GFP_NOWAIT 0
 #define GFP_KERNEL 0
 #define __GFP_NOWARN 0
-#define kmalloc(size, flags) kcalloc(1, size, flags)
+#define kmalloc(size, flags) kmalloc_array(1, size, flags)
 #define kzalloc(size, flags) kcalloc(1, size, flags)
-#define kmalloc_array(n, size, flags) kcalloc(n, size, flags)
 #define kvzalloc(size, flags) calloc(1, size)
 
 static unsigned long jiffies = 1000000;
@@ -101,6 +101,14 @@ SHIM_FN void *kcalloc(size_t n, size_t size, int flags)
 		return NULL;
 	live_allocs++;
 	return calloc(n, size);
+}
+
+/* Not zeroed, so that a field which nobody has set shows. */
+SHIM_FN void *kmalloc_array(size_t n, size_t size, int flags)
+{
+	void *p = kcalloc(n, size, flags);
+
+	return p ? memset(p, 0x5a, n * size) : NULL;
 }
 
 SHIM_FN void kfree(void *p)

@@ -38,7 +38,7 @@ backend for [luci-app-jp-ipoe](https://github.com/JohnsonRan/luci-app-jp-ipoe)
   under port saturation. A binding keeps its public port while any flow uses it
   and for two minutes after the last one ends. Up to 65,536 bindings exist per
   network namespace. In a full table, a new one replaces a binding that is idle or
-  has only an unanswered flow.
+  has a single unanswered flow.
 - **UDP Endpoint-Independent Filtering (`--eim --eif`, default off)**: allow a
   new remote IP and port to reach a live, confirmed forwarded UDP mapping.
   PSNAT still selects TCP and UDP ports, including with `--ecmp`. The reverse

@@ -43,9 +43,9 @@ $(OUT)/eim-flows: tests/eim_flows.c tests/kernel_shim.h kernel/psnat.c kernel/ps
 		/^\/\* The reaper ends idle bindings/ { p = 1 } \
 		/^static inline u32 psnat_ecmp_inflight_hash\(/ { p = 0 } \
 		/^\/\* Each public endpoint has one owner/ { p = 1 } \
-		/^static struct psnat_eif_bucket \*psnat_eif_bucket\(/ { p = 0 } \
+		/^\/\* The socket on this router that would/ { p = 0 } \
 		/^static void psnat_eif_track_inbound_locked\(/ { p = 1 } \
-		/^\/\* Open the reverse mapping of/ { p = 0 } \
+		/^\/\* Reserved by the fw4 rules/ { p = 0 } \
 		p' kernel/psnat.c > $(OUT)/eim_flows.h
 	$(CC) $(CFLAGS) -std=c11 -O2 -Wall -Wextra -Werror -UNDEBUG -Ikernel -Itests -I$(OUT) $< -o $@
 

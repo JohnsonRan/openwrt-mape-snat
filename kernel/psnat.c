@@ -47,6 +47,7 @@
 #include <net/sock.h>
 #include <net/udp.h>
 #include <net/netfilter/nf_conntrack.h>
+#include <net/netfilter/nf_conntrack_acct.h>
 #include <net/netfilter/nf_conntrack_core.h>
 #include <net/netfilter/nf_conntrack_zones.h>
 #include <net/netfilter/nf_nat.h>
@@ -72,7 +73,8 @@
  * source for every packet.
  */
 #define PSNAT_EIM_BINDINGS		65536
-#define PSNAT_EIM_IDLE_TTL		(120 * HZ)
+/* Two minutes, however long before the last flow ended the reaper saw it. */
+#define PSNAT_EIM_IDLE_TTL		(120 * HZ + PSNAT_CLAIM_REAP_INTERVAL)
 #define PSNAT_FLOW_GRACE		(2 * HZ)
 #define PSNAT_REAP_LAG			(2 * HZ)	/* the reaper has seen every flow by then */
 #define PSNAT_FLOW_SWEEP		256	/* flows of a list checked per lock hold */
@@ -183,6 +185,7 @@ struct psnat_eim_binding {
 	struct psnat_eim_key key;
 	u16 public_port; /* host order */
 	unsigned long last_live;	/* last time a flow used it */
+	unsigned long last_inbound;	/* the same for inbound flows, not in the list */
 };
 
 struct psnat_eim_bucket {
@@ -460,7 +463,17 @@ static bool psnat_flow_dead(const struct psnat_flow *flow)
 
 static bool psnat_flow_answered(const struct psnat_flow *flow)
 {
-	return test_bit(IPS_SEEN_REPLY_BIT, &flow->ct->status);
+	const struct nf_conn_acct *acct;
+
+	if (test_bit(IPS_SEEN_REPLY_BIT, &flow->ct->status))
+		return true;
+	/* The flowtable does not set that bit if it takes over before the reply,
+	 * but with accounting it counts the packets.
+	 */
+	if (!test_bit(IPS_OFFLOAD_BIT, &flow->ct->status))
+		return false;
+	acct = nf_conn_acct_find(flow->ct);
+	return acct && atomic64_read(&acct->counter[IP_CT_DIR_REPLY].packets) > 0;
 }
 
 static void psnat_flows_init(struct psnat_flows *flows)
@@ -688,8 +701,9 @@ static bool psnat_eim_lookup(struct psnat_net *pnet,
 	return binding != NULL;
 }
 
-/* A full table means that someone creates endpoints in bulk. Replace a binding
- * that no flow uses or, failing that, one with a single unanswered flow.
+/* A full table means that someone creates endpoints in bulk. Replace the binding
+ * that has been without a flow for the longest time or, failing that, one with a
+ * single unanswered flow.
  */
 static bool psnat_eim_make_room_locked(struct psnat_net *pnet,
 				       struct psnat_eim_table *eim,
@@ -701,22 +715,22 @@ static bool psnat_eim_make_room_locked(struct psnat_net *pnet,
 	if (likely(atomic_read(&eim->active) < PSNAT_EIM_BINDINGS))
 		return true;
 	hlist_for_each_entry(binding, &bucket->bindings, node) {
-		struct list_head *flows = &binding->flows.list;
+		const struct psnat_flow *flow;
 
-		if (list_empty(flows)) {
-			/* Inbound flows are not in this list. The reaper refreshes
-			 * the binding for them.
-			 */
-			if (time_before(jiffies, binding->last_live + PSNAT_REAP_LAG))
-				continue;
+		if (time_before(jiffies, binding->last_inbound + PSNAT_REAP_LAG))
+			continue;
+		if (list_empty(&binding->flows.list)) {
 			if (!idle || time_before(binding->last_live, idle->last_live))
 				idle = binding;
-		} else if (list_is_singular(flows) &&
-			   !psnat_flow_answered(list_first_entry(flows,
-								 struct psnat_flow,
-								 node))) {
-			unanswered = binding;	/* the last one is the oldest */
+			continue;
 		}
+		if (!list_is_singular(&binding->flows.list))
+			continue;
+		flow = list_first_entry(&binding->flows.list, struct psnat_flow, node);
+		/* Without accounting, nobody knows if an offloaded flow has a reply. */
+		if (!psnat_flow_answered(flow) &&
+		    !test_bit(IPS_OFFLOAD_BIT, &flow->ct->status))
+			unanswered = binding;	/* the last one is the oldest */
 	}
 	if (!idle)
 		idle = unanswered;
@@ -772,6 +786,7 @@ static u16 psnat_eim_publish(struct psnat_net *pnet,
 		psnat_flows_init(&binding->flows);
 		binding->key = *key;
 		binding->public_port = port;
+		binding->last_inbound = jiffies - PSNAT_REAP_LAG;
 		hlist_add_head(&binding->node, &bucket->bindings);
 		atomic_inc(&eim->port_use[port]);
 		atomic_inc(&eim->active);
@@ -819,8 +834,10 @@ static void psnat_eim_touch(struct psnat_eim_table *eim,
 
 	spin_lock(&bucket->lock);
 	binding = psnat_eim_find_locked(bucket, key);
-	if (binding && binding->public_port == port)
+	if (binding && binding->public_port == port) {
 		binding->last_live = jiffies;
+		binding->last_inbound = jiffies;
+	}
 	spin_unlock(&bucket->lock);
 }
 
@@ -2073,8 +2090,8 @@ static struct psnat_policy *psnat_policy_match_dev_rcu(const struct psnat_net *p
 
 /* Each public endpoint has one owner. The conntrack entries using it, in either
  * direction, keep it alive. An inbound flow counts only once the internal host
- * has answered it, so a remote sender alone cannot hold a mapping open (RFC 4787
- * REQ-6).
+ * has answered it, so packets that nobody asked for do not hold a mapping open
+ * (RFC 4787 REQ-6).
  */
 static bool psnat_eif_map_live(const struct psnat_eif_map *map, bool confirmed)
 {
